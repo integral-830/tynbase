@@ -1,0 +1,4 @@
+/target/
+__pycache__/
+/bench/results/**/raw/
+/tests/results/**/raw/
