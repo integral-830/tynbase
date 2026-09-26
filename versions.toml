@@ -1,0 +1,39 @@
+# Every tool the tests depend on. Change a pin only in its own commit, with new checksums.
+# Checksums are SHA-256. The PostgreSQL files stay available at apt-archive.postgresql.org.
+
+[os]
+name = "ubuntu"
+version = "24.04"
+arch = "amd64"
+
+[rust]
+version = "1.100.1"
+channel_manifest = "https://static.rust-lang.org/dist/channel-rust-1.100.1.toml"
+sha256 = "5b7037aed7436905b9c8ebc5af92554df9e045408a294a8f08f216ff7687d273"
+
+[python]
+# Oracle and script tools only. Standard library only.
+version = "3.13.18"
+
+[python.linux-x86_64]
+url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18+20261215-x86_64-unknown-linux-gnu-install_only.tar.gz"
+sha256 = "f047c0214cc4e037b2189b0d48be9e499bb51d8342fe981d4584b2e1414f9740"
+
+[python.macos-aarch64]
+url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18+20261215-aarch64-apple-darwin-install_only.tar.gz"
+sha256 = "181427362c2020b901e316118aecf7f1c8960a5cba34981c597e2dde35b01793"
+
+[postgresql]
+version = "18.7"
+package = "18.7-1.pgdg24.04+5"
+pool = "https://apt-archive.postgresql.org/pub/repos/apt/pool/main/p/"
+
+[postgresql.files]
+"postgresql-18/postgresql-18_18.7-1.pgdg24.04+5_amd64.deb" = "2cb84cff0a725659c598993990a27227cea22ab69219efaad9600bb01ef54ed3"
+"postgresql-18/postgresql-client-18_18.7-1.pgdg24.04+5_amd64.deb" = "15d01aed36b9faf84765e113cc658e24aa5b8ec47ec7d012b49d0564f1993679"
+"postgresql-18/libpq5_18.7-1.pgdg24.04+2_amd64.deb" = "c982d16d81c3dacba5b85797af37c5e6b34a73e20ddbbf41a61098276db53a3d"
+"postgresql-common/postgresql-common_297.pgdg24.04+1_all.deb" = "cb5abb222b58f976f34dc43a5db4476b35dc566580579ede5e5246a00909569c"
+"postgresql-common/postgresql-client-common_297.pgdg24.04+1_all.deb" = "01c7d14b3cf73a67c7ec68be5b43751ff722bfd46f7bada887944b1493f648f0"
+
+[fixture]
+seed = 20260926
