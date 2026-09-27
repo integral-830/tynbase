@@ -24,6 +24,8 @@ url = "https://github.com/astral-sh/python-build-standalone/releases/download/20
 sha256 = "181427362c2020b901e316118aecf7f1c8960a5cba34981c597e2dde35b01793"
 
 [postgresql]
+# Install these files together with: apt-get install --no-install-recommends ./*.deb
+# Libraries from Ubuntu itself are recorded in each run, not pinned. No JIT package.
 version = "18.7"
 package = "18.7-1.pgdg24.04+5"
 pool = "https://apt-archive.postgresql.org/pub/repos/apt/pool/main/p/"
