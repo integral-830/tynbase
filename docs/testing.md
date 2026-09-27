@@ -109,7 +109,7 @@ A server that stops during a run is not a verdict. It gives `unfinished`.
 
 ### Audit
 
-- Row triggers write one record for each inserted, updated or deleted row, in the same transaction. A record holds a number, `session_user`, the operation, and the key before and after. An update that moves a key counts for both keys.
+- `AFTER` row triggers write one record for each inserted, updated or deleted row, in the same transaction. A record holds a number, `session_user`, the operation, and the key before and after. An update that moves a key counts for both keys. A `BEFORE` trigger is not allowed, because it also fires for an insert that `ON CONFLICT DO NOTHING` then skips, as in K09.
 - The number comes from a counter row that the trigger updates in the same transaction. A sequence is not allowed, because it keeps numbers from aborted writes, and K06 and K07 would then look incomplete.
 - After the run the counter must equal the number of records. A missing record is a gap even if it was the only one.
 - The writer role can neither read nor change the audit tables.
