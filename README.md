@@ -18,11 +18,7 @@ All versions and checksums are in [versions.toml](versions.toml): PostgreSQL 18.
 
 ## License
 
-Copyright 2026 Ayush Verma. The source is public under the [PolyForm Strict License 1.0.0](LICENSE.md). In short, and the license text decides:
-
-- You may use TynBase as it is for noncommercial purposes. Charities, schools, public research bodies and government institutions are included.
-- You may not change it, build new works from it or distribute it.
-- Commercial use, changes and distribution need written permission first. Open an issue in this repository to ask.
+Copyright 2026 Ayush Verma. Licensed under the [Apache License 2.0](LICENSE).
 
 ## Dates in the history
 
