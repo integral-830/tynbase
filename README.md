@@ -16,6 +16,14 @@ All versions and checksums are in [versions.toml](versions.toml): PostgreSQL 18.
 
 [docs/testing.md](docs/testing.md) describes the commands, the exit codes, the test table and the format of the twenty cases. Each expected result is written before its script first runs, never from the output.
 
+## License
+
+Copyright 2026 Ayush Verma. The source is public under the [PolyForm Strict License 1.0.0](LICENSE.md). In short, and the license text decides:
+
+- You may use TynBase as it is for noncommercial purposes.
+- You may not change it, build new works from it or distribute it.
+- Commercial use, changes and distribution need written permission first. Open an issue in this repository to ask.
+
 ## Dates in the history
 
 Author dates on commits marked `Timeline: reconstructed` were assigned afterwards from planned effort. They do not show when the work was done. Committer dates do.
