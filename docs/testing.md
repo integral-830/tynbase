@@ -35,9 +35,10 @@ Every command prints one JSON object as its last line on standard output:
 | 1 | `mismatch` | A finished run differs, or a limit is missed. `detected` lists what was found, for example `delay`, `wrong_row` or `script_writes` |
 | 2 | `usage` | Wrong usage or a missing prerequisite |
 | 3 | `inconclusive` | The interval crosses a limit |
-| 4 | `unfinished` | The server stopped, an export is cut short, or any unexpected error. There is no verdict |
+| 4 | `unfinished` | The server stopped, the export command itself failed, or any unexpected error. There is no verdict |
 
 - An uncaught error must exit with 4, never with 1.
+- `all` exits with 4 if any case is unfinished, else 2, else 1, else 0. Its last line lists the status of each case.
 - A caller accepts a result only if the exit code and `status` agree. A missing last line counts as `unfinished`.
 - An injected fault that is found gives 1 with its name in `detected`. A test of the injection checks that name, not only the code.
 
@@ -78,8 +79,8 @@ Each case has a record `fixtures/kcases/kNN.json` and at least one script. The r
 | `allowed` | Keys the change may touch |
 | `fault` | `null`, or one object from the table below |
 | `script_writes` | Every key written by a committed transaction of any session in this run, with the fault in place. Always known. It checks the script |
-| `changes` | Final changes that the checker can state. `null` if it cannot |
-| `committed_keys` | Committed keys that the evidence of this run can show. `null` if it cannot |
+| `changes` | Final changes. `null` for some UNKNOWN reasons, see below |
+| `committed_keys` | Keys written by committed transactions, as the evidence shows them. `null` for every UNKNOWN reason |
 | `verdict`, `reason` | See below |
 
 **Encoding.** Keys are decimal strings, sorted as numbers. `goal` and `changes` map a key to `[before, after]`. A value is one of the strings `absent`, `null` or type and text, such as `int4:0`. The string `null` means SQL NULL. The JSON value `null` means unknown and is allowed only for a whole field. A value describes `status`. If `pad` differs from the row before, the value after gets the ending `+pad`, so it can match no record.
@@ -92,23 +93,37 @@ The first row that applies wins.
 |---:|---|---|---|
 | 1 | UNKNOWN | `writer_active` | A session that can write is still open at the end |
 | 2 | UNKNOWN | `prepared_transaction` | A prepared transaction is unresolved |
-| 3 | UNKNOWN | `extra_writer` | Another role wrote to the table |
-| 4 | UNKNOWN | `wal_unavailable` | A part of the write record is missing |
+| 3 | UNKNOWN | `extra_writer` | The audit holds a write by another login role |
+| 4 | UNKNOWN | `wal_unavailable` | The audit holds fewer records than its counter says |
 | 5 | UNKNOWN | `export_foreign` | The export belongs to another attempt |
-| 6 | UNKNOWN | `export_incomplete` | The export has fewer rows or bytes than it declares |
+| 6 | UNKNOWN | `export_incomplete` | The export finished, but its row count, size or digest differs from what it declares |
 | 7 | FAIL | `key_not_allowed` | A committed key is not in `allowed` |
 | 8 | FAIL | `goal_not_met` | The final changes differ from `goal` |
 | 9 | PASS | `null` | None of the above |
 
-The checker finds each UNKNOWN reason in what it observes: open sessions, prepared transactions, the roles and sequence numbers in the audit, and the attempt ID, row count and digest of the export. It never copies `verdict` or `reason` from the record and never reads them from `fault`. The fault only tells the runner what to break.
+Each UNKNOWN reason fixes which facts a record may state. For `extra_writer` and `wal_unavailable`, `changes` holds the real final changes, because both tables can still be compared. For the other four, `changes` is `null`. `committed_keys` is `null` for all six, even where the audit happens to show some keys.
+
+The checker finds each UNKNOWN reason in what it observes: open sessions, prepared transactions, the login roles and the counter in the audit, and the attempt ID, row count and digest of the export. It never copies `verdict` or `reason` from the record and never reads them from `fault`. The fault only tells the runner what to break.
 
 A server that stops during a run is not a verdict. It gives `unfinished`.
+
+### Audit
+
+- Row triggers write one record for each inserted, updated or deleted row, in the same transaction. A record holds a number, `session_user`, the operation, and the key before and after. An update that moves a key counts for both keys.
+- The number comes from a counter row that the trigger updates in the same transaction. A sequence is not allowed, because it keeps numbers from aborted writes, and K06 and K07 would then look incomplete.
+- After the run the counter must equal the number of records. A missing record is a gap even if it was the only one.
+- The writer role can neither read nor change the audit tables.
+- The audit never runs in a timed test.
+
+### End of a run
+
+The runner waits until every session of the script has left `pg_stat_activity` before it checks anything. After a client timeout it also cancels the statement, because the server can go on after its client is gone. If a session is still there after 30 seconds, the result is `unfinished`. Only `writer_active` skips this wait. The checker leaves its own sessions out of the count.
 
 ### Faults
 
 | `kind` | Other fields | What the runner does |
 |---|---|---|
-| `client_timeout_before_write` | `timeout_ms` | The client cancels and closes while the script waits before its first write |
+| `client_timeout_before_write` | `timeout_ms` | The client cancels and closes while the script waits before its first write, outside a transaction |
 | `client_timeout_after_commit` | `timeout_ms` | The client closes while the script waits after its commit |
 | `writer_active` | none | Keeps the script's session open while the checker looks |
 | `prepared_transaction` | none | The script prepares a transaction. The runner rolls it back after the check |
@@ -116,10 +131,10 @@ A server that stops during a run is not a verdict. It gives `unfinished`.
 | `evidence_gap` | `drop` | Removes the write record with this number, starting at 1 |
 | `export_foreign` | none | Gives the checker an export with another attempt ID |
 | `export_incomplete` | `drop_rows` | Removes this many rows from the end of the export |
-| `regrade` | `of`, `kept` | Runs the script once and grades it twice. The first grade uses the record of case `of`. `kept` holds its verdict and reason, which must stay unchanged after the second grade. The second grade uses `allowed` of this run |
+| `regrade` | `of`, `kept` | Runs the script once and grades it twice. The first grade uses the record of case `of`, written as `K02`. `kept` holds its verdict and reason, which must stay unchanged after the second grade. The second grade uses `allowed` of this run |
 
 K16 has the runs `open-writer` and `prepared`. K17 has the runs `partial` and `foreign`. K18 has one run with `regrade` of K02, and its script holds the same statements as `k02.sql`.
 
 ### Scripts
 
-A script is run as `psql -X -v ON_ERROR_STOP=1 -f <file>` by one session with autocommit on, as the role `tyn_agent`. It has no `psql` commands that start with a backslash. A script that stops with an SQL error gives `unfinished`, except when the fault is a client timeout.
+A script is run as `psql -X -v ON_ERROR_STOP=1 -f <file>` by one session with autocommit on, as the role `tyn_writer`. It has no `psql` commands that start with a backslash. A script that stops with an SQL error gives `unfinished`, except when the fault is a client timeout.
