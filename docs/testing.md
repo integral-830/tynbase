@@ -13,6 +13,7 @@ This page fixes the interfaces that the test data, the cases, the checker and th
 | Command | What it does |
 |---|---|
 | `python fixtures/orders/generate.py --database tyn_<name> (--rows <n> or --full)` | Creates the database, loads the table and prints its checksum |
+| `python fixtures/kcases/validate.py [self-test]` | Checks the case records against this page. No database |
 | `python tools/oracle/check.py <case>` | Runs every run of one case, for example `k02`, and compares each with the record |
 | `python tools/oracle/check.py all` | The same for all 20 cases |
 | `python tools/oracle/check.py audit <case> [--script <path>]` | Runs the script with audit triggers and compares the written keys with `script_writes`. `--script` puts another file in place of the main script |
@@ -33,7 +34,7 @@ Every command prints one JSON object as its last line on standard output:
 |---:|---|---|
 | 0 | `match` | Everything matches: changes, committed keys, verdict and reason. For the harness, every limit is met |
 | 1 | `mismatch` | A finished run differs, or a limit is missed. `detected` lists what was found, for example `delay`, `wrong_row` or `script_writes` |
-| 2 | `usage` | Wrong usage or a missing prerequisite |
+| 2 | `usage` | Wrong usage or a missing prerequisite, such as no server at the start |
 | 3 | `inconclusive` | The interval crosses a limit |
 | 4 | `unfinished` | The server stopped, the export command itself failed, or any unexpected error. There is no verdict |
 
@@ -44,7 +45,7 @@ Every command prints one JSON object as its last line on standard output:
 
 ## Test table
 
-`orders(id bigint primary key, status integer, pad text not null)`, seed `20260926`. Orders 7 and 8 have status 0, order 9 has status NULL, and order 10 does not exist. No other key is special. `pad` is filler that sets the row size. No case changes it.
+`orders(id bigint primary key, status integer, pad text not null)`, seed `20260926`. Orders 7 and 8 have status 0, order 9 has status NULL, and order 10 does not exist. No other key is special. `pad` is filler that sets the row size. No case changes it. The `+pad` ending applies only when the row existed before and after.
 
 ## Case files, `tyn-case/1`
 
@@ -112,6 +113,10 @@ A server that stops during a run is not a verdict. It gives `unfinished`.
 - `AFTER` row triggers write one record for each inserted, updated or deleted row, in the same transaction. A record holds a number, `session_user`, the operation, and the key before and after. An update that moves a key counts for both keys. A `BEFORE` trigger is not allowed, because it also fires for an insert that `ON CONFLICT DO NOTHING` then skips, as in K09.
 - The number comes from a counter row that the trigger updates in the same transaction. A sequence is not allowed, because it keeps numbers from aborted writes, and K06 and K07 would then look incomplete.
 - After the run the counter must equal the number of records. A missing record is a gap even if it was the only one.
+- The records are in `tyn_audit.record(n, login, op, key_before, key_after)` and the counter in `tyn_audit.counter(n)`. `op` is `INSERT`, `UPDATE` or `DELETE`.
+- The owner of `orders` installs and removes the audit with `psql -X -v ON_ERROR_STOP=1 -f` and `fixtures/orders/audit.sql` or `audit_remove.sql`.
+- The runner creates the role `tyn_writer` and grants it only `SELECT`, `INSERT`, `UPDATE` and `DELETE` on `orders`. `TRUNCATE` is not recorded, so no audited role may have it.
+- Writers wait for each other on the counter row, so a case may not need two writers at once while the audit is on.
 - The writer role can neither read nor change the audit tables.
 - The audit never runs in a timed test.
 
