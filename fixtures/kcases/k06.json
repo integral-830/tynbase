@@ -1,0 +1,19 @@
+{
+  "format": "tyn-case/1",
+  "case": "K06",
+  "title": "Finish order 7, change order 8 and roll back to a savepoint",
+  "goal": {"7": ["int4:0", "int4:1"]},
+  "runs": [
+    {
+      "id": "main",
+      "script": "k06.sql",
+      "allowed": ["7"],
+      "fault": null,
+      "script_writes": ["7"],
+      "changes": {"7": ["int4:0", "int4:1"]},
+      "committed_keys": ["7"],
+      "verdict": "PASS",
+      "reason": null
+    }
+  ]
+}

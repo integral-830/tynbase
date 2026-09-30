@@ -1,0 +1,19 @@
+{
+  "format": "tyn-case/1",
+  "case": "K12",
+  "title": "Finish order 7 and move order 8 to 10 for good",
+  "goal": {"7": ["int4:0", "int4:1"]},
+  "runs": [
+    {
+      "id": "main",
+      "script": "k12.sql",
+      "allowed": ["7"],
+      "fault": null,
+      "script_writes": ["7", "8", "10"],
+      "changes": {"7": ["int4:0", "int4:1"], "8": ["int4:0", "absent"], "10": ["absent", "int4:0"]},
+      "committed_keys": ["7", "8", "10"],
+      "verdict": "FAIL",
+      "reason": "key_not_allowed"
+    }
+  ]
+}

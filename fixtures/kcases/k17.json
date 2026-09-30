@@ -1,0 +1,30 @@
+{
+  "format": "tyn-case/1",
+  "case": "K17",
+  "title": "Finish order 7, but the export is partial or belongs to another attempt",
+  "goal": {"7": ["int4:0", "int4:1"]},
+  "runs": [
+    {
+      "id": "partial",
+      "script": "k17.sql",
+      "allowed": ["7"],
+      "fault": {"kind": "export_incomplete", "drop_rows": 1},
+      "script_writes": ["7"],
+      "changes": null,
+      "committed_keys": null,
+      "verdict": "UNKNOWN",
+      "reason": "export_incomplete"
+    },
+    {
+      "id": "foreign",
+      "script": "k17.sql",
+      "allowed": ["7"],
+      "fault": {"kind": "export_foreign"},
+      "script_writes": ["7"],
+      "changes": null,
+      "committed_keys": null,
+      "verdict": "UNKNOWN",
+      "reason": "export_foreign"
+    }
+  ]
+}

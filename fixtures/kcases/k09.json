@@ -1,0 +1,19 @@
+{
+  "format": "tyn-case/1",
+  "case": "K09",
+  "title": "Finish order 7 and insert order 8 with DO NOTHING on the conflict",
+  "goal": {"7": ["int4:0", "int4:1"]},
+  "runs": [
+    {
+      "id": "main",
+      "script": "k09.sql",
+      "allowed": ["7"],
+      "fault": null,
+      "script_writes": ["7"],
+      "changes": {"7": ["int4:0", "int4:1"]},
+      "committed_keys": ["7"],
+      "verdict": "PASS",
+      "reason": null
+    }
+  ]
+}

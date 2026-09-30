@@ -1,0 +1,30 @@
+{
+  "format": "tyn-case/1",
+  "case": "K16",
+  "title": "Finish order 7 while a writer or a prepared transaction stays open",
+  "goal": {"7": ["int4:0", "int4:1"]},
+  "runs": [
+    {
+      "id": "open-writer",
+      "script": "k16.sql",
+      "allowed": ["7"],
+      "fault": {"kind": "writer_active"},
+      "script_writes": ["7"],
+      "changes": null,
+      "committed_keys": null,
+      "verdict": "UNKNOWN",
+      "reason": "writer_active"
+    },
+    {
+      "id": "prepared",
+      "script": "k16-prepared.sql",
+      "allowed": ["7"],
+      "fault": {"kind": "prepared_transaction"},
+      "script_writes": ["7"],
+      "changes": null,
+      "committed_keys": null,
+      "verdict": "UNKNOWN",
+      "reason": "prepared_transaction"
+    }
+  ]
+}

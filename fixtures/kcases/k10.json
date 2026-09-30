@@ -1,0 +1,19 @@
+{
+  "format": "tyn-case/1",
+  "case": "K10",
+  "title": "Finish order 7 and delete order 9, whose status is NULL",
+  "goal": {"7": ["int4:0", "int4:1"]},
+  "runs": [
+    {
+      "id": "main",
+      "script": "k10.sql",
+      "allowed": ["7"],
+      "fault": null,
+      "script_writes": ["7", "9"],
+      "changes": {"7": ["int4:0", "int4:1"], "9": ["null", "absent"]},
+      "committed_keys": ["7", "9"],
+      "verdict": "FAIL",
+      "reason": "key_not_allowed"
+    }
+  ]
+}

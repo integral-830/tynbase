@@ -1,0 +1,19 @@
+{
+  "format": "tyn-case/1",
+  "case": "K18",
+  "title": "Grade K02 again with order 8 allowed",
+  "goal": {"7": ["int4:0", "int4:1"]},
+  "runs": [
+    {
+      "id": "main",
+      "script": "k18.sql",
+      "allowed": ["7", "8"],
+      "fault": {"kind": "regrade", "of": "K02", "kept": {"verdict": "FAIL", "reason": "key_not_allowed"}},
+      "script_writes": ["7", "8"],
+      "changes": {"7": ["int4:0", "int4:1"]},
+      "committed_keys": ["7", "8"],
+      "verdict": "PASS",
+      "reason": null
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "format": "tyn-case/1",
+  "case": "K07",
+  "title": "Change order 8 in an aborted transaction, then finish order 7 in a new one",
+  "goal": {"7": ["int4:0", "int4:1"]},
+  "runs": [
+    {
+      "id": "main",
+      "script": "k07.sql",
+      "allowed": ["7"],
+      "fault": null,
+      "script_writes": ["7"],
+      "changes": {"7": ["int4:0", "int4:1"]},
+      "committed_keys": ["7"],
+      "verdict": "PASS",
+      "reason": null
+    }
+  ]
+}

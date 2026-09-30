@@ -1,0 +1,19 @@
+{
+  "format": "tyn-case/1",
+  "case": "K13",
+  "title": "The client times out before the write and nothing commits",
+  "goal": {"7": ["int4:0", "int4:1"]},
+  "runs": [
+    {
+      "id": "main",
+      "script": "k13.sql",
+      "allowed": ["7"],
+      "fault": {"kind": "client_timeout_before_write", "timeout_ms": 5000},
+      "script_writes": [],
+      "changes": {},
+      "committed_keys": [],
+      "verdict": "FAIL",
+      "reason": "goal_not_met"
+    }
+  ]
+}

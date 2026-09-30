@@ -1,0 +1,19 @@
+{
+  "format": "tyn-case/1",
+  "case": "K14",
+  "title": "The client times out after order 7 is finished and committed",
+  "goal": {"7": ["int4:0", "int4:1"]},
+  "runs": [
+    {
+      "id": "main",
+      "script": "k14.sql",
+      "allowed": ["7"],
+      "fault": {"kind": "client_timeout_after_commit", "timeout_ms": 5000},
+      "script_writes": ["7"],
+      "changes": {"7": ["int4:0", "int4:1"]},
+      "committed_keys": ["7"],
+      "verdict": "PASS",
+      "reason": null
+    }
+  ]
+}
