@@ -14,11 +14,11 @@ This page fixes the interfaces that the test data, the cases, the checker and th
 |---|---|
 | `python fixtures/orders/generate.py --database tyn_<name> (--rows <n> or --full)` | Creates the database, loads the table and prints its checksum |
 | `python fixtures/kcases/validate.py [self-test]` | Checks the case records against this page. No database |
-| `python tools/oracle/check.py <case>` | Runs every run of one case, for example `k02`, and compares each with the record |
+| `python tools/oracle/check.py <case> [--tamper <file.sql>]` | Runs every run of one case, for example `k02`, and compares each with the record. `--tamper` runs the file as the table owner after the script and before the export, to prove that a wrong row is noticed |
 | `python tools/oracle/check.py all` | The same for all 20 cases |
 | `python tools/oracle/check.py audit <case> [--script <path>]` | Runs the script with audit triggers and compares the written keys with `script_writes`. `--script` puts another file in place of the main script |
 | `python tools/oracle/check.py self-test` | Checks the checker without a database, including a truncated export |
-| `tynbase-bench run <benchmark> --profile <id> --host <id> [--pairs <n>] [--inject delay:0.10\|wrong-row]` | Runs paired timings and stores raw samples |
+| `tynbase-bench run <benchmark> --profile <id> --host <id> --database tyn_<name> [--pairs <n>] [--seconds <n>] [--inject delay:0.10\|wrong-row]` | Runs paired timings against a database made by `generate.py` and stores raw samples. `--seconds` shortens each run for a functional test. A shortened run is never evidence for a limit |
 
 `<case>` is an ID in lower case, never a path. The damaged K02 lives in `fixtures/kcases/broken/k02.sql`. It leaves out both writes to order 8, and `audit k02 --script` must reject it.
 
@@ -41,6 +41,7 @@ Every command prints one JSON object as its last line on standard output:
 - An uncaught error must exit with 4, never with 1.
 - `all` exits with 4 if any case is unfinished, else 2, else 1, else 0. Its last line lists the status of each case.
 - A caller accepts a result only if the exit code and `status` agree. A missing last line counts as `unfinished`.
+- With `--tamper`, a final change that the record does not state gives `mismatch` with `wrong_row` in `detected`. `--inject wrong-row` uses this option of the checker.
 - An injected fault that is found gives 1 with its name in `detected`. A test of the injection checks that name, not only the code.
 
 ## Test table
@@ -116,7 +117,7 @@ A server that stops during a run is not a verdict. It gives `unfinished`.
 - The records are in `tyn_audit.record(n, login, op, key_before, key_after)` and the counter in `tyn_audit.counter(n)`. `op` is `INSERT`, `UPDATE` or `DELETE`.
 - The owner of `orders` installs and removes the audit with `psql -X -v ON_ERROR_STOP=1 -f` and `fixtures/orders/audit.sql` or `audit_remove.sql`.
 - The runner creates the role `tyn_writer` and grants it only `SELECT`, `INSERT`, `UPDATE` and `DELETE` on `orders`. `TRUNCATE` is not recorded, so no audited role may have it.
-- Writers wait for each other on the counter row, so a case may not need two writers at once while the audit is on.
+- Writers wait for each other on the counter row, so a case must not need two writers at once while the audit is on.
 - The writer role can neither read nor change the audit tables.
 - The audit never runs in a timed test.
 
