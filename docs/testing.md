@@ -8,13 +8,15 @@ This page fixes the interfaces that the test data, the cases, the checker and th
 - `PGDATABASE` is only the place to connect first. Commands create and drop only databases whose names start with `tyn_`, and roles whose names start with `tyn_`. They refuse any other name.
 - The server is unchanged PostgreSQL 18.7 with `max_prepared_transactions` of at least 1, which K16 needs. The packages are installed with `apt-get install --no-install-recommends`, so there is no JIT package.
 
+The checker logs in as `tyn_writer`, and as `tyn_other` for the second writer of `extra_writer`. Both need a login without a password prompt, and one server takes one checker at a time.
+
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `python fixtures/orders/generate.py --database tyn_<name> (--rows <n> or --full)` | Creates the database, loads the table and prints its checksum |
 | `python fixtures/kcases/validate.py [self-test]` | Checks the case records against this page. No database |
-| `python tools/oracle/check.py <case> [--tamper <file.sql>]` | Runs every run of one case, for example `k02`, and compares each with the record. `--tamper` runs the file as the table owner after the script and before the export, to prove that a wrong row is noticed |
+| `python tools/oracle/check.py <case> [--tamper <file.sql>]` | Runs every run of one case, for example `k02`, and compares each with the record. `--tamper` runs the file as the table owner after the script and before the export, to prove that a wrong row is noticed. The audit is read before this file runs. A case whose record states `changes` as `null` refuses it with exit 2 |
 | `python tools/oracle/check.py all` | The same for all 20 cases |
 | `python tools/oracle/check.py audit <case> [--script <path>]` | Runs the script with audit triggers and compares the written keys with `script_writes`. `--script` puts another file in place of the main script |
 | `python tools/oracle/check.py self-test` | Checks the checker without a database, including a truncated export |
@@ -41,7 +43,7 @@ Every command prints one JSON object as its last line on standard output:
 - An uncaught error must exit with 4, never with 1.
 - `all` exits with 4 if any case is unfinished, else 2, else 1, else 0. Its last line lists the status of each case.
 - A caller accepts a result only if the exit code and `status` agree. A missing last line counts as `unfinished`.
-- With `--tamper`, a final change that the record does not state gives `mismatch` with `wrong_row` in `detected`. `--inject wrong-row` uses this option of the checker.
+- With `--tamper`, final changes that differ from the record give `mismatch` with `wrong_row` in `detected`. `--inject wrong-row` runs case `k01` through the checker with this option. It tests that a wrong row is noticed and does not touch the timed database.
 - An injected fault that is found gives 1 with its name in `detected`. A test of the injection checks that name, not only the code.
 
 ## Test table
