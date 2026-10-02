@@ -1,0 +1,103 @@
+"""Tests of the checker that need no server."""
+import contextlib
+import io
+import json
+import unittest
+from unittest import mock
+
+import check
+
+GOAL = {"7": ["int4:0", "int4:1"]}
+
+
+def table(rows, kind="int4"):
+    return {"type": kind, "rows": {key: {"id": key, "status": status, "pad": pad} for key, status, pad in rows}}
+
+
+def run(*arguments):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        code = check.main(list(arguments))
+    return code, json.loads(out.getvalue().splitlines()[-1])
+
+
+class Grade(unittest.TestCase):
+    def test_order_and_null_rules(self):
+        seen = {"writers": 1, "prepared": 1, "logins": {check.WRITER, check.OTHER}, "gap": True,
+                "export": "export_foreign", "changes": GOAL, "keys": ["7", "8"]}
+        # Each step removes the reason that won, so the next one must appear.
+        steps = [
+            ({}, "writer_active", False),
+            ({"writers": 0}, "prepared_transaction", False),
+            ({"prepared": 0}, "extra_writer", True),
+            ({"logins": {check.WRITER}}, "wal_unavailable", True),
+            ({"gap": False}, "export_foreign", False),
+            ({"export": "export_incomplete"}, "export_incomplete", False),
+        ]
+        for change, reason, keeps_changes in steps:
+            seen.update(change)
+            got = check.grade(seen, ["7"], GOAL)
+            self.assertEqual((got["verdict"], got["reason"]), ("UNKNOWN", reason))
+            self.assertIsNone(got["committed_keys"])
+            self.assertEqual(got["changes"], GOAL if keeps_changes else None)
+        seen.update(export=None, changes={})
+        self.assertEqual(check.grade(seen, ["7"], GOAL)["reason"], "key_not_allowed")
+        self.assertEqual(check.grade(seen, ["7", "8"], GOAL)["reason"], "goal_not_met")
+        seen["changes"] = GOAL
+        self.assertEqual(check.grade(seen, ["7", "8"], GOAL),
+                         {"verdict": "PASS", "reason": None, "changes": GOAL, "committed_keys": ["7", "8"]})
+
+
+class Compare(unittest.TestCase):
+    def test_typed_values_by_key(self):
+        before = table([(7, 0, "a"), (8, 0, "b"), (9, None, "c"), (11, 1, "d")])
+        after = table([(7, 1, "a"), (8, 0, "x"), (10, None, "e"), (11, 1, "d")])
+        self.assertEqual(check.compare(before, after), {
+            "7": ["int4:0", "int4:1"], "8": ["int4:0", "int4:0+pad"],
+            "9": ["null", "absent"], "10": ["absent", "null"]})
+
+    def test_another_type_is_another_value(self):
+        self.assertEqual(check.compare(table([(7, 0, "a")]), table([(7, 0, "a")], "int8")),
+                         {"7": ["int4:0", "int8:0"]})
+
+    def test_keys_sort_as_numbers(self):
+        self.assertEqual(check.written_keys([["w", 10, 8], ["w", None, 9]]), ["8", "9", "10"])
+
+
+class Command(unittest.TestCase):
+    def test_self_test(self):
+        self.assertEqual(run("self-test"), (0, {"tool": check.TOOL, "case": "self-test", "status": "match"}))
+
+    def test_self_test_notices_a_checker_that_accepts_anything(self):
+        with mock.patch.object(check, "read_export", lambda *_: (None, table([]))):
+            code, out = run("self-test")
+        self.assertEqual((code, out["status"]), (1, "mismatch"))
+        self.assertIn("truncated rows", out["detected"])
+
+    def test_wrong_usage(self):
+        for arguments in ([], ["k00"], ["k21"], ["K02"], ["../k02"], ["audit"], ["k01", "k02"],
+                          ["all", "--tamper", __file__], ["k01", "--script", __file__],
+                          ["k01", "--tamper", "no-such-file.sql"], ["--help"]):
+            with self.subTest(arguments=arguments):
+                code, out = run(*arguments)
+                self.assertEqual((code, out["status"]), (2, "usage"))
+
+    def test_any_other_error_is_unfinished(self):
+        with mock.patch.object(check, "probe", lambda: None), \
+                mock.patch.object(check, "case_database", side_effect=ZeroDivisionError):
+            code, out = run("k01")
+        self.assertEqual((code, out), (4, {"tool": check.TOOL, "case": "K01", "status": "unfinished"}))
+
+    def test_all_reports_the_worst_status(self):
+        def one(case):
+            if case == "k03":
+                raise RuntimeError("stopped")
+            return {"status": "mismatch" if case == "k02" else "match"}
+        with mock.patch.object(check, "probe", lambda: None), mock.patch.object(check, "check_case", one):
+            code, out = run("all")
+        self.assertEqual((code, out["status"]), (4, "unfinished"))
+        self.assertEqual([out["cases"][name] for name in ("K01", "K02", "K03")], ["match", "mismatch", "unfinished"])
+
+
+if __name__ == "__main__":
+    unittest.main()
