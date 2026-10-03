@@ -68,10 +68,26 @@ class Server(unittest.TestCase):
                     self.assertIn("wrong_row", out["detected"])
             code, out = run("k01", "--tamper", sql_file(folder, "UPDATE orders SET status = status WHERE id = 50;"))
             self.assertEqual(code, 0, out)
+            code, out = run("k12", "--tamper", sql_file(folder, "UPDATE orders SET pad = 'corrupt' WHERE id = 10;"))
+            self.assertEqual(code, 1, out)
+            self.assertIn("wrong_row", out["detected"])
             noop = sql_file(folder, "SELECT 1;")
             self.assertEqual(run("k16", "--tamper", noop)[0], 2)
             code, out = run("k01", "--tamper", sql_file(folder, "SELECT no_such_column;"))
             self.assertEqual(code, 4, out)
+
+    def test_a_role_that_existed_before_is_kept(self):
+        check.psql("CREATE ROLE tyn_writer LOGIN;")
+        try:
+            self.assertEqual(run("k01")[0], 0)
+            self.assertEqual(check.psql(LEFTOVERS).split(), ["tyn_writer"])
+        finally:
+            check.psql("DROP ROLE tyn_writer;")
+
+    def test_a_script_that_never_sleeps_is_unfinished(self):
+        with tempfile.TemporaryDirectory() as folder:
+            busy = sql_file(folder, "DO $$ BEGIN LOOP END LOOP; END $$;")
+            self.assertEqual(run("audit", "k13", "--script", busy)[0], 4)
 
     def test_truncated_export_is_refused(self):
         with check.case_database() as (db, _):
@@ -110,6 +126,7 @@ class Server(unittest.TestCase):
         # The stopped run could not remove its database.
         for name in check.psql("SELECT datname FROM pg_database WHERE datname LIKE 'tyn\\_%';").split():
             check.drop_database(name)
+        check.psql("DROP ROLE tyn_writer; DROP ROLE tyn_other;")
 
 
 if __name__ == "__main__":

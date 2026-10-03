@@ -2,6 +2,8 @@
 import contextlib
 import io
 import json
+import pathlib
+import tempfile
 import unittest
 from unittest import mock
 
@@ -54,7 +56,13 @@ class Compare(unittest.TestCase):
         after = table([(7, 1, "a"), (8, 0, "x"), (10, None, "e"), (11, 1, "d")])
         self.assertEqual(check.compare(before, after), {
             "7": ["int4:0", "int4:1"], "8": ["int4:0", "int4:0+pad"],
-            "9": ["null", "absent"], "10": ["absent", "null"]})
+            "9": ["null", "absent"], "10": ["absent", "null+pad"]})
+
+    def test_a_new_key_keeps_the_pad_of_a_moved_row(self):
+        before = table([(8, 0, "b")])
+        self.assertEqual(check.compare(before, table([(10, 0, "b")]))["10"], ["absent", "int4:0"])
+        self.assertEqual(check.compare(before, table([(10, 0, "x")]))["10"], ["absent", "int4:0+pad"])
+        self.assertEqual(check.compare(before, table([(8, 0, "b"), (10, 0, "b")]))["10"], ["absent", "int4:0+pad"])
 
     def test_another_type_is_another_value(self):
         self.assertEqual(check.compare(table([(7, 0, "a")]), table([(7, 0, "a")], "int8")),
@@ -92,11 +100,26 @@ class Command(unittest.TestCase):
         def one(case):
             if case == "k03":
                 raise RuntimeError("stopped")
-            return {"status": "mismatch" if case == "k02" else "match"}
+            return {"status": "mismatch", "detected": ["changes"]} if case == "k02" else {"status": "match"}
         with mock.patch.object(check, "probe", lambda: None), mock.patch.object(check, "check_case", one):
             code, out = run("all")
         self.assertEqual((code, out["status"]), (4, "unfinished"))
         self.assertEqual([out["cases"][name] for name in ("K01", "K02", "K03")], ["match", "mismatch", "unfinished"])
+        self.assertEqual(out["detected"], ["changes"])
+
+    def test_a_record_with_other_runs_or_another_case_is_unfinished(self):
+        k02, k16 = check.load("k02"), check.load("k16")
+        damaged = [("k02", {**k02, "runs": []}), ("k02", {**k02, "case": "K99"}),
+                   ("k02", {**k02, "runs": k02["runs"] * 2}), ("k16", {**k16, "runs": k16["runs"][:1]})]
+        for case, record in damaged:
+            with tempfile.TemporaryDirectory() as folder, \
+                    mock.patch.object(check, "CASE_DIR", pathlib.Path(folder)), \
+                    mock.patch.object(check, "probe", lambda: None):
+                pathlib.Path(folder, f"{case}.json").write_text(json.dumps(record), encoding="utf-8")
+                for arguments in ([case], ["audit", case]):
+                    with self.subTest(arguments=arguments, runs=len(record["runs"]), case=record["case"]):
+                        code, out = run(*arguments)
+                        self.assertEqual((code, out["status"]), (4, "unfinished"))
 
 
 if __name__ == "__main__":

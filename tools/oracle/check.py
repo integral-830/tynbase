@@ -21,6 +21,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 CASE_DIR = ROOT / "fixtures" / "kcases"
 ORDERS = ROOT / "fixtures" / "orders"
 CASES = [f"k{n:02}" for n in range(1, 21)]
+# A record with other runs than these would be checked only in part.
+RUN_IDS = {"K16": ["open-writer", "prepared"], "K17": ["partial", "foreign"]}
 # The cases name keys 7 to 10 only, so a small table is enough.
 ROWS = 100
 # shortcut: the role names are fixed, so only one checker may use a server at a time.
@@ -32,10 +34,6 @@ FAULTS = {None, "client_timeout_before_write", "client_timeout_after_commit", "w
           "prepared_transaction", "extra_writer", "evidence_gap", "export_foreign",
           "export_incomplete", "regrade"}
 
-ROLES = "".join(f"""
-SELECT 'CREATE ROLE {role} LOGIN' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{role}') \\gexec
-GRANT SELECT, INSERT, UPDATE, DELETE ON public.orders TO {role};
-""" for role in (WRITER, OTHER))
 
 # The first line declares what follows. Both statements read the same snapshot.
 EXPORT = """
@@ -134,11 +132,14 @@ def value(table, key):
 def compare(before, after):
     """Final changes of status by key, in the encoding of the case records."""
     changes = {}
+    gone = {before["rows"][key]["pad"] for key in before["rows"].keys() - after["rows"].keys()}
     for key in sorted(before["rows"].keys() | after["rows"].keys()):
         old, new = value(before, key), value(after, key)
         first, last = before["rows"].get(key), after["rows"].get(key)
         if first and last and {**first, "status": None} != {**last, "status": None}:
             new += "+pad"  # another column differs
+        elif last and not first and last["pad"] not in gone:
+            new += "+pad"  # a new key may only bring the pad of a moved row
         if old != new:
             changes[str(key)] = [old, new]
     return changes
@@ -173,13 +174,14 @@ def grade(seen, allowed, goal):
 
 # Running one script
 
-def drop_database(db):
+def drop_database(db, roles=()):
     """Remove what one run made. A failure here does not change the result."""
     try:
         psql("SELECT format('ROLLBACK PREPARED %L', gid) FROM pg_prepared_xacts "
              "WHERE database = current_database() \\gexec\n", db)
         psql(f'DROP DATABASE IF EXISTS "{db}" WITH (FORCE);')
-        psql(f"DROP ROLE IF EXISTS {WRITER}; DROP ROLE IF EXISTS {OTHER};")
+        for role in roles:
+            psql(f"DROP ROLE {role};")
     except Exception as error:
         print(f"check.py: could not clean up {db}: {error}", file=sys.stderr)
 
@@ -189,14 +191,19 @@ def case_database():
     """A new database with the test table, the two roles and the audit."""
     db = f"tyn_oracle_{secrets.token_hex(6)}"
     started = psql("SELECT pg_postmaster_start_time();")
-    processes = []
+    processes, created = [], []
     try:
         loaded = subprocess.run(
             [sys.executable, str(ORDERS / "generate.py"), "--database", db, "--rows", str(ROWS)],
             capture_output=True, encoding="utf-8", env=environment(), timeout=300)
         if loaded.returncode:
             raise RuntimeError(f"generate.py failed: {loaded.stderr.strip()}")
-        psql(ROLES, db)
+        existing = psql("SELECT rolname FROM pg_roles;").split()
+        for role in (WRITER, OTHER):
+            if role not in existing:
+                psql(f"CREATE ROLE {role} LOGIN;")
+                created.append(role)
+            psql(f"GRANT SELECT, INSERT, UPDATE, DELETE ON public.orders TO {role};", db)
         psql(None, db, file=ORDERS / "audit.sql")
         yield db, processes
         # A restart would hide that the server stopped during the run.
@@ -207,7 +214,7 @@ def case_database():
             if process.poll() is None:
                 process.kill()
             process.wait()
-        drop_database(db)
+        drop_database(db, created)
 
 
 def start(processes, db, role, script, *more, stdin=subprocess.DEVNULL):
@@ -243,10 +250,15 @@ def run_script(db, processes, fault, script):
         try:
             process.wait(timeout=fault["timeout_ms"] / 1000)
         except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
+            pass
         else:
             raise RuntimeError(f"{script} ended before the client timeout")
+        # Killing it anywhere else would be another fault than the record names.
+        if not psql("SELECT 1 FROM pg_stat_activity WHERE datname = current_database() "
+                    f"AND usename = '{WRITER}' AND wait_event = 'PgSleep';", db).strip():
+            raise RuntimeError(f"{script} did not reach its pg_sleep before the client timeout")
+        process.kill()
+        process.wait()
         wait_gone(db, cancel=True)
     elif kind == "writer_active":
         # psql reads more from the open pipe after the file, so the session stays.
@@ -307,7 +319,11 @@ def observe(run, tamper=None):
 # Commands
 
 def load(case):
-    return json.loads((CASE_DIR / f"{case}.json").read_text(encoding="utf-8"))
+    name = case.upper()
+    record = json.loads((CASE_DIR / f"{case}.json").read_text(encoding="utf-8"))
+    if record["case"] != name or [run["id"] for run in record["runs"]] != RUN_IDS.get(name, ["main"]):
+        raise RuntimeError(f"{case}.json does not hold the case and runs of {name}")
+    return record
 
 
 def result(case, runs, detected):
@@ -360,16 +376,21 @@ def audit_case(case, script=None):
 
 
 def check_all():
-    cases = {}
+    cases, detected = {}, set()
     for case in CASES:
         try:
-            cases[case.upper()] = check_case(case)["status"]
+            checked = check_case(case)
+            cases[case.upper()] = checked["status"]
+            detected.update(checked.get("detected", []))
         except Exception as error:
             print(f"check.py: {case}: {type(error).__name__}: {error}", file=sys.stderr)
             cases[case.upper()] = "unfinished"
         print(f"check.py: {case} {cases[case.upper()]}", file=sys.stderr, flush=True)
     status = next((s for s in ("unfinished", "usage", "mismatch") if s in cases.values()), "match")
-    return {"case": "all", "status": status, "cases": cases}
+    out = {"case": "all", "status": status, "cases": cases}
+    if detected:
+        out["detected"] = sorted(detected)
+    return out
 
 
 def self_test():
