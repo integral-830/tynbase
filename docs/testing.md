@@ -48,7 +48,7 @@ Every command prints one JSON object as its last line on standard output:
 
 ## Test table
 
-`orders(id bigint primary key, status integer, pad text not null)`, seed `20260926`. Orders 7 and 8 have status 0, order 9 has status NULL, and order 10 does not exist. No other key is special. `pad` is filler that sets the row size. No case changes it. The `+pad` ending applies only when the row existed before and after.
+`orders(id bigint primary key, status integer, pad text not null)`, seed `20260926`. Orders 7 and 8 have status 0, order 9 has status NULL, and order 10 does not exist. No other key is special. `pad` is filler that sets the row size. No case changes it. For a row that existed before, `+pad` is added when its `pad` changed. A key that did not exist before gets `+pad` unless its `pad` equals that of a row that disappeared, as in a key move.
 
 ## Case files, `tyn-case/1`
 
