@@ -92,7 +92,7 @@ class Suite:
             # cargo ends a failed build or test with 101. Our own tools use the codes in docs/testing.md.
             known = {1: ("mismatch", 1), 2: ("usage", 2), 3: ("inconclusive", 3)}
             if "cargo" in cmd:
-                known = {1: ("mismatch", 1), 101: ("mismatch", 1)}
+                known = {1: ("mismatch", 1), 2: ("usage", 2), 101: ("mismatch", 1)}
             raise Failed(*known.get(code, ("unfinished", 4)), f"exit {code}: {' '.join(cmd)}")
 
     def tests(self, pattern, wrap=()):
@@ -113,10 +113,14 @@ def check(suite, _out):
     suite.tests("test_*.py")
 
 
-def prep(suite, _out):
+def prep(suite, out):
     """Tests that need the pinned server. Each file gets its own new cluster."""
     suite.tests("dbtest_*.py", wrap=[*PY, "ci/with_postgres.py"])
-    suite.run(*PY, "ci/with_postgres.py", "cargo", "test", "-p", "tyn-bench", "--locked", "--", "--ignored")
+    suite.run(*PY, "ci/with_postgres.py", "cargo", "test", "-p", "tyn-bench", "--test", "server", "--locked", "--", "--ignored")
+    # A renamed or removed test would leave nothing to run, and cargo would still succeed.
+    suite.log.flush()
+    if "test smoke ... ok" not in pathlib.Path(out, "log.txt").read_text(encoding="utf-8", errors="replace"):
+        raise Failed("usage", 2, "the harness server test did not run")
 
 
 def clean_build(suite, out):
