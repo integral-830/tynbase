@@ -1,5 +1,590 @@
-//! Placeholder until the timing harness lands. It refuses to run so nothing can mistake it for a result.
-fn main() -> std::process::ExitCode {
-    eprintln!("tynbase-bench: harness_missing");
-    std::process::ExitCode::from(2)
+//! `tynbase-bench`, the timing harness. The interface is in docs/testing.md.
+//! Run it from the repository root.
+
+mod bench;
+mod stats;
+mod trial;
+
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde_json::{Map, Value, json};
+
+use crate::stats::{Judgement, Status};
+
+const TOOL: &str = "tyn-bench/1";
+const USAGE: &str = "usage: tynbase-bench run <BM-00|fixture-load> --profile P0 --host <id> \
+                     --database tyn_<name> [--pairs <n>] [--seconds <n>] [--inject delay:0.10|wrong-row]";
+/// Ten pairs of five minutes for BM-00, 30 loads for fixture-load.
+const PAIRS: usize = 10;
+const SECONDS: u64 = 300;
+const LOADS: usize = 30;
+
+#[derive(Debug)]
+pub enum Fail {
+    Usage(String),
+    Unfinished(String),
+}
+
+impl From<std::io::Error> for Fail {
+    fn from(e: std::io::Error) -> Self {
+        Fail::Unfinished(e.to_string())
+    }
+}
+
+impl From<tokio_postgres::Error> for Fail {
+    fn from(e: tokio_postgres::Error) -> Self {
+        Fail::Unfinished(bench::describe(&e))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Inject {
+    Delay,
+    WrongRow,
+}
+
+#[derive(Debug)]
+struct Args {
+    benchmark: String,
+    profile: String,
+    host: String,
+    database: String,
+    pairs: Option<usize>,
+    seconds: Option<u64>,
+    inject: Option<Inject>,
+}
+
+impl Args {
+    /// The options alone make this run no evidence for a limit.
+    fn shortened(&self) -> bool {
+        if self.inject == Some(Inject::WrongRow) {
+            false
+        } else if self.benchmark == "BM-00" {
+            self.seconds.is_some_and(|s| s < SECONDS) || self.pairs.is_some_and(|p| p < PAIRS)
+        } else {
+            self.seconds.is_some() || self.pairs.is_some_and(|p| p < LOADS)
+        }
+    }
+}
+
+fn word(text: &str, extra: &str) -> bool {
+    (1..=64).contains(&text.len())
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+}
+
+fn parse(args: &[String]) -> Result<Args, Fail> {
+    let usage = |what: &str| Fail::Usage(what.into());
+    let [command, benchmark, rest @ ..] = args else {
+        return Err(usage("missing command"));
+    };
+    if command != "run" || !["BM-00", "fixture-load"].contains(&benchmark.as_str()) {
+        return Err(usage("unknown command or benchmark"));
+    }
+    let (mut profile, mut host, mut database) = (None, None, None);
+    let (mut pairs, mut seconds, mut inject) = (None, None, None);
+    for flag in rest.chunks(2) {
+        let [name, value] = flag else {
+            return Err(usage("a flag without a value"));
+        };
+        let number = |range: std::ops::RangeInclusive<u64>| {
+            value
+                .parse()
+                .ok()
+                .filter(|n| range.contains(n))
+                .ok_or_else(|| usage("a number is out of range"))
+        };
+        let repeated = match name.as_str() {
+            "--profile" => profile.replace(value.clone()).is_some(),
+            "--host" => host.replace(value.clone()).is_some(),
+            "--database" => database.replace(value.clone()).is_some(),
+            // The protocol allows no more than 120 pairs.
+            "--pairs" => pairs.replace(number(2..=120)? as usize).is_some(),
+            "--seconds" => seconds.replace(number(1..=3600)?).is_some(),
+            "--inject" => {
+                let fault = match value.as_str() {
+                    "delay:0.10" => Inject::Delay,
+                    "wrong-row" => Inject::WrongRow,
+                    _ => return Err(usage("unknown injection")),
+                };
+                inject.replace(fault).is_some()
+            }
+            _ => return Err(usage("unknown flag")),
+        };
+        if repeated {
+            return Err(usage("a flag is given twice"));
+        }
+    }
+    let (Some(profile), Some(host), Some(database)) = (profile, host, database) else {
+        return Err(usage("--profile, --host and --database are needed"));
+    };
+    if profile != "P0" {
+        return Err(usage("unknown profile"));
+    }
+    if !word(&host, "._-") {
+        return Err(usage(
+            "a host id is 1 to 64 letters, digits, '.', '_' or '-'",
+        ));
+    }
+    let tail = database.strip_prefix("tyn_").unwrap_or("");
+    if !word(tail, "_") || tail.len() > 59 || tail.chars().any(|c| c.is_ascii_uppercase()) {
+        return Err(usage("the database name must be tyn_ and a-z, 0-9 or _"));
+    }
+    if benchmark == "fixture-load" && inject.is_some() {
+        return Err(usage("fixture-load takes no injection"));
+    }
+    Ok(Args {
+        benchmark: benchmark.clone(),
+        profile,
+        host,
+        database,
+        pairs,
+        seconds,
+        inject,
+    })
+}
+
+/// Output of a program, or nothing if it cannot be had.
+fn ask(program: &str, args: &[&str]) -> Option<String> {
+    let done = Command::new(program).args(args).output().ok()?;
+    done.status
+        .success()
+        .then(|| String::from_utf8_lossy(&done.stdout).trim().to_string())
+}
+
+fn unix_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
+}
+
+/// Run a Python tool of this repository. Returns its exit code and last line.
+fn python(root: &Path, args: &[&str]) -> Result<(Option<i32>, Value), Fail> {
+    let done = Command::new("python3")
+        .arg("-B")
+        .args(args)
+        .current_dir(root)
+        .output()
+        .map_err(|e| Fail::Usage(format!("cannot start python3: {e}")))?;
+    std::io::stderr().write_all(&done.stderr)?;
+    let text = String::from_utf8_lossy(&done.stdout);
+    let last = text.lines().last().unwrap_or("");
+    Ok((
+        done.status.code(),
+        serde_json::from_str(last).unwrap_or(Value::Null),
+    ))
+}
+
+/// Accept a tool's result only if its exit code and status agree.
+fn accept(code: Option<i32>, line: &Value) -> Result<bool, Fail> {
+    match (code, line["status"].as_str()) {
+        (Some(0), Some("match")) => Ok(true),
+        (Some(1), Some("mismatch")) => Ok(false),
+        (Some(2), Some("usage")) => Err(Fail::Usage("a tool reports wrong usage".into())),
+        _ => Err(Fail::Unfinished(format!("a tool ended with {code:?}"))),
+    }
+}
+
+/// BM-00.b, second half: the checker must notice a row changed behind its back.
+/// K01 does not touch order 8.
+fn wrong_row(root: &Path, dir: &Path, record: &mut Map<String, Value>) -> Result<Judgement, Fail> {
+    let oracle = "tools/oracle/check.py";
+    if !root.join(oracle).is_file() {
+        return Err(Fail::Usage(format!("{oracle} is missing")));
+    }
+    // A case that fails on its own would make the tampered result meaningless.
+    let (code, line) = python(root, &[oracle, "k01"])?;
+    record.insert("oracle_untampered".into(), line.clone());
+    if !matches!(accept(code, &line), Ok(true)) {
+        let why = "k01 does not match without --tamper";
+        return Err(Fail::Unfinished(why.into()));
+    }
+    let tamper = dir.join("tamper.sql");
+    fs::write(&tamper, "UPDATE orders SET status = 3 WHERE id = 8;\n")?;
+    let tamper = tamper.to_string_lossy();
+    let (code, line) = python(root, &[oracle, "k01", "--tamper", &tamper])?;
+    record.insert("oracle".into(), line.clone());
+    let noticed = !accept(code, &line)?
+        && line["detected"]
+            .as_array()
+            .is_some_and(|d| d.iter().any(|x| x == "wrong_row"));
+    Ok(Judgement {
+        status: Status::Mismatch,
+        detected: if noticed { vec!["wrong_row"] } else { vec![] },
+        note: if noticed {
+            String::new()
+        } else {
+            "wrong row not detected".into()
+        },
+    })
+}
+
+/// Load the fixture again and again and require one checksum.
+fn fixture_load(
+    args: &Args,
+    raw: &Path,
+    record: &mut Map<String, Value>,
+) -> Result<Judgement, Fail> {
+    let loads = args.pairs.unwrap_or(LOADS);
+    let mut command = vec!["fixtures/orders/generate.py", "--database", &args.database];
+    // The shortened form loads a small table instead of 1 GiB.
+    command.extend(if args.seconds.is_some() {
+        &["--rows", "10000"][..]
+    } else {
+        &["--full"][..]
+    });
+    record.insert("loads".into(), loads.into());
+    let mut out = fs::File::create(raw.join("loads.csv"))?;
+    writeln!(out, "load,nanoseconds,checksum")?;
+    let mut first = None;
+    let mut differ = false;
+    for load in 1..=loads {
+        let start = Instant::now();
+        let (code, line) = python(Path::new("."), &command)?;
+        let took = start.elapsed().as_nanos();
+        let checksum = line["checksum"].as_str().map(str::to_string);
+        let (true, Some(checksum)) = (accept(code, &line)?, checksum) else {
+            return Err(Fail::Unfinished("generate.py gave no checksum".into()));
+        };
+        writeln!(out, "{load},{took},{checksum}")?;
+        record.insert("server".into(), line["server"].clone());
+        record.insert("rows".into(), line["rows"].clone());
+        differ |= *first.get_or_insert_with(|| checksum.clone()) != checksum;
+    }
+    record.insert("checksum".into(), json!(first));
+    let (status, detected, note) = if differ {
+        (Status::Mismatch, vec!["checksum"], "loads differ")
+    } else if args.shortened() {
+        let note = "shortened run, never a pass for a limit";
+        (Status::Inconclusive, vec![], note)
+    } else {
+        (Status::Match, vec![], "")
+    };
+    Ok(Judgement {
+        status,
+        detected,
+        note: note.into(),
+    })
+}
+
+/// The server version pinned in versions.toml.
+fn pinned_server(pins: &str) -> Option<&str> {
+    pins.split_once("\n[postgresql]\n")?
+        .1
+        .lines()
+        .find_map(|line| line.strip_prefix("version = \""))?
+        .strip_suffix('"')
+}
+
+/// Why this build and server can never pass a limit.
+fn not_evidence(
+    debug: bool,
+    server: &str,
+    settings: &[(String, String)],
+    pinned: Option<&str>,
+) -> Vec<String> {
+    let mut why = Vec::new();
+    if debug {
+        why.push("debug build of the harness".to_string());
+    }
+    let version = server.split_whitespace().next();
+    if version.is_none() || version != pinned {
+        why.push(format!(
+            "server {server} is not the version in versions.toml"
+        ));
+    }
+    if !settings.iter().any(|(n, v)| n == "fsync" && v == "on") {
+        why.push("fsync is not on".to_string());
+    }
+    why
+}
+
+/// A pass becomes inconclusive if there is a reason against it.
+fn gate(mut judgement: Judgement, why: &[String]) -> Judgement {
+    if judgement.status == Status::Match && !why.is_empty() {
+        judgement.status = Status::Inconclusive;
+        judgement.note = why.join(", ");
+    }
+    judgement
+}
+
+/// BM-00 with paired timed runs.
+async fn timed(
+    args: &Args,
+    pg: &mut bench::Pg,
+    raw: &Path,
+    record: &mut Map<String, Value>,
+) -> Result<Judgement, Fail> {
+    let pairs = args.pairs.unwrap_or(PAIRS);
+    let seconds = args.seconds.unwrap_or(SECONDS);
+    let injected = args.inject == Some(Inject::Delay);
+    let plan = bench::Plan {
+        pairs,
+        length: Duration::from_secs(seconds),
+        warmup: Duration::from_secs(seconds.min(60)),
+        delay: if injected { 0.10 } else { 0.0 },
+        max_key: pg.max_key,
+    };
+    record.insert("server".into(), pg.server.clone().into());
+    record.insert("pairs".into(), pairs.into());
+    record.insert("seconds".into(), seconds.into());
+    record.insert("warmup_seconds".into(), plan.warmup.as_secs().into());
+    record.insert("cache_state".into(), "warm".into());
+    record.insert("pair_order".into(), bench::order(pairs).into());
+    let mut sides = Vec::new();
+    let clock = trial::Monotonic(Instant::now());
+    let done = bench::paired(&clock, pg, &plan, raw, &mut sides).await;
+    record.insert("sides".into(), json!(sides));
+    done?;
+    let metrics = stats::metrics(&sides, bench::SEED);
+    record.insert("metrics".into(), json!(metrics));
+    Ok(stats::judge(&sides, &metrics, injected, args.shortened()))
+}
+
+fn failed(fail: Fail) -> (u8, &'static str, String) {
+    match fail {
+        Fail::Usage(why) => (2, "usage", why),
+        Fail::Unfinished(why) => (4, "unfinished", why),
+    }
+}
+
+/// Exit code and the last line of output.
+async fn execute(args: &[String]) -> Result<(u8, Value), Fail> {
+    let args = parse(args)?;
+    let pins = fs::read_to_string("versions.toml")
+        .map_err(|_| Fail::Usage("run from the repository root".into()))?;
+    let wrong_row_only = args.inject == Some(Inject::WrongRow);
+    // Connect before anything is written, so a missing server leaves no run behind.
+    let mut pg = if args.benchmark == "BM-00" && !wrong_row_only {
+        Some(bench::Pg::connect(&args.database).await?)
+    } else {
+        None
+    };
+
+    let run_id = format!("{}-{}", unix_ms(), std::process::id());
+    let dir: PathBuf = ["bench", "results", "S000", &run_id].iter().collect();
+    let raw = dir.join("raw");
+    fs::create_dir_all(&raw)?;
+
+    let budgets: &[&str] = match (args.benchmark.as_str(), args.inject) {
+        ("BM-00", None) => &["BM-00.a"],
+        ("BM-00", Some(_)) => &["BM-00.b"],
+        _ => &[],
+    };
+    let versions = json!({
+        "harness": env!("CARGO_PKG_VERSION"),
+        "git_sha": ask("git", &["rev-parse", "HEAD"]),
+        // Untracked files count. The records of earlier runs do not.
+        "git_changes": ask(
+            "git",
+            &["status", "--porcelain", "--untracked-files=all", "--", ".", ":(exclude)bench/results"],
+        )
+        .map(|s| !s.is_empty()),
+        "kernel": ask("uname", &["-srm"]),
+    });
+    let mut record = Map::new();
+    record.insert("format".into(), TOOL.into());
+    record.insert("run_id".into(), run_id.into());
+    record.insert("benchmark".into(), args.benchmark.clone().into());
+    record.insert("budget_rows".into(), json!(budgets));
+    record.insert("profile".into(), args.profile.clone().into());
+    record.insert("host".into(), args.host.clone().into());
+    record.insert("versions".into(), versions);
+    record.insert("fixture_seed".into(), bench::SEED.into());
+    record.insert("started_unix_ms".into(), json!(unix_ms()));
+
+    let mut done = match pg.as_mut() {
+        Some(pg) => timed(&args, pg, &raw, &mut record).await,
+        None if wrong_row_only => wrong_row(Path::new("."), &dir, &mut record),
+        None => fixture_load(&args, &raw, &mut record),
+    };
+    // fixture-load has no connection of its own, so ask the loaded database.
+    if args.benchmark == "fixture-load" && done.is_ok() {
+        match bench::Pg::connect(&args.database).await {
+            Ok(connected) => pg = Some(connected),
+            Err(fail) => done = Err(fail),
+        }
+    }
+    if let Some(pg) = &pg {
+        let debug = cfg!(debug_assertions);
+        let why = not_evidence(debug, &pg.server, &pg.settings, pinned_server(&pins));
+        record.insert("settings".into(), json!(pg.settings));
+        record.insert("not_evidence".into(), json!(why));
+        done = done.map(|j| gate(j, &why));
+    }
+
+    let (code, status, detected, note) = match done {
+        Ok(j) => {
+            let (code, status) = match j.status {
+                Status::Match => (0, "match"),
+                Status::Mismatch => (1, "mismatch"),
+                Status::Inconclusive => (3, "inconclusive"),
+            };
+            (code, status, j.detected, j.note)
+        }
+        Err(fail) => {
+            let (code, status, why) = failed(fail);
+            (code, status, vec![], why)
+        }
+    };
+    let line = json!({
+        "tool": TOOL,
+        "benchmark": args.benchmark,
+        "status": status,
+        "detected": detected,
+        "shortened": args.shortened(),
+        "note": note,
+        "run_dir": dir,
+    });
+    for key in ["status", "detected", "shortened", "note"] {
+        record.insert(key.into(), line[key].clone());
+    }
+    record.insert("ended_unix_ms".into(), json!(unix_ms()));
+    let record = format!("{:#}\n", Value::Object(record));
+    fs::write(dir.join("run.json"), record)?;
+    Ok((code, line))
+}
+
+/// Writes that cannot panic, because the panic hook uses them too.
+fn last_line(line: &Value) {
+    let _ = writeln!(std::io::stdout(), "{line}");
+}
+
+fn main() -> ExitCode {
+    // A panic is an unexpected error like any other: no verdict, exit 4.
+    std::panic::set_hook(Box::new(|info| {
+        let _ = writeln!(std::io::stderr(), "tynbase-bench: {info}");
+        last_line(&json!({"tool": TOOL, "status": "unfinished"}));
+        std::process::exit(4);
+    }));
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let done = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(Fail::from)
+        .and_then(|r| r.block_on(execute(&args)));
+    let (code, line) = done.unwrap_or_else(|fail| {
+        let (code, status, why) = failed(fail);
+        (code, json!({"tool": TOOL, "status": status, "note": why}))
+    });
+    if let Some(note) = line["note"].as_str().filter(|n| !n.is_empty()) {
+        let _ = writeln!(std::io::stderr(), "tynbase-bench: {note}");
+    }
+    if code == 2 {
+        let _ = writeln!(std::io::stderr(), "{USAGE}");
+    }
+    last_line(&line);
+    ExitCode::from(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(text: &str) -> Result<Args, Fail> {
+        parse(&text.split(' ').map(str::to_string).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn arguments() {
+        let good = "run BM-00 --profile P0 --host h1 --database tyn_b";
+        assert!(args(good).is_ok_and(|a| !a.shortened()));
+        assert!(args(&format!("{good} --seconds 1")).is_ok_and(|a| a.shortened()));
+        assert!(args(&format!("{good} --pairs 30 --inject delay:0.10")).is_ok());
+        for bad in [
+            "run BM-99 --profile P0 --host h1 --database tyn_b",
+            "run BM-00 --profile P1 --host h1 --database tyn_b",
+            "run BM-00 --profile P0 --host h/1 --database tyn_b",
+            "run BM-00 --profile P0 --host h1 --database postgres",
+            "run BM-00 --profile P0 --host h1 --database tyn_B",
+            "run BM-00 --profile P0 --host h1",
+            "run fixture-load --profile P0 --host h1 --database tyn_b --inject wrong-row",
+        ] {
+            assert!(matches!(args(bad), Err(Fail::Usage(_))), "{bad}");
+        }
+        for bad in [
+            "--pairs 1",
+            "--pairs 121",
+            "--seconds 0",
+            "--inject delay:0.2",
+            "--x 1",
+            "--host h2",
+        ] {
+            assert!(args(&format!("{good} {bad}")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn no_pass_from_a_debug_build_another_server_or_fsync_off() {
+        let pinned = pinned_server(include_str!("../../../versions.toml"));
+        assert_eq!(pinned, Some("18.7"));
+        let fsync = |v: &str| vec![("fsync".to_string(), v.to_string())];
+        let pass = || Judgement {
+            status: Status::Match,
+            detected: vec![],
+            note: String::new(),
+        };
+        let good = "18.7 (Ubuntu 18.7-1.pgdg24.04+5)";
+        let ok = gate(pass(), &not_evidence(false, good, &fsync("on"), pinned));
+        assert_eq!(ok.status, Status::Match);
+        for (debug, server, setting) in [
+            (true, good, "on"),
+            (false, "17.12 (Homebrew)", "on"),
+            (false, "18.70", "on"),
+            (false, good, "off"),
+        ] {
+            let why = not_evidence(debug, server, &fsync(setting), pinned);
+            let gated = gate(pass(), &why);
+            assert_eq!(gated.status, Status::Inconclusive, "{server} {setting}");
+            assert!(!gated.note.is_empty());
+        }
+    }
+
+    /// Runs `wrong_row` against a stand-in checker that prints `line` and exits with `code`.
+    fn stub(name: &str, untampered: i32, line: &str, code: i32) -> Result<Judgement, Fail> {
+        let root = std::env::temp_dir().join(format!("tyn-stub-{}-{name}", std::process::id()));
+        fs::create_dir_all(root.join("tools/oracle"))?;
+        fs::write(
+            root.join("tools/oracle/check.py"),
+            format!(
+                "import pathlib, sys\n\
+                 if sys.argv[1:] == ['k01']:\n \
+                 print('{{\"status\": \"{}\"}}')\n \
+                 sys.exit({untampered})\n\
+                 assert sys.argv[1:3] == ['k01', '--tamper']\n\
+                 assert 'id = 8' in pathlib.Path(sys.argv[3]).read_text()\n\
+                 print('{line}')\n\
+                 sys.exit({code})\n",
+                if untampered == 0 { "match" } else { "mismatch" }
+            ),
+        )?;
+        let done = wrong_row(&root, &root, &mut Map::new());
+        fs::remove_dir_all(&root)?;
+        done
+    }
+
+    #[test]
+    fn wrong_row_with_a_stub_checker() -> Result<(), Fail> {
+        let found = r#"{"status": "mismatch", "detected": ["wrong_row"]}"#;
+        assert_eq!(stub("found", 0, found, 1)?.detected, ["wrong_row"]);
+        let missed = stub("missed", 0, r#"{"status": "match"}"#, 0)?;
+        assert!(missed.status == Status::Mismatch && missed.detected.is_empty());
+        // Exit code and status must agree.
+        assert!(matches!(stub("odd", 0, found, 0), Err(Fail::Unfinished(_))));
+        assert!(matches!(stub("died", 0, "", 1), Err(Fail::Unfinished(_))));
+        // A case that already fails is never tampered with.
+        assert!(matches!(
+            stub("baseline", 1, found, 1),
+            Err(Fail::Unfinished(_))
+        ));
+        Ok(())
+    }
 }

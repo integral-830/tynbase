@@ -1,0 +1,75 @@
+//! Smoke test against a real server, on a small table and shortened runs:
+//! python3 ci/with_postgres.py cargo test -p tyn-bench --locked -- --ignored
+
+use std::error::Error;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::Value;
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// Exit code and last line. The run folder is removed after its record is read.
+fn bench(args: &str) -> Result<(Option<i32>, Value, Value), Box<dyn Error>> {
+    let done = Command::new(env!("CARGO_BIN_EXE_tynbase-bench"))
+        .args(args.split(' '))
+        .current_dir(root())
+        .output()?;
+    let text = String::from_utf8(done.stdout)?;
+    let line: Value = serde_json::from_str(text.lines().last().ok_or("no output")?)?;
+    let mut record = Value::Null;
+    if let Some(dir) = line["run_dir"].as_str() {
+        let dir = root().join(dir);
+        record = serde_json::from_str(&std::fs::read_to_string(dir.join("run.json"))?)?;
+        std::fs::remove_dir_all(dir)?;
+    }
+    Ok((done.status.code(), line, record))
+}
+
+#[test]
+#[ignore = "needs a PostgreSQL server"]
+fn smoke() -> Result<(), Box<dyn Error>> {
+    const DB: &str = "--profile P0 --host smoke --database tyn_bench_smoke";
+
+    let (code, line, record) = bench(&format!("run fixture-load {DB} --pairs 2 --seconds 1"))?;
+    assert_eq!(
+        (code, line["shortened"].as_bool()),
+        (Some(3), Some(true)),
+        "{line}"
+    );
+    assert!(record["checksum"].is_string(), "{record}");
+    // The test cluster runs with fsync off, so nothing here may pass a limit.
+    let why = record["not_evidence"].to_string();
+    assert!(why.contains("fsync") && why.contains("debug"), "{record}");
+
+    let (code, line, record) = bench(&format!(
+        "run BM-00 {DB} --pairs 3 --seconds 1 --inject delay:0.10"
+    ))?;
+    assert_eq!(code, Some(1), "{line}");
+    assert_eq!(line["detected"], serde_json::json!(["delay"]));
+    assert_eq!(record["sides"].as_array().map(Vec::len), Some(6));
+    if cfg!(target_os = "linux") {
+        assert!(
+            record["sides"][0]["cpu_ns_per_commit"].is_number(),
+            "{record}"
+        );
+    }
+
+    let (code, line, record) = bench(&format!("run BM-00 {DB} --pairs 2 --seconds 1"))?;
+    assert_eq!(code, Some(3), "{line}");
+    assert_eq!(line["detected"], serde_json::json!([]));
+    assert!(
+        record["not_evidence"].to_string().contains("fsync"),
+        "{record}"
+    );
+
+    let (code, line, _) = bench("run BM-00 --profile P0 --host smoke --database tyn_absent")?;
+    assert_eq!(
+        (code, line["status"].as_str()),
+        (Some(2), Some("usage")),
+        "{line}"
+    );
+    Ok(())
+}
