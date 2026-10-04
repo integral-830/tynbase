@@ -20,7 +20,7 @@ The checker logs in as `tyn_writer`, and as `tyn_other` for the second writer of
 | `python tools/oracle/check.py all` | The same for all 20 cases |
 | `python tools/oracle/check.py audit <case> [--script <path>]` | Runs the script with audit triggers and compares the written keys with `script_writes`. `--script` puts another file in place of the main script |
 | `python tools/oracle/check.py self-test` | Checks the checker without a database, including a truncated export |
-| `tynbase-bench run <benchmark> --profile <id> --host <id> --database tyn_<name> [--pairs <n>] [--seconds <n>] [--inject delay:0.10\|wrong-row]` | Runs paired timings against a database made by `generate.py` and stores raw samples. `--seconds` shortens each run for a functional test. A shortened run is never evidence for a limit |
+| `tynbase-bench run <benchmark> --profile <id> --host <id> --database tyn_<name> [--pairs <n>] [--seconds <n>] [--inject delay:0.10\|wrong-row]` | Run from the repository root. Benchmarks are `BM-00` with profile `P0`, and `fixture-load`. `BM-00` runs paired timings against a database made by `generate.py`, changes `status` there and stores raw samples. With `--inject wrong-row` it uses no database of its own. `fixture-load` drops and loads that database `--pairs` times, 30 by default, at 1 GiB, or with `--seconds` at 10,000 rows. `--seconds` shortens each run for a functional test. A shortened run is never evidence for a limit |
 
 `<case>` is an ID in lower case, never a path. The damaged K02 lives in `fixtures/kcases/broken/k02.sql`. It leaves out both writes to order 8, and `audit k02 --script` must reject it.
 

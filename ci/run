@@ -91,7 +91,7 @@ class Suite:
         if code:
             # cargo ends a failed build or test with 101. Our own tools use the codes in docs/testing.md.
             known = {1: ("mismatch", 1), 2: ("usage", 2), 3: ("inconclusive", 3)}
-            if cmd[0] == "cargo":
+            if "cargo" in cmd:
                 known = {1: ("mismatch", 1), 101: ("mismatch", 1)}
             raise Failed(*known.get(code, ("unfinished", 4)), f"exit {code}: {' '.join(cmd)}")
 
@@ -116,6 +116,7 @@ def check(suite, _out):
 def prep(suite, _out):
     """Tests that need the pinned server. Each file gets its own new cluster."""
     suite.tests("dbtest_*.py", wrap=[*PY, "ci/with_postgres.py"])
+    suite.run(*PY, "ci/with_postgres.py", "cargo", "test", "-p", "tyn-bench", "--locked", "--", "--ignored")
 
 
 def clean_build(suite, out):
