@@ -72,7 +72,7 @@ It tries the setup and the whole run on real machines and measures nothing. Any 
 python3 ci/run accept S000 --dry-run --host-facts ../host-facts.txt
 ```
 
-It ends `inconclusive`, never `match`. In `accept.json`, `would_refuse` lists what a real run would stop on. On correct small hosts it holds only the host name.
+It ends `inconclusive`, never `match`. In `accept.json`, `would_refuse` lists what a real run would stop on. On correct small hosts it holds two entries: the host name and the rehearsal mark.
 
 ## Dry run
 
