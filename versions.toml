@@ -37,5 +37,21 @@ pool = "https://apt-archive.postgresql.org/pub/repos/apt/pool/main/p/"
 "postgresql-common/postgresql-common_297.pgdg24.04+1_all.deb" = "cb5abb222b58f976f34dc43a5db4476b35dc566580579ede5e5246a00909569c"
 "postgresql-common/postgresql-client-common_297.pgdg24.04+1_all.deb" = "01c7d14b3cf73a67c7ec68be5b43751ff722bfd46f7bada887944b1493f648f0"
 
+# The measured host runs this kernel and ZFS. Ubuntu ships no ZFS 2.4.5, so it is built from source.
+[kernel]
+release = "7.0.0-1021-aws"
+pool = "https://launchpad.net/ubuntu/+archive/primary/+files/"
+
+[kernel.files]
+"linux-aws-7.0-headers-7.0.0-1021_7.0.0-1021.22~24.04.1_all.deb" = "4ee1e63efdce442152e94f0d34046e5b7d05058d68c9381c83eb62db2b6d8747"
+"linux-headers-7.0.0-1021-aws_7.0.0-1021.22~24.04.1_amd64.deb" = "5f10e828cabddc03876329e1c5173771e1a120af0368bc2f570af98f1dd89a5f"
+"linux-image-7.0.0-1021-aws_7.0.0-1021.22~24.04.1_amd64.deb" = "8774ccd8bd792acf074bc7b748182c07f63131a493806eeeeaa4c05415921f52"
+"linux-modules-7.0.0-1021-aws_7.0.0-1021.22~24.04.1_amd64.deb" = "90bc42583abe4e077c486b7ef3e370b2e9c1e6f2237e2716daf3931d086b1beb"
+
+[zfs]
+version = "2.4.5"
+url = "https://github.com/openzfs/zfs/releases/download/zfs-2.4.5/zfs-2.4.5.tar.gz"
+sha256 = "d67b9492c4457e0825fe9265e5a5fd4d7563b0d0a75ca91e5bcf9674f1d3dfec"
+
 [fixture]
 seed = 20260926
