@@ -4,7 +4,7 @@ This page fixes the interfaces that the test data, the cases, the checker and th
 
 ## Database
 
-- The connection comes from `PGHOST`, `PGPORT`, `PGUSER` and `PGDATABASE`. No command takes a password as an argument.
+- The connection comes from `PGHOST`, `PGPORT`, `PGUSER` and `PGDATABASE`. No command takes a password as an argument. A password, if the server asks for one, comes from `PGPASSWORD`.
 - `PGDATABASE` is only the place to connect first. Commands create and drop only databases whose names start with `tyn_`, and roles whose names start with `tyn_`. They refuse any other name.
 - The server is unchanged PostgreSQL 18.7 with `max_prepared_transactions` of at least 1, which K16 needs. The packages are installed with `apt-get install --no-install-recommends`, so there is no JIT package.
 
@@ -20,7 +20,7 @@ The checker logs in as `tyn_writer`, and as `tyn_other` for the second writer of
 | `python tools/oracle/check.py all` | The same for all 20 cases |
 | `python tools/oracle/check.py audit <case> [--script <path>]` | Runs the script with audit triggers and compares the written keys with `script_writes`. `--script` puts another file in place of the main script |
 | `python tools/oracle/check.py self-test` | Checks the checker without a database, including a truncated export |
-| `tynbase-bench run <benchmark> --profile <id> --host <id> --database tyn_<name> [--pairs <n>] [--seconds <n>] [--inject delay:0.10\|wrong-row]` | Run from the repository root. Benchmarks are `BM-00` with profile `P0`, and `fixture-load`. `BM-00` runs paired timings against a database made by `generate.py`, changes `status` there and stores raw samples. With `--inject wrong-row` it uses no database of its own. `fixture-load` drops and loads that database `--pairs` times, 30 by default, at 1 GiB, or with `--seconds` at 10,000 rows. `--seconds` shortens each run for a functional test. A shortened run is never evidence for a limit |
+| `tynbase-bench run <benchmark> --profile <id> --host <id> --database tyn_<name> [--pairs <n>] [--seconds <n>] [--inject delay:0.10\|wrong-row]` | Run from the repository root. Benchmarks are `BM-00` with profile `P0`, and `fixture-load`. `BM-00` runs paired timings against a database made by `generate.py`, changes `status` there and stores raw samples. A full run is 10 pairs, each side warmed up for 60 s and measured for 300 s, or for 30 s with `--inject delay:0.10`. Server CPU time and kernel are read over the connection from `/proc` on the database host, which needs Linux and a superuser, or a role that may execute `pg_ls_dir` and `pg_read_file` on server files. The harness may run on another host, and the record names the two kernels apart. With `--inject wrong-row` it uses no database of its own and connects to `PGDATABASE` only to record the server facts. `fixture-load` drops and loads that database `--pairs` times, 30 by default, at 1 GiB, or with `--seconds` at 10,000 rows. `--seconds` shortens each run for a functional test. A shortened run is never evidence for a limit |
 
 `<case>` is an ID in lower case, never a path. The damaged K02 lives in `fixtures/kcases/broken/k02.sql`. It leaves out both writes to order 8, and `audit k02 --script` must reject it.
 

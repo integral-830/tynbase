@@ -18,9 +18,13 @@ use crate::stats::{Judgement, Status};
 const TOOL: &str = "tyn-bench/1";
 const USAGE: &str = "usage: tynbase-bench run <BM-00|fixture-load> --profile P0 --host <id> \
                      --database tyn_<name> [--pairs <n>] [--seconds <n>] [--inject delay:0.10|wrong-row]";
-/// Ten pairs of five minutes for BM-00, 30 loads for fixture-load.
+/// BM-00 takes ten pairs: of five minutes for the A/A run, of 30 seconds to
+/// detect the delay, after 60 seconds of warm-up per side. fixture-load takes
+/// 30 loads.
 const PAIRS: usize = 10;
 const SECONDS: u64 = 300;
+const DETECT_SECONDS: u64 = 30;
+const WARMUP: u64 = 60;
 const LOADS: usize = 30;
 
 #[derive(Debug)]
@@ -59,12 +63,31 @@ struct Args {
 }
 
 impl Args {
+    /// Measured seconds per side of a full BM-00 run.
+    fn full_seconds(&self) -> u64 {
+        if self.inject == Some(Inject::Delay) {
+            DETECT_SECONDS
+        } else {
+            SECONDS
+        }
+    }
+
+    /// Measured and warm-up seconds per side. A shortened run also warms up less.
+    fn timing(&self) -> (u64, u64) {
+        let seconds = self.seconds.unwrap_or(self.full_seconds());
+        if seconds < self.full_seconds() {
+            (seconds, seconds.min(WARMUP))
+        } else {
+            (seconds, WARMUP)
+        }
+    }
+
     /// The options alone make this run no evidence for a limit.
     fn shortened(&self) -> bool {
         if self.inject == Some(Inject::WrongRow) {
             false
         } else if self.benchmark == "BM-00" {
-            self.seconds.is_some_and(|s| s < SECONDS) || self.pairs.is_some_and(|p| p < PAIRS)
+            self.timing().0 < self.full_seconds() || self.pairs.is_some_and(|p| p < PAIRS)
         } else {
             self.seconds.is_some() || self.pairs.is_some_and(|p| p < LOADS)
         }
@@ -287,6 +310,7 @@ fn not_evidence(
     server: &str,
     settings: &[(String, String)],
     pinned: Option<&str>,
+    cpu_missed: bool,
 ) -> Vec<String> {
     let mut why = Vec::new();
     if debug {
@@ -300,6 +324,9 @@ fn not_evidence(
     }
     if !settings.iter().any(|(n, v)| n == "fsync" && v == "on") {
         why.push("fsync is not on".to_string());
+    }
+    if cpu_missed {
+        why.push("server CPU time cannot be read".to_string());
     }
     why
 }
@@ -321,16 +348,15 @@ async fn timed(
     record: &mut Map<String, Value>,
 ) -> Result<Judgement, Fail> {
     let pairs = args.pairs.unwrap_or(PAIRS);
-    let seconds = args.seconds.unwrap_or(SECONDS);
+    let (seconds, warmup) = args.timing();
     let injected = args.inject == Some(Inject::Delay);
     let plan = bench::Plan {
         pairs,
         length: Duration::from_secs(seconds),
-        warmup: Duration::from_secs(seconds.min(60)),
+        warmup: Duration::from_secs(warmup),
         delay: if injected { 0.10 } else { 0.0 },
         max_key: pg.max_key,
     };
-    record.insert("server".into(), pg.server.clone().into());
     record.insert("pairs".into(), pairs.into());
     record.insert("seconds".into(), seconds.into());
     record.insert("warmup_seconds".into(), plan.warmup.as_secs().into());
@@ -360,11 +386,15 @@ async fn execute(args: &[String]) -> Result<(u8, Value), Fail> {
         .map_err(|_| Fail::Usage("run from the repository root".into()))?;
     let wrong_row_only = args.inject == Some(Inject::WrongRow);
     // Connect before anything is written, so a missing server leaves no run behind.
-    let mut pg = if args.benchmark == "BM-00" && !wrong_row_only {
-        Some(bench::Pg::connect(&args.database).await?)
-    } else {
-        None
-    };
+    let (mut pg, mut server) = (None, None);
+    if wrong_row_only {
+        // It times nothing, so it only asks the server for its facts.
+        let first = std::env::var("PGDATABASE").unwrap_or_else(|_| "postgres".into());
+        server = Some(bench::Server::connect(&first).await?);
+    } else if args.benchmark == "BM-00" {
+        let connected = bench::Server::connect(&args.database).await?;
+        pg = Some(bench::Pg::new(connected).await?);
+    }
 
     let run_id = format!("{}-{}", unix_ms(), std::process::id());
     let dir: PathBuf = ["bench", "results", "S000", &run_id].iter().collect();
@@ -385,7 +415,7 @@ async fn execute(args: &[String]) -> Result<(u8, Value), Fail> {
             &["status", "--porcelain", "--untracked-files=all", "--", ".", ":(exclude)bench/results"],
         )
         .map(|s| !s.is_empty()),
-        "kernel": ask("uname", &["-srm"]),
+        "client_kernel": ask("uname", &["-srm"]),
     });
     let mut record = Map::new();
     record.insert("format".into(), TOOL.into());
@@ -405,15 +435,23 @@ async fn execute(args: &[String]) -> Result<(u8, Value), Fail> {
     };
     // fixture-load has no connection of its own, so ask the loaded database.
     if args.benchmark == "fixture-load" && done.is_ok() {
-        match bench::Pg::connect(&args.database).await {
-            Ok(connected) => pg = Some(connected),
+        match bench::Server::connect(&args.database).await {
+            Ok(connected) => server = Some(connected),
             Err(fail) => done = Err(fail),
         }
     }
-    if let Some(pg) = &pg {
-        let debug = cfg!(debug_assertions);
-        let why = not_evidence(debug, &pg.server, &pg.settings, pinned_server(&pins));
-        record.insert("settings".into(), json!(pg.settings));
+    if let Some(facts) = pg.as_ref().map(|p| &p.server).or(server.as_ref()) {
+        let why = not_evidence(
+            cfg!(debug_assertions),
+            &facts.version,
+            &facts.settings,
+            pinned_server(&pins),
+            // Only BM-00 measures CPU time.
+            args.benchmark == "BM-00" && facts.cpu_missed,
+        );
+        record.insert("server".into(), facts.version.clone().into());
+        record.insert("server_kernel".into(), json!(facts.kernel));
+        record.insert("settings".into(), json!(facts.settings));
         record.insert("not_evidence".into(), json!(why));
         done = done.map(|j| gate(j, &why));
     }
@@ -533,18 +571,42 @@ mod tests {
             note: String::new(),
         };
         let good = "18.7 (Ubuntu 18.7-1.pgdg24.04+5)";
-        let ok = gate(pass(), &not_evidence(false, good, &fsync("on"), pinned));
+        let ok = gate(
+            pass(),
+            &not_evidence(false, good, &fsync("on"), pinned, false),
+        );
         assert_eq!(ok.status, Status::Match);
-        for (debug, server, setting) in [
-            (true, good, "on"),
-            (false, "17.12 (Homebrew)", "on"),
-            (false, "18.70", "on"),
-            (false, good, "off"),
+        for (debug, server, setting, cpu_missed) in [
+            (true, good, "on", false),
+            (false, "17.12 (Homebrew)", "on", false),
+            (false, "18.70", "on", false),
+            (false, good, "off", false),
+            (false, good, "on", true),
         ] {
-            let why = not_evidence(debug, server, &fsync(setting), pinned);
+            let why = not_evidence(debug, server, &fsync(setting), pinned, cpu_missed);
             let gated = gate(pass(), &why);
             assert_eq!(gated.status, Status::Inconclusive, "{server} {setting}");
             assert!(!gated.note.is_empty());
+        }
+    }
+
+    #[test]
+    fn full_and_shortened_timing() {
+        let plain = "run BM-00 --profile P0 --host h1 --database tyn_b";
+        let delay = format!("{plain} --inject delay:0.10");
+        for (text, timing, shortened) in [
+            (plain.to_string(), (300, 60), false),
+            (format!("{plain} --seconds 30"), (30, 30), true),
+            (delay.clone(), (30, 60), false),
+            (format!("{delay} --seconds 30"), (30, 60), false),
+            (format!("{delay} --seconds 29"), (29, 29), true),
+            (format!("{delay} --pairs 9"), (30, 60), true),
+        ] {
+            let got = args(&text).map(|a| (a.timing(), a.shortened()));
+            assert!(
+                matches!(got, Ok(g) if g == (timing, shortened)),
+                "{text}: {got:?}"
+            );
         }
     }
 

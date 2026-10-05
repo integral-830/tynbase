@@ -6,7 +6,8 @@ use crate::trial::{Rng, Sample};
 
 /// A p99 from fewer samples is not reported.
 const MIN_P99_SAMPLES: usize = 10_000;
-/// A shorter side is not evidence for a limit.
+/// A shorter A/A side is not evidence for a limit. A detection run is judged on
+/// what it finds, and its 30 seconds do not reach this.
 const MIN_COMMITS: usize = 100_000;
 /// Student t critical values for 2 to 9 pairs, two-sided, at the confidence that
 /// 2.93 standard errors have with 10 pairs (alpha 0.016757).
@@ -180,7 +181,7 @@ pub fn judge(sides: &[Side], metrics: &[Metric], injected: bool, short: bool) ->
         let note = "shortened run, never a pass for a limit";
         return result(Status::Inconclusive, vec![], note.into());
     }
-    if sides.iter().any(|s| s.commits < MIN_COMMITS) {
+    if !injected && sides.iter().any(|s| s.commits < MIN_COMMITS) {
         let note = "a run has fewer than 100000 commits";
         return result(Status::Inconclusive, vec![], note.into());
     }
@@ -286,6 +287,21 @@ mod tests {
         assert_eq!(
             (j.status, j.detected),
             (Status::Inconclusive, Vec::<&str>::new())
+        );
+    }
+
+    #[test]
+    fn a_detection_run_needs_no_minimum_of_commits() {
+        let thin = |b: f64| {
+            let mut s = sides(|_| b);
+            s.iter_mut().for_each(|side| side.commits = 30_000);
+            s
+        };
+        assert_eq!(judged(&thin(1100.0), true).detected, ["delay"]);
+        let missed = judged(&thin(1000.0), true);
+        assert_eq!(
+            (missed.status, missed.detected),
+            (Status::Mismatch, Vec::<&str>::new())
         );
     }
 

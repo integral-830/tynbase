@@ -65,7 +65,7 @@ pub trait Writer {
         Ok(())
     }
     /// Server CPU time used so far, if it can be read.
-    fn cpu_ns(&self) -> Option<u64> {
+    async fn cpu_ns(&mut self) -> Option<u64> {
         None
     }
 }
