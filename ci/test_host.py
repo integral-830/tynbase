@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import tempfile
+import tomllib
 import unittest
 
 import device
@@ -97,34 +98,78 @@ class Device(Fake):
 
 class Setup(Fake):
     ARGS = ["server", "--disk", NAME, "--listen", "10.0.0.1", "--load", "10.0.0.2"]
+    PINS = tomllib.loads((host_setup.ROOT / "versions.toml").read_text())
 
-    def setup_with(self, check, arguments=ARGS, user=None):
-        ran = []
+    def setup_with(self, arguments=ARGS, user=None, release=None, module=None, check=None):
+        self.ran, self.inputs, self.fetched = [], [], []
+        (self.tmp / "zfs-version").write_text((module or self.PINS["zfs"]["version"] + "-1") + "\n")
 
         def run(cmd, **options):
-            ran.append(cmd)
+            self.ran.append(cmd)
+            self.inputs.append(options.get("input", b"").decode())
             if cmd[:2] == ["install", "-d"]:
                 (self.tmp / "mnt" / "pg").mkdir(parents=True)
 
-        with contextlib.redirect_stdout(io.StringIO()):
-            host_setup.setup(host_setup.parse(arguments), run=run, check=check, mount=self.tmp / "mnt",
-                             facts=self.tmp / "facts.txt", user=user)
-        return ran
+        def fetch(url, sha):
+            self.fetched.append((url, sha))
+            return self.tmp / url.rsplit("/", 1)[1]
 
-    def test_only_the_approved_disk_is_formatted(self):
-        ran = self.setup_with(lambda name: self.check(name))
-        formats = [cmd for cmd in ran if cmd[0].startswith("mkfs")]
-        self.assertEqual(formats, [["mkfs.ext4", "-q", "-L", "tyn-data", f"/dev/disk/by-id/{NAME}"]])
-        self.assertIn("host all all 10.0.0.2/32 trust", (self.tmp / "mnt" / "pg" / "pg_hba.conf").read_text())
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            host_setup.setup(host_setup.parse(arguments), run=run, check=check or self.check, fetch=fetch,
+                             mount=self.tmp / "mnt", facts=self.tmp / "facts.txt", etc=self.tmp / "etc",
+                             cache=self.tmp / "cache", release=release or self.PINS["kernel"]["release"],
+                             loaded=self.tmp / "zfs-version", user=user)
+        return said.getvalue()
+
+    def destructive(self):
+        return [c for c in self.ran if c[0] in ("mkfs.ext4", "zpool", "zfs", "wipefs") and "get" not in c]
+
+    def test_the_pool_is_made_on_the_approved_disk_only(self):
+        self.setup_with()
+        self.assertEqual(self.destructive(), [
+            ["zpool", "create", "-o", "autotrim=off", "-O", "mountpoint=none", "tyn", f"/dev/disk/by-id/{NAME}"],
+            ["zfs", "create", "-o", f"mountpoint={self.tmp / 'mnt'}", "-o", "recordsize=16K", "-o",
+             "compression=lz4", "-o", "direct=disabled", "tyn/stock"]])
+        self.assertEqual((self.tmp / "etc" / "modprobe.d" / "tyn-zfs.conf").read_text(),
+                         "options zfs zfs_arc_max=68719476736 zfs_bclone_enabled=0\n")
+        self.assertEqual(self.fetched, [(self.PINS["zfs"]["url"], self.PINS["zfs"]["sha256"])])
+
+    def test_only_the_case_roles_log_in_without_the_password(self):
+        said = self.setup_with()
+        self.assertEqual((self.tmp / "mnt" / "pg" / "pg_hba.conf").read_text(),
+                         "host /^tyn_oracle_ tyn_writer,tyn_other 10.0.0.2/32 trust\n"
+                         "local all all scram-sha-256\n"
+                         "host all all 10.0.0.2/32 scram-sha-256\n")
+        kept = self.tmp / "etc" / "tyn" / "pgpassword"
+        secret = kept.read_text().strip()
+        self.assertGreater(len(secret), 30)
+        self.assertEqual(kept.stat().st_mode & 0o777, 0o600)
+        self.assertIn(f"ALTER ROLE postgres PASSWORD '{secret}';\n", self.inputs)
+        shown = said + " ".join(word for cmd in self.ran for word in cmd) + (self.tmp / "facts.txt").read_text()
+        self.assertNotIn(secret, shown)
 
     def test_a_disk_with_a_signature_is_never_touched(self):
         self.answers["blkid"] = (0, 'TYPE="ext4"', "")
-        ran = []
-        with self.assertRaises(device.Refused), contextlib.redirect_stdout(io.StringIO()):
-            host_setup.setup(host_setup.parse(self.ARGS), run=lambda cmd, **_: ran.append(cmd),
-                             check=lambda name: self.check(name))
-        self.assertEqual([c for c in ran if c[0] in ("mkfs.ext4", "mount", "wipefs")], [])
-        print("  setup refused: a disk with a signature, nothing formatted")
+        with self.assertRaises(device.Refused):
+            self.setup_with()
+        self.assertEqual(self.destructive(), [])
+        print("  setup refused: a disk with a signature, no pool made")
+
+    def test_another_kernel_or_module_is_refused(self):
+        with self.assertRaises(device.Refused):
+            self.setup_with(release="6.8.0-1000-aws")
+        self.assertEqual(self.ran, [])
+        with self.assertRaises(device.Refused):
+            self.setup_with(module="2.2.2-0ubuntu9")
+        self.assertEqual(self.destructive(), [])
+
+    def test_the_kernel_step_touches_no_disk(self):
+        self.setup_with(["kernel"])
+        self.assertEqual(self.destructive(), [])
+        self.assertEqual([sha for _, sha in self.fetched], list(self.PINS["kernel"]["files"].values()))
+        grub = (self.tmp / "etc" / "default" / "grub.d" / "99-tyn.cfg").read_text()
+        self.assertIn(self.PINS["kernel"]["release"], grub)
+        self.assertEqual(self.ran[-1], ["update-grub"])
 
     def test_a_disk_name_and_private_addresses_are_needed(self):
         for arguments in (["server", "--listen", "10.0.0.1", "--load", "10.0.0.2"],
@@ -135,9 +180,10 @@ class Setup(Fake):
             print(f"  setup refused: {said.getvalue().strip().splitlines()[-1]}")
 
     def test_the_load_host_formats_nothing(self):
-        ran = self.setup_with(None, ["load"], user="operator")
-        self.assertEqual([c for c in ran if c[0] in ("mkfs.ext4", "mount")], [])
-        self.assertEqual(ran[-1], ["runuser", "-u", "operator", "--", "rustup", "toolchain", "install", "1.100.1"])
+        self.setup_with(["load"], user="operator")
+        self.assertEqual(self.destructive(), [])
+        version = self.PINS["rust"]["version"]
+        self.assertEqual(self.ran[-1], ["runuser", "-u", "operator", "--", "rustup", "toolchain", "install", version])
 
 
 if __name__ == "__main__":

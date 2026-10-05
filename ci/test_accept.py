@@ -21,6 +21,8 @@ class Hosts:
         self.root, self.commands, self.runs = root, [], 0
         self.server = {"version": PINS["postgresql"]["version"] + " (Ubuntu)", "fsync": "on", "prepared": "4",
                        "other_host": True, "settings": {}}
+        self.measured = {"kernel": PINS["kernel"]["release"], "zfs": PINS["zfs"]["version"] + "-1",
+                         "open_logins": 0, "strong_roles": 0}
         self.dirty = self.left = ""
         self.verdicts, self.broken, self.test_code = {}, ("mismatch", ["script_writes"]), 0
         self.records = {}  # fields that replace those of a run record, by kind of run
@@ -33,6 +35,8 @@ class Hosts:
         if cmd[0] == "psql":
             text = cmd[-1]
             out = json.dumps(self.server) if text == accept.SERVER else self.left if text == accept.LEFT else ""
+            if text == accept.HOST:
+                out = json.dumps(self.measured)
             return 0, out, ""
         if cmd[0] == "git":
             return 0, "abc\n" if cmd[1] == "rev-parse" else self.dirty, ""
@@ -64,8 +68,6 @@ class Hosts:
             kind, record = "aa", {"status": "match", "metrics": metrics, "note": ""}
         record = {"run_id": f"run-{self.runs}", "shortened": False, "detected": [],
                   "versions": {"git_sha": "abc"}, "not_evidence": [], **record}
-        if kind == "wrong_row":
-            del record["not_evidence"]  # as the harness writes it
         record.update(self.records.get(kind, {}))
         folder = pathlib.Path("bench", "results", "S000", record["run_id"])
         (self.root / folder / "raw").mkdir(parents=True)
@@ -114,7 +116,12 @@ class Rehearsal(unittest.TestCase):
         def server(**fields):
             return lambda hosts: hosts.server.update(fields)
 
-        for options in ({"host": "H2"}, {"facts": False}, {"python": "3.0.0"},
+        def measured(**fields):
+            return lambda hosts: hosts.measured.update(fields)
+
+        for options in ({"change": measured(kernel="6.8.0-1000-aws")}, {"change": measured(zfs="2.2.2-0ubuntu9")},
+                        {"change": measured(open_logins=1)}, {"change": measured(strong_roles=1)},
+                        {"host": "H2"}, {"facts": False}, {"python": "3.0.0"},
                         {"change": lambda h: setattr(h, "dirty", " M ci/run")},
                         {"change": server(version="17.1")}, {"change": server(fsync="off")},
                         {"change": server(prepared="0")},
@@ -174,15 +181,16 @@ class Rehearsal(unittest.TestCase):
             self.assertEqual(status, "inconclusive", run.summary)
             self.assertEqual(self.ran(hosts, "delay:0.10"), 10, "an open result does not end the window")
 
-    def test_results_hold_no_server_address(self):
+    def test_results_hold_no_server_address_or_password(self):
         def change(hosts):
-            hosts.reply = lambda status, **fields: (4, '{"status": "unfinished"}\n', "no route to 10.9.8.7")
+            hosts.reply = lambda status, **fields: (4, '{"status": "unfinished"}\n', "no route to 10.9.8.7 with pw-7f3a9")
 
-        with unittest.mock.patch.dict("os.environ", {"PGHOST": "10.9.8.7"}):
+        with unittest.mock.patch.dict("os.environ", {"PGHOST": "10.9.8.7", "PGPASSWORD": "pw-7f3a9"}):
             _, run, _, root = self.run_accept(change)
         kept = [p.read_text() for p in (root / "tests").rglob("*") if p.is_file()]
         self.assertNotIn("10.9.8.7", "".join(kept))
-        self.assertIn("no route to <server>", "".join(kept))
+        self.assertNotIn("pw-7f3a9", "".join(kept))
+        self.assertIn("no route to <server> with <password>", "".join(kept))
 
     def test_a_dry_run_cannot_pass(self):
         status, run, hosts, root = self.run_accept(dry=True, host=None, facts=False)

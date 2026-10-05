@@ -40,6 +40,19 @@ LEFT = ("SELECT datname FROM pg_database WHERE datname LIKE 'tyn\\_%' "
         "UNION ALL SELECT rolname FROM pg_roles WHERE rolname LIKE 'tyn\\_%'")
 
 
+# Read on the measured host: what it runs, and who may log in without a password.
+HOST = ("SELECT json_build_object("
+        "'kernel', rtrim(pg_read_file('/proc/sys/kernel/osrelease'), E'\\n'), "
+        "'zfs', rtrim(pg_read_file('/sys/module/zfs/version'), E'\\n'), "
+        "'open_logins', (SELECT count(*) FROM pg_hba_file_rules "
+        "WHERE auth_method IS DISTINCT FROM 'scram-sha-256' AND NOT coalesce(auth_method = 'trust' "
+        "AND type = 'host' AND netmask = '255.255.255.255' AND database = ARRAY['/^tyn_oracle_'] "
+        "AND user_name <@ ARRAY['tyn_writer', 'tyn_other'], false)), "
+        "'strong_roles', (SELECT count(*) FROM pg_roles r WHERE r.rolname IN ('tyn_writer', 'tyn_other') "
+        "AND (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls "
+        "OR EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member = r.oid))))")
+
+
 class Stop(Exception):
     def __init__(self, status, what):
         super().__init__(what)
@@ -76,15 +89,19 @@ class Accept:
 
     # Running commands
 
+    def scrub(self, text):
+        """Results hold neither the server address nor the password."""
+        for name, mark in (("PGHOST", "<server>"), ("PGPASSWORD", "<password>")):
+            if value := self.env.get(name):
+                text = text.replace(value, mark)
+        return text
+
     def call(self, name, cmd, extra=None):
         cmd = [str(c) for c in cmd]
         self.calls += 1
         print(f"accept: {name}", flush=True)
         code, out, err = self.run(cmd, {**self.env, **(extra or {})}, self.root)
-        if address := self.env.get("PGHOST"):  # error texts of psql name the server
-            out_kept, err_kept = out.replace(address, "<server>"), err.replace(address, "<server>")
-        else:
-            out_kept, err_kept = out, err
+        out_kept, err_kept = self.scrub(out), self.scrub(err)  # error texts of psql name the server
         (self.stage / "logs").mkdir(parents=True, exist_ok=True)
         (self.stage / "logs" / f"{self.calls:03}-{name}.log").write_text(
             f"$ {' '.join(cmd)}\nexit {code}\n--- stdout\n{out_kept}--- stderr\n{err_kept}", encoding="utf-8")
@@ -142,9 +159,7 @@ class Accept:
         if record.get("status") != line["status"]:
             raise Stop("unfinished", f"{name}: run.json and the last line disagree")
         if not self.dry:
-            # A wrong-row run times nothing, and the harness writes no not_evidence list for it.
-            stated = "wrong-row" in options or record.get("not_evidence") == []
-            if record.get("shortened") is not False or not stated or record.get("not_evidence"):
+            if record.get("shortened") is not False or record.get("not_evidence") != []:
                 raise Stop("mismatch", f"{name}: the record says it is not evidence: "
                                        f"{record.get('not_evidence') or record.get('note')}")
             if record.get("versions", {}).get("git_sha") != self.sha:
@@ -167,6 +182,11 @@ class Accept:
         if self.dry:
             return []
         pins = tomllib.loads((ROOT / "versions.toml").read_text())
+        try:
+            measured = json.loads(self.sql("measured-host", HOST))
+        except Stop:  # not Linux, or no ZFS: one reason among the others
+            measured = {}
+        self.summary["measured_host"] = measured
         self.sha = self.ask("git-head", ["git", "rev-parse", "HEAD"])
         dirty = self.ask("git-status", ["git", "status", "--porcelain", "--untracked-files=all", "--", ".",
                                         ":(exclude)bench/results", ":(exclude)tests/results"])
@@ -184,6 +204,13 @@ class Accept:
             "max_prepared_transactions is 0": server["prepared"] != "0",
             "the load must come from another host: connect to the server's network address":
                 server["other_host"] is True,
+            "the server's kernel, ZFS version and login rules cannot be read": bool(measured),
+            f"the server kernel is {measured.get('kernel')}, not the pin":
+                measured.get("kernel") == pins["kernel"]["release"],
+            f"ZFS is {measured.get('zfs')}, not the pin":
+                str(measured.get("zfs")).split("-")[0] == pins["zfs"]["version"],
+            "a login other than the two case roles works without a password": measured.get("open_logins") == 0,
+            "a case role has rights on the server": measured.get("strong_roles") == 0,
         }
         self.summary["sha"] = self.sha
         return [reason for reason, good in checks.items() if not good]
@@ -298,8 +325,8 @@ class Accept:
             status, problem = "unfinished", f"{type(error).__name__}: {error}"
         if status == "match" and (self.open or self.dry):
             status, problem = "inconclusive", "; ".join(self.open) or "a dry run is not evidence"
-        if problem and self.env.get("PGHOST"):
-            problem = problem.replace(self.env["PGHOST"], "<server>")
+        if problem:
+            problem = self.scrub(problem)
         self.summary.update(status=status, problem=problem)
         self.write("accept.json", self.summary)
         folder = self.stage

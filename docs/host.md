@@ -2,7 +2,7 @@
 
 Two hosts in one zone, both Ubuntu 24.04 amd64 with a private network between them:
 
-- the **measured host** (H1) runs PostgreSQL on its data disk;
+- the **measured host** (H1) runs PostgreSQL on a ZFS pool on its data disk;
 - the **load host** runs every client: `ci/run accept`, the checker and the timing harness.
 
 Load therefore always comes from the other host. `ci/run accept` refuses to start unless the server sees the client on a network address other than its own, so a socket or a loopback connection is refused.
@@ -13,29 +13,50 @@ Clone the tree at the commit under test on both hosts. The two addresses are the
 
 ```sh
 # measured host
-sudo python3 ci/device.py <by-id name>      # read only, refuses on any doubt
+sudo python3 ci/host_setup.py kernel        # pinned kernel, made the boot default
+sudo reboot                                 # a reboot keeps the local disk, a stop erases it
 sudo python3 ci/host_setup.py server --disk <by-id name> --listen <measured address> --load <load address>
 # load host
 sudo python3 ci/host_setup.py load
 ```
 
-`device.py` needs `zpool`, which the server setup installs before it runs the same check. Before that, a run by hand refuses.
+The server setup builds the pinned OpenZFS from source, checks the disk with `ci/device.py` and only then creates the pool `tyn` on it. A disk with a signature is never touched, so the setup does not repair or repeat itself. `ci/device.py` only reads and can be run again by hand.
 
-The server setup formats only the named disk, with ext4, and only after the check passes. A disk with a signature is never touched, so it does not repair or repeat a setup. The server accepts network connections from the load address alone, without a password, so no credential is stored. Use it only on a disposable host on a private network.
+| Setting | Value |
+|---|---|
+| Pool | `autotrim=off`, `ashift` as detected |
+| Dataset `tyn/stock` | `recordsize=16K`, `compression=lz4`, `direct=disabled`, `sync=standard` |
+| ZFS module | `zfs_bclone_enabled=0`, cache limit 64 GiB |
+| PostgreSQL | stock settings, `max_prepared_transactions=4` |
+
+`recordsize` and `compression` follow the seed datasets, so that later comparisons differ in the method and not in the disk settings.
+
+## Logins
+
+The server listens on the private address only. Every login needs a password, with one exception: the two case roles `tyn_writer` and `tyn_other`, which may only read and write the test table, from the load host, into databases named `tyn_oracle_*`.
+
+The password is made during setup and kept in `/etc/tyn/pgpassword`, readable by root only. Pass it to the load host without showing it, from the operator's machine:
+
+```sh
+ssh <measured> sudo cat /etc/tyn/pgpassword | ssh <load> 'umask 077; cat > ~/.tyn-pgpassword'
+```
+
+The connection is not encrypted. Use it only between two disposable hosts on a private network, with synthetic data.
 
 Copy `target/host-facts.txt` from the measured host to the load host.
 
 ## Acceptance run
 
-On the load host, in a clean tree. The run takes about a day, so start it where a lost connection does not end it.
+On the load host, in a clean tree. Start it where a lost connection does not end it.
 
 ```sh
 export PGHOST=<measured address> PGPORT=5432 PGUSER=postgres PGDATABASE=postgres
+export PGPASSWORD="$(cat ~/.tyn-pgpassword)"
 export PATH="$PWD/target/pins/python/bin:$PATH"
-nohup python3 ci/run accept S000 --host H1 --host-facts host-facts.txt > ../accept.log 2>&1 &
+nohup python3 ci/run accept S000 --host H1 --host-facts ../host-facts.txt > ../accept.log 2>&1 &
 ```
 
-Keep the facts file and the log outside the tree, or the tree is not clean.
+Keep the facts file and the log outside the tree, or the tree is not clean. The run refuses another kernel or ZFS version, any other login without a password, and a case role with rights on the server.
 
 It runs, in this order: 30 loads of 1 GiB, K01 to K20 through the checker, the damaged K02, a server killed during a case, a truncated export, BM-00.a, BM-00.b and the removal of the fixture database. BM-01.c is counted from the case runs. It stops at the first wrong verdict. An open result (`inconclusive`) does not stop it. The killed server and the truncated export use a throwaway server on the load host.
 
@@ -49,10 +70,6 @@ python3 ci/with_postgres.py python3 ci/run accept S000 --dry-run
 
 Small tables and short runs on any server. Output goes to `target/ci/accept/` with a `NOT_EVIDENCE` file. It never returns `match`.
 
-## Known gaps
+## Not yet tried on real hosts
 
-- **CPU per commit.** The harness reads it from the server's processes on its own machine. From the load host it cannot, so BM-00.a ends `inconclusive` and the acceptance run cannot return `match`.
-- **Run time of BM-00.b.** The harness counts a delay run as evidence only with 10 pairs of 5 minutes, about 2 hours. Ten such runs take about 20 hours, not the 30 minutes per run in the budget.
-- **Wrong-row runs** write no `not_evidence` list, so their records cannot say that they are not evidence.
-- **Measured host facts.** `run.json` records the kernel of the load host. The facts of the measured host are only in the facts file.
-- **ZFS and kernel** have no pin in `versions.toml`. No pool is made. `zfsutils-linux` from Ubuntu is installed only to list pools.
+`ci/host_setup.py` has only run against fake commands. The kernel install and boot order, the ZFS build against that kernel, the pool creation and the connection between two hosts are first tried in the window.
