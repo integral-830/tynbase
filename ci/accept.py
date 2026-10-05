@@ -27,6 +27,9 @@ from generate import FULL_ROWS  # noqa: E402
 TOOL = "tyn-accept/1"
 EXIT = {"match": 0, "mismatch": 1, "usage": 2, "inconclusive": 3, "unfinished": 4}
 CASES = [f"k{n:02}" for n in range(1, 21)]
+# What the facts file of the measured host must show for the dataset under the server.
+DATASET = [f"tyn/stock\t{name}\t{value}\t" for name, value in
+           (("recordsize", "16K"), ("compression", "lz4"), ("sync", "standard"), ("direct", "disabled"))]
 DATABASE = "tyn_accept"
 LOADS, INJECTIONS = 30, 10
 METRICS = {"commit_p99", "commit_mean", "commit_median", "cpu_per_commit"}
@@ -44,6 +47,9 @@ LEFT = ("SELECT datname FROM pg_database WHERE datname LIKE 'tyn\\_%' "
 HOST = ("SELECT json_build_object("
         "'kernel', rtrim(pg_read_file('/proc/sys/kernel/osrelease'), E'\\n'), "
         "'zfs', rtrim(pg_read_file('/sys/module/zfs/version'), E'\\n'), "
+        "'on_pool', EXISTS (SELECT 1 FROM regexp_split_to_table(pg_read_file('/proc/mounts'), E'\\n') AS m "
+        "WHERE split_part(m, ' ', 1) = 'tyn/stock' AND split_part(m, ' ', 3) = 'zfs' "
+        "AND starts_with(current_setting('data_directory'), split_part(m, ' ', 2) || '/')), "
         "'open_logins', (SELECT count(*) FROM pg_hba_file_rules "
         "WHERE auth_method IS DISTINCT FROM 'scram-sha-256' AND NOT coalesce(auth_method = 'trust' "
         "AND type = 'host' AND netmask = '255.255.255.255' AND database = ARRAY['/^tyn_oracle_'] "
@@ -111,7 +117,7 @@ class Accept:
         """Output of a command that must succeed."""
         code, out, err = self.call(name, cmd)
         if code:
-            raise Stop("unfinished", f"{name} ended with {code}: {err.strip()[-300:]}")
+            raise Stop("unfinished", f"{name} ended with {code}: {self.scrub(err.strip())[-300:]}")
         return out.strip()
 
     def sql(self, name, text):
@@ -126,7 +132,7 @@ class Accept:
         except (IndexError, KeyError, TypeError, ValueError):
             agreed = False
         if not agreed:
-            raise Stop("unfinished", f"{name} gave exit {code} without a matching result: {err.strip()[-300:]}")
+            raise Stop("unfinished", f"{name} gave exit {code} without a matching result: {self.scrub(err.strip())[-300:]}")
         return line
 
     def collect(self):
@@ -160,7 +166,8 @@ class Accept:
             raise Stop("unfinished", f"{name}: run.json and the last line disagree")
         if not self.dry:
             if record.get("shortened") is not False or record.get("not_evidence") != []:
-                raise Stop("mismatch", f"{name}: the record says it is not evidence: "
+                # Such a run can show neither a pass nor a fault.
+                raise Stop("inconclusive", f"{name}: the record says it is not evidence: "
                                        f"{record.get('not_evidence') or record.get('note')}")
             if record.get("versions", {}).get("git_sha") != self.sha:
                 raise Stop("mismatch", f"{name}: the run is not of the checked-out commit")
@@ -205,6 +212,9 @@ class Accept:
             "the load must come from another host: connect to the server's network address":
                 server["other_host"] is True,
             "the server's kernel, ZFS version and login rules cannot be read": bool(measured),
+            "the server's data is not on the dataset tyn/stock": measured.get("on_pool") is True,
+            "the facts file does not show the dataset settings":
+                bool(facts) and facts.is_file() and all(line in facts.read_text(errors="replace") for line in DATASET),
             f"the server kernel is {measured.get('kernel')}, not the pin":
                 measured.get("kernel") == pins["kernel"]["release"],
             f"ZFS is {measured.get('zfs')}, not the pin":
@@ -241,6 +251,14 @@ class Accept:
                 status = line["status"] if line["status"] in ("usage", "unfinished") else "mismatch"
                 raise Stop(status, f"{case}: wrong or missing verdict")
 
+    def scripts(self):
+        """Each case script writes what its record says. Some cases name no keys, so the verdict cannot show it."""
+        for case in CASES:
+            line = self.tool(f"audit-{case}", [self.py, "-B", "tools/oracle/check.py", "audit", case])
+            if line["status"] != "match":
+                status = line["status"] if line["status"] in ("usage", "unfinished") else "mismatch"
+                raise Stop(status, f"{case}: the script does not write what its record says")
+
     def broken_k02(self):
         line = self.tool("broken-k02", [self.py, "-B", "tools/oracle/check.py", "audit", "k02", "--script",
                                         "fixtures/kcases/broken/k02.sql"])
@@ -253,7 +271,7 @@ class Accept:
         code, _, err = self.call(name, [self.py, "-B", "ci/with_postgres.py", self.py, "-B", "-m", "unittest",
                                         f"dbtest_check.Server.{test}"], {"PYTHONPATH": "tools/oracle"})
         if code:
-            raise Stop("mismatch" if code == 1 else "unfinished", f"{name} failed: {err.strip()[-300:]}")
+            raise Stop("mismatch" if code == 1 else "unfinished", f"{name} failed: {self.scrub(err.strip())[-300:]}")
 
     def killed_server(self):
         self.server_test("killed-server", "test_stopped_server_is_unfinished")
@@ -300,7 +318,7 @@ class Accept:
         if left:
             raise Stop("mismatch", f"undo left: {left}")
 
-    STEPS = (loads, cases, broken_k02, killed_server, truncated_export, bm00a, bm00b, undo)
+    STEPS = (loads, scripts, cases, broken_k02, killed_server, truncated_export, bm00a, bm00b, undo)
 
     def accept(self, host=None, facts=None):
         """Run everything and return the status. A dry run can never return `match`."""

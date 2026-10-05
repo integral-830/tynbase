@@ -22,9 +22,10 @@ class Hosts:
         self.server = {"version": PINS["postgresql"]["version"] + " (Ubuntu)", "fsync": "on", "prepared": "4",
                        "other_host": True, "settings": {}}
         self.measured = {"kernel": PINS["kernel"]["release"], "zfs": PINS["zfs"]["version"] + "-1",
-                         "open_logins": 0, "strong_roles": 0}
+                         "on_pool": True, "open_logins": 0, "strong_roles": 0}
         self.dirty = self.left = ""
         self.verdicts, self.broken, self.test_code = {}, ("mismatch", ["script_writes"]), 0
+        self.audits = {}
         self.records = {}  # fields that replace those of a run record, by kind of run
 
     def reply(self, status, **fields):
@@ -47,7 +48,7 @@ class Hosts:
         if "ci/with_postgres.py" in cmd:
             return self.test_code, "", ""
         if "audit" in cmd:
-            status, detected = self.broken
+            status, detected = self.broken if "--script" in cmd else self.audits.get(cmd[-1], ("match", []))
             return self.reply(status, detected=detected)
         case = cmd[-1]
         record = json.loads((accept.ROOT / "fixtures" / "kcases" / f"{case}.json").read_text())
@@ -82,7 +83,7 @@ class Rehearsal(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         root = pathlib.Path(folder.name)
-        (root / "facts.txt").write_text("cpu\n")
+        (root / "facts.txt").write_text("cpu\n" + "".join(f"{line}local\n" for line in accept.DATASET))
         hosts = Hosts(root)
         change(hosts)
         run = accept.Accept(root, dry=dry, run=hosts, python_version=python)
@@ -99,7 +100,7 @@ class Rehearsal(unittest.TestCase):
         status, run, hosts, root = self.run_accept()
         self.assertEqual(status, "match", run.summary)
         self.assertEqual([self.ran(hosts, t) for t in ("fixture-load", "audit k02", "delay:0.10", "wrong-row")],
-                         [1, 1, 10, 10])
+                         [1, 2, 10, 10])  # K02 is audited as written and damaged
         self.assertEqual(self.ran(hosts, "--release"), 22, "a debug build is never evidence")
         self.assertEqual(self.ran(hosts, "--seconds"), 0)
         results = root / "tests" / "results" / "S000" / run.attempt
@@ -119,7 +120,8 @@ class Rehearsal(unittest.TestCase):
         def measured(**fields):
             return lambda hosts: hosts.measured.update(fields)
 
-        for options in ({"change": measured(kernel="6.8.0-1000-aws")}, {"change": measured(zfs="2.2.2-0ubuntu9")},
+        for options in ({"change": measured(on_pool=False)}, {"change": measured(kernel="6.8.0-1000-aws")},
+                        {"change": measured(zfs="2.2.2-0ubuntu9")},
                         {"change": measured(open_logins=1)}, {"change": measured(strong_roles=1)},
                         {"host": "H2"}, {"facts": False}, {"python": "3.0.0"},
                         {"change": lambda h: setattr(h, "dirty", " M ci/run")},
@@ -150,11 +152,11 @@ class Rehearsal(unittest.TestCase):
                 ("unfinished", lambda h: setattr(h, "test_code", 4)),
                 ("mismatch", records("loads", status="mismatch")),
                 ("mismatch", records("loads", rows=10_000)),
-                ("mismatch", records("loads", not_evidence=["fsync is not on"])),
+                ("inconclusive", records("loads", not_evidence=["fsync is not on"])),
                 ("mismatch", records("aa", status="mismatch", detected=["delay"])),
                 ("mismatch", records("delay", status="inconclusive", detected=[])),
-                ("mismatch", records("delay", not_evidence=["debug build of the harness"])),
-                ("mismatch", records("delay", shortened=True)),
+                ("inconclusive", records("delay", not_evidence=["debug build of the harness"])),
+                ("inconclusive", records("delay", shortened=True)),
                 ("mismatch", records("delay", versions={"git_sha": "other"})),
                 ("mismatch", records("wrong_row", detected=[])),
                 ("unfinished", records("wrong_row", status="unfinished")),
@@ -180,6 +182,11 @@ class Rehearsal(unittest.TestCase):
             status, run, hosts, _ = self.run_accept(change)
             self.assertEqual(status, "inconclusive", run.summary)
             self.assertEqual(self.ran(hosts, "delay:0.10"), 10, "an open result does not end the window")
+
+    def test_a_script_that_writes_other_keys_stops(self):
+        status, run, hosts, _ = self.run_accept(lambda h: h.audits.update(k15=("mismatch", ["script_writes"])))
+        self.assertEqual(status, "mismatch", run.summary)
+        self.assertEqual(self.ran(hosts, "BM-00"), 0)
 
     def test_results_hold_no_server_address_or_password(self):
         def change(hosts):

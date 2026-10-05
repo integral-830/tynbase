@@ -23,7 +23,7 @@ class Server(unittest.TestCase):
         self.assertEqual((code, out["status"], out["evidence"]), (3, "inconclusive", False), err)
         summary = json.loads((pathlib.Path(out["results"]) / "accept.json").read_text())
         self.assertEqual([s["step"] for s in summary["steps"] if s["done"]],
-                         ["loads", "cases", "broken_k02", "killed_server", "truncated_export", "bm00a", "bm00b",
+                         ["loads", "scripts", "cases", "broken_k02", "killed_server", "truncated_export", "bm00a", "bm00b",
                           "undo"])
 
     def test_a_server_on_the_same_host_is_refused(self):
