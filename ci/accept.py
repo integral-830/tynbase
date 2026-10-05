@@ -180,14 +180,12 @@ class Accept:
     # Before anything is changed
 
     def preflight(self, host, facts):
-        """Every reason against starting. A dry run needs only a server."""
+        """Every reason against starting. A dry run starts anyway and records them."""
         try:
             server = json.loads(self.sql("server", SERVER))
         except Stop as stop:  # no server at the start is a missing prerequisite
             raise Stop("usage", str(stop)) from None
         self.summary["server"] = server
-        if self.dry:
-            return []
         pins = tomllib.loads((ROOT / "versions.toml").read_text())
         try:
             measured = json.loads(self.sql("measured-host", HOST))
@@ -223,7 +221,11 @@ class Accept:
             "a case role has rights on the server": measured.get("strong_roles") == 0,
         }
         self.summary["sha"] = self.sha
-        return [reason for reason, good in checks.items() if not good]
+        against = [reason for reason, good in checks.items() if not good]
+        if self.dry:  # a rehearsal on real hosts shows here what a real run would refuse
+            self.summary["would_refuse"] = against
+            return []
+        return against
 
     # The steps, in order
 

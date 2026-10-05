@@ -62,6 +62,8 @@ def parse(arguments):
     server.add_argument("--disk", required=True)
     server.add_argument("--listen", required=True, type=address)
     server.add_argument("--load", required=True, type=address)
+    # A small spare disk is enough to try the setup. Every other disk check stays.
+    server.add_argument("--rehearsal", action="store_true")
     return parser.parse_args(arguments)
 
 
@@ -131,7 +133,8 @@ def setup(options, run=system, check=device.check, fetch=install_pins.fetch, mou
     if have.split("-")[0] != zfs["version"]:
         raise device.Refused(f"the loaded ZFS module is {have}, not {zfs['version']}")
 
-    check(options.disk)  # right before the only destructive command
+    floor = device.REHEARSAL_BYTES if options.rehearsal else device.MIN_BYTES
+    check(options.disk, min_bytes=floor)  # right before the only destructive command
     # No -f: zpool itself also refuses a disk that it sees in use.
     run(["zpool", "create", "-o", "autotrim=off", "-O", "mountpoint=none", POOL, f"/dev/disk/by-id/{options.disk}"])
     run(["zfs", "create", "-o", f"mountpoint={mount}", "-o", "recordsize=16K", "-o", "compression=lz4",

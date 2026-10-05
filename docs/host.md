@@ -64,6 +64,16 @@ It runs, in this order: 30 loads of 1 GiB, the write audit of every case script,
 
 Results are in `tests/results/S000/<attempt>/` and `bench/results/S000/<run id>/`, each folder with `SHA256SUMS`. Copy them off the host and check them with `sha256sum -c SHA256SUMS`. Keep failed attempts. Undo ends by deleting both checkouts, after the copy is checked.
 
+## Rehearsal on small hosts
+
+It tries the setup and the whole run on real machines and measures nothing. Any two small amd64 machines on a private network will do, and any spare disk of 10 GB or more. Set up as above, adding `--rehearsal` to the `server` command, then on the load host:
+
+```sh
+python3 ci/run accept S000 --dry-run --host-facts ../host-facts.txt
+```
+
+It ends `inconclusive`, never `match`. In `accept.json`, `would_refuse` lists what a real run would stop on. On correct small hosts it holds only the host name.
+
 ## Dry run
 
 ```sh

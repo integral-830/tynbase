@@ -148,6 +148,16 @@ class Setup(Fake):
         shown = said + " ".join(word for cmd in self.ran for word in cmd) + (self.tmp / "facts.txt").read_text()
         self.assertNotIn(secret, shown)
 
+    def test_a_small_disk_needs_the_rehearsal_option(self):
+        self.disks[1]["size"] = 20 * 2**30
+        with self.assertRaises(device.Refused):
+            self.setup_with()
+        self.assertEqual(self.destructive(), [])
+        (self.tmp / "mnt" / "pg").mkdir(parents=True, exist_ok=True)
+        (self.tmp / "mnt" / "pg").rmdir()
+        self.setup_with([*self.ARGS, "--rehearsal"])
+        self.assertEqual([c[0] for c in self.destructive()], ["zpool", "zfs"])
+
     def test_a_disk_with_a_signature_is_never_touched(self):
         self.answers["blkid"] = (0, 'TYPE="ext4"', "")
         with self.assertRaises(device.Refused):

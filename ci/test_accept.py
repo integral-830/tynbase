@@ -199,6 +199,10 @@ class Rehearsal(unittest.TestCase):
         self.assertNotIn("pw-7f3a9", "".join(kept))
         self.assertIn("no route to <server> with <password>", "".join(kept))
 
+    def test_a_dry_run_records_what_a_real_run_would_refuse(self):
+        _, run, _, _ = self.run_accept(lambda h: h.measured.update(on_pool=False), dry=True, host="H1")
+        self.assertEqual(run.summary["would_refuse"], ["the server's data is not on the dataset tyn/stock"])
+
     def test_a_dry_run_cannot_pass(self):
         status, run, hosts, root = self.run_accept(dry=True, host=None, facts=False)
         self.assertEqual(status, "inconclusive", run.summary)

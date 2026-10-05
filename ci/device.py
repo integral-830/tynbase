@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 MIN_BYTES = 3_700_000_000_000  # the data disk of H1
+REHEARSAL_BYTES = 10_000_000_000  # a rehearsal times nothing, so any spare disk will do
 NO_POOLS = "no pools available to import"
 
 
@@ -39,7 +40,8 @@ def require(good, reason):
         raise Refused(reason)
 
 
-def check(name, run=system, by_id="/dev/disk/by-id", swaps="/proc/swaps", sysfs="/sys/class/block", euid=None):
+def check(name, run=system, by_id="/dev/disk/by-id", swaps="/proc/swaps", sysfs="/sys/class/block", euid=None,
+          min_bytes=MIN_BYTES):
     """Return the device path of an empty, unused disk, or raise."""
     # Without root a probe can report nothing for a disk it could not read.
     require((os.geteuid() if euid is None else euid) == 0, "not run as root")
@@ -74,7 +76,7 @@ def check(name, run=system, by_id="/dev/disk/by-id", swaps="/proc/swaps", sysfs=
     code, out, err = run(["zpool", "import"])
     said = (out + err).strip()
     require((said == NO_POOLS and code in (0, 1)) or (not said and code == 0), "zpool import lists something or failed")
-    require(disk["size"] >= MIN_BYTES, f"the disk has {disk['size']} bytes, fewer than {MIN_BYTES}")
+    require(disk["size"] >= min_bytes, f"the disk has {disk['size']} bytes, fewer than {min_bytes}")
     return device
 
 
