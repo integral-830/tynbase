@@ -72,7 +72,7 @@ For a measured host smaller than H1, with a data disk of at least 900 GB. It run
 python3 ci/run accept S000 --host H1-reduced --host-facts ../host-facts.txt
 ```
 
-Every result names `H1-reduced`, `correctness-only` and what was not measured. A run that claims `H1` refuses a host set up this way.
+`accept.json` and the last line of the run name `H1-reduced`, `correctness-only` and what was not measured. A `match` there is about correctness only. The other result files do not repeat this, so keep them together with `accept.json`. A run that claims `H1` refuses a host set up this way.
 
 ## Rehearsal on small hosts
 
