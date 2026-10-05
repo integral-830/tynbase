@@ -4,6 +4,7 @@ ci/with_postgres.py python ci/unit.py ci/dbtest_hba.py
 The loopback address stands in for the load host.
 """
 import ipaddress
+import json
 import os
 import pathlib
 import socket
@@ -67,14 +68,21 @@ class Rules(unittest.TestCase):
             self.assertEqual(psql("SELECT 1", user=role, database="tyn_oracle_hba"), (0, "1"))
             self.assertNotEqual(psql("SELECT 1", user=role)[0], 0, "only case databases")
 
-        measured = accept.HOST[accept.HOST.index("'open_logins'"):]
-        counts = psql("SELECT json_build_object(" + measured, password=secret)
-        self.assertEqual(counts, (0, '{"open_logins" : 0, "strong_roles" : 0}'))
+        # The pool query reads /proc/mounts, so it runs on Linux only. A throwaway server is on no pool.
+        linux = pathlib.Path("/proc/mounts").exists()
+        measured = accept.HOST[accept.HOST.index("'on_pool'" if linux else "'open_logins'"):]
+        pool = {"on_pool": False} if linux else {}
+
+        def found(password=None):
+            code, out = psql("SELECT json_build_object(" + measured, password=password)
+            self.assertEqual(code, 0, out)
+            return json.loads(out)
+
+        self.assertEqual(found(secret), {**pool, "open_logins": 0, "strong_roles": 0})
         admin("ALTER ROLE tyn_writer CREATEDB")
         rules.write_text("host all all 127.0.0.1/32 trust\n" + rules.read_text())
         admin("SELECT pg_reload_conf()")
-        counts = psql("SELECT json_build_object(" + measured)
-        self.assertEqual(counts, (0, '{"open_logins" : 1, "strong_roles" : 1}'))
+        self.assertEqual(found(), {**pool, "open_logins": 1, "strong_roles": 1})
 
 
 if __name__ == "__main__":
