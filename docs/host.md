@@ -66,7 +66,7 @@ Results are in `tests/results/S000/<attempt>/` and `bench/results/S000/<run id>/
 
 ## Rehearsal on small hosts
 
-It tries the setup and the whole run on real machines and measures nothing. Any two small amd64 machines on a private network will do, and any spare disk of 10 GB or more. Set up as above, adding `--rehearsal` to the `server` command, then on the load host:
+It tries the setup and the whole run on real machines and measures nothing. Any two small amd64 machines on a private network will do, and any spare disk of 10 GB or more. Set up as above, adding `--rehearsal` to the `server` command. A host set up that way is marked and a real run refuses it. Then on the load host, after the three `export` lines of the acceptance run:
 
 ```sh
 python3 ci/run accept S000 --dry-run --host-facts ../host-facts.txt

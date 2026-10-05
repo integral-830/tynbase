@@ -156,6 +156,7 @@ class Setup(Fake):
         (self.tmp / "mnt" / "pg").mkdir(parents=True, exist_ok=True)
         (self.tmp / "mnt" / "pg").rmdir()
         self.setup_with([*self.ARGS, "--rehearsal"])
+        self.assertIn(device.REHEARSAL_MARK, (self.tmp / "facts.txt").read_text())
         self.assertEqual([c[0] for c in self.destructive()], ["zpool", "zfs"])
 
     def test_a_disk_with_a_signature_is_never_touched(self):

@@ -164,6 +164,8 @@ def setup(options, run=system, check=device.check, fetch=install_pins.fetch, mou
 
     facts.parent.mkdir(parents=True, exist_ok=True)
     with open(facts, "w", encoding="utf-8") as out:
+        if options.rehearsal:
+            out.write(f"{device.REHEARSAL_MARK}: set up with a small disk, never evidence\n")
         for cmd in FACTS:
             out.write(f"$ {' '.join(cmd)}\n")
             out.flush()

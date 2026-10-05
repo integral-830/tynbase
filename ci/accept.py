@@ -22,6 +22,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "fixtures" / "orders"))
+sys.path.insert(0, str(ROOT / "ci"))
+from device import REHEARSAL_MARK  # noqa: E402
 from generate import FULL_ROWS  # noqa: E402
 
 TOOL = "tyn-accept/1"
@@ -211,6 +213,8 @@ class Accept:
                 server["other_host"] is True,
             "the server's kernel, ZFS version and login rules cannot be read": bool(measured),
             "the server's data is not on the dataset tyn/stock": measured.get("on_pool") is True,
+            "this host was set up for a rehearsal":
+                not (facts and facts.is_file() and REHEARSAL_MARK in facts.read_text(errors="replace")),
             "the facts file does not show the dataset settings":
                 bool(facts) and facts.is_file() and all(line in facts.read_text(errors="replace") for line in DATASET),
             f"the server kernel is {measured.get('kernel')}, not the pin":

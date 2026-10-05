@@ -13,6 +13,7 @@ from pathlib import Path
 
 MIN_BYTES = 3_700_000_000_000  # the data disk of H1
 REHEARSAL_BYTES = 10_000_000_000  # a rehearsal times nothing, so any spare disk will do
+REHEARSAL_MARK = "tyn-rehearsal"  # written into the host facts, and refused by a real run
 NO_POOLS = "no pools available to import"
 
 
