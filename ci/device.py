@@ -14,6 +14,8 @@ from pathlib import Path
 MIN_BYTES = 3_700_000_000_000  # the data disk of H1
 REHEARSAL_BYTES = 10_000_000_000  # a rehearsal times nothing, so any spare disk will do
 REHEARSAL_MARK = "tyn-rehearsal"  # written into the host facts, and refused by a real run
+REDUCED_BYTES = 900_000_000_000  # the data disk of a reduced host: correctness only, never H1
+REDUCED_MARK = "tyn-reduced"  # written into the host facts, and refused by a run that claims H1
 NO_POOLS = "no pools available to import"
 
 
