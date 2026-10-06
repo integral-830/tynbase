@@ -146,3 +146,38 @@ K16 has the runs `open-writer` and `prepared`. K17 has the runs `partial` and `f
 ### Scripts
 
 A script is run as `psql -X -v ON_ERROR_STOP=1 -f <file>` by one session with autocommit on, as the role `tyn_writer`. It has no `psql` commands that start with a backslash. A script that stops with an SQL error gives `unfinished`, except when the fault is a client timeout.
+
+## Run records and comparison, `tyn-run/1`
+
+A paired session runs two builds, A and B, in turn. It leaves one record for each in the same folder, `record-a.json` and `record-b.json`, beside the raw samples. A record is one JSON object. Every field below must be present. A value that cannot be measured is `null`. A record with a missing field, an unknown `format` or a wrong type is refused.
+
+| Field | Content |
+|---|---|
+| `format` | `tyn-run/1` |
+| `run_id`, `session_id`, `side` | Names of this record and of the session it shares with the other side. `side` is `a` or `b` |
+| `step`, `benchmark`, `budget_rows`, `profile` | For example `S001`, `BM-00`, `["BM-00.a"]`, `P0` |
+| `host` | Object with `type` and `kernel` |
+| `build`, `baseline` | Objects with `sha` and `sha256` of the program, or `null` |
+| `config_sha256`, `fixture_seed`, `cache_state` | |
+| `started_unix_ms`, `ended_unix_ms`, `state` | `state` is `finished` or `failed`. An interrupted run is `failed` and is kept |
+| `pair_order`, `pairs` | Order of the sides, and one entry per finished trial: `{"pair": 1, "metrics": {...}}` |
+| `raw_samples` | List of `{"file", "sha256"}` |
+| `failures`, `censored` | Counts by kind, and the number of censored batches |
+| `cpu_seconds`, `peak_memory_bytes`, `log_bytes`, `disk_bytes`, `network_bytes`, `price_usd_per_hour` | |
+| `step_change`, `cumulative_change`, `margin_over_rival`, `interval`, `verdict`, `reviewer` | Filled when judged, else `null` |
+
+`metrics` holds numbers in microseconds or bytes: `commit_p50_us`, `commit_p95_us`, `commit_p99_us`, `commit_mean_us`, `cpu_us_per_commit`, `log_bytes_per_commit`. `commit_p99_us` is `null` for fewer than 10,000 samples.
+
+### `tynbase-bench compare <record-a> <record-b>`
+
+A is the reference and B the candidate. Pairs are matched by `pair`. The records must share `session_id`, `benchmark`, `profile`, `host`, `config_sha256` and `fixture_seed`, have sides `a` and `b`, and hold the same pair numbers, each once. Otherwise the answer is `usage`, exit 2.
+
+The interval rules are those of the run protocol. Below 30 pairs, a t interval on the logarithm of each pair ratio. From 30, a paired bootstrap with 10,000 resamples and a fixed seed. Critical values for three looks are 2.93, 2.54 and 2.43 at 10, 30 and 120 pairs. Below 10 pairs the answer is at best inconclusive.
+
+The last line holds `verdict`, and per metric the estimate, low, high and half-width as ratios minus one.
+
+| `verdict` | `status`, exit | When |
+|---|---|---|
+| `no_difference` | `match`, 0 | Every interval holds zero, the half-width is at most 3% for `commit_p99_us` and 1% for `commit_mean_us`, `commit_p50_us` and `cpu_us_per_commit`, and both records finished |
+| `difference` | `mismatch`, 1 | Some interval lies wholly on one side of zero and its estimate is beyond the half-width limit |
+| `inconclusive` | `inconclusive`, 3 | Anything else, including a `failed` record, missing metrics or too few pairs |
