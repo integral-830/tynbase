@@ -174,7 +174,7 @@ A is the reference and B the candidate. Pairs are matched by `pair`. The records
 
 The interval rules are those of the run protocol. Below 30 pairs, a t interval on the logarithm of each pair ratio. From 30, the standard error of a paired bootstrap with 10,000 resamples and seed `20260926`. Critical values for three looks are 2.93 from 10 pairs, 2.54 from 30 and 2.43 from 120. With fewer than 10 pairs, or with a `failed` record, the answer is `inconclusive` whatever the numbers say. `pair_order` holds `AB` or `BA` for each pair, `failures` is an object of counts and `fixture_seed` is an integer.
 
-The last line holds `status`, `verdict` and `metrics`, with `estimate`, `low`, `high` and `half_width` for each metric as ratios minus one. `half_width` is half of `high - low`. A refused comparison has no `verdict`. Only `commit_p99_us`, `commit_mean_us`, `commit_p50_us` and `cpu_us_per_commit` decide. The other two are reported. A metric that is `null` or absent is missing.
+The last line holds `status`, `verdict` and `metrics`, with `estimate`, `low`, `high` and `half_width` for each metric as ratios minus one. `half_width` is half of `high - low`. A refused comparison has no `verdict`. A session that was interrupted inside a pair gives `inconclusive`, because a `failed` record is judged before the pairs are matched. Only `commit_p99_us`, `commit_mean_us`, `commit_p50_us` and `cpu_us_per_commit` decide. The other two are reported. A metric that is `null` or absent is missing.
 
 The BM-02.b and BM-02.d contrasts use paired differences in original units. They get their own command at S006.
 

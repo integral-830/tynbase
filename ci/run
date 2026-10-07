@@ -98,7 +98,7 @@ class Suite:
     def tests(self, pattern, wrap=()):
         """Run tracked and new test files. At least one must exist, so an empty suite cannot pass."""
         # -z keeps unusual names intact. Without it git quotes them and the file would be missed.
-        names = git("ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "ci", "fixtures", "tools").split("\0")
+        names = git("ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "ci", "fixtures", "tools", "tests").split("\0")
         found = [n for n in sorted(names) if pathlib.PurePath(n).match(pattern) and (ROOT / n).exists()]
         if not found:
             raise Failed("usage", 2, f"no test file matches {pattern}")
