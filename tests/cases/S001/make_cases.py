@@ -28,18 +28,23 @@ EXIT = {"match": 0, "mismatch": 1, "usage": 2, "inconclusive": 3}
 
 
 def record(side, pairs, ratio, jitter):
-    """One side. For side b each time is A times ratio times exp(+-jitter)."""
+    """One side. For side b each time is A times ratio times exp(+-jitter).
+
+    A dict as ratio sets it per metric, and the metrics not named stay equal.
+    """
     entries = []
     for n in range(1, pairs + 1):
         # Both sides of a pair share a drift, so only pairing gives a narrow interval.
         drift = 1 + 0.02 * (n % 5)
-        factor = 1.0
-        if side == "b":
-            factor = ratio * math.exp(jitter if n % 2 else -jitter)
-        metrics = {
-            name: round(value * drift * (1 if name.startswith("log_") else factor), 9)
-            for name, value in VALUES.items()
-        }
+        metrics = {}
+        for name, value in VALUES.items():
+            factor = 1.0
+            if side == "b" and not name.startswith("log_"):
+                if not isinstance(ratio, dict):
+                    factor = ratio * math.exp(jitter if n % 2 else -jitter)
+                elif name in ratio:
+                    factor = ratio[name] * math.exp(jitter if n % 2 else -jitter)
+            metrics[name] = round(value * drift * factor, 9)
         entries.append({"pair": n, "metrics": metrics})
     return {
         "format": "tyn-run/1",
@@ -64,6 +69,8 @@ def record(side, pairs, ratio, jitter):
         "raw_samples": [{"file": f"raw/{side}.csv", "sha256": "3" * 64}],
         "failures": {},
         "censored": 0,
+        "scheduled": 100000,
+        "not_evidence": [],
         "cpu_seconds": 1.0,
         "peak_memory_bytes": 1048576,
         "log_bytes": 4096,
@@ -98,6 +105,15 @@ def t_interval(a, b, name, critical):
 
 def pair(pairs=10, ratio=1.0, jitter=0.0):
     return record("a", pairs, ratio, jitter), record("b", pairs, ratio, jitter)
+
+
+def per_metric(p99, others):
+    return dict.fromkeys(JUDGED, others) | {"commit_p99_us": p99}
+
+
+# Estimate beyond the limit, interval clear of zero but not wholly beyond the limit.
+STRADDLE_ABOVE = per_metric(1.031, 1.0105)
+STRADDLE_BELOW = per_metric(0.969, 0.9895)
 
 
 def cases():
@@ -135,6 +151,46 @@ def cases():
         entry["metrics"]["commit_p99_us"] = None
     add("p99_null", (a, b), "inconclusive", "inconclusive")
 
+    add("straddle_above", pair(10, STRADDLE_ABOVE, 0.002), "inconclusive", "inconclusive", True)
+    add("straddle_below", pair(10, STRADDLE_BELOW, 0.002), "inconclusive", "inconclusive", True)
+    add("one_metric_slower", pair(10, {"commit_p99_us": 1.10}, 0.002), "difference", "mismatch")
+
+    def changed(name, verdict, status, change, **shape):
+        a, b = pair(**shape)
+        change(a, b)
+        add(name, (a, b), verdict, status)
+
+    def inconclusive(name, change, **shape):
+        changed(name, "inconclusive", "inconclusive", change, **shape)
+
+    slow = {"ratio": 1.10, "jitter": 0.002}
+    inconclusive("not_evidence_identical", lambda a, b: a.update(not_evidence=["shortened run"]))
+    inconclusive("not_evidence_slower", lambda a, b: b.update(not_evidence=["shortened run"]), **slow)
+    inconclusive("skipped_heavy_slower", lambda a, b: b.update(censored=5000), **slow)
+    inconclusive("censored_over_limit", lambda a, b: b.update(censored=101))
+    inconclusive("censored_no_schedule", lambda a, b: b.update(censored=1, scheduled=None))
+    changed("censored_at_limit", "no_difference", "match", lambda a, b: b.update(censored=100))
+    changed("no_schedule_no_censored", "no_difference", "match",
+            lambda a, b: [r.update(scheduled=None) for r in (a, b)])
+    inconclusive("zero_metric", lambda a, b: b["pairs"][0]["metrics"].update(commit_mean_us=0.0))
+    inconclusive("negative_metric",
+                 lambda a, b: a["pairs"][0]["metrics"].update(commit_mean_us=-1.0))
+
+    # An interrupted session keeps the whole planned order.
+    def interrupted(a, b):
+        for r in (a, b):
+            r["state"] = "failed"
+            del r["pairs"][7:]
+
+    inconclusive("failed_partial_order", interrupted)
+
+    usage("missing_not_evidence", lambda a, b: b.pop("not_evidence"))
+    usage("missing_scheduled", lambda a, b: b.pop("scheduled"))
+    usage("different_step", lambda a, b: b.update(step="S002"))
+    usage("different_budget_rows", lambda a, b: b.update(budget_rows=["BM-00.b"]))
+    usage("different_cache_state", lambda a, b: b.update(cache_state="cold"))
+    usage("different_pair_order", lambda a, b: b.update(pair_order=b["pair_order"][::-1]))
+    usage("short_pair_order", lambda a, b: [r["pair_order"].pop() for r in (a, b)])
     usage("missing_field", lambda a, b: b.pop("cache_state"))
     usage("unknown_format", lambda a, b: b.update(format="tyn-run/2"))
     usage("wrong_type", lambda a, b: b.update(censored="0"))

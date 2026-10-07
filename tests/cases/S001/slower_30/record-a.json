@@ -396,6 +396,8 @@
  ],
  "failures": {},
  "censored": 0,
+ "scheduled": 100000,
+ "not_evidence": [],
  "cpu_seconds": 1.0,
  "peak_memory_bytes": 1048576,
  "log_bytes": 4096,

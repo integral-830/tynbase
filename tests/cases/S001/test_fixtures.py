@@ -4,9 +4,11 @@ import json
 import math
 import unittest
 
-from make_cases import EXIT, HERE, files
+from make_cases import EXIT, HERE, STRADDLE_ABOVE, STRADDLE_BELOW, files
 
-REFUSED = {"missing_field", "unknown_format", "wrong_type"}
+REFUSED = {
+    "missing_field", "missing_not_evidence", "missing_scheduled", "unknown_format", "wrong_type"
+}
 
 
 def load(path):
@@ -46,16 +48,27 @@ class Fixtures(unittest.TestCase):
             self.assertEqual(e["exit"], EXIT[e["status"]], path)
             self.assertEqual(e["verdict"], verdicts[e["status"]], path)
 
+    def test_straddling_cases_straddle(self):
+        for name, sign in (("straddle_above", 1), ("straddle_below", -1)):
+            for metric, m in load(f"{name}/expected.json")["metrics"].items():
+                limit = 0.03 if metric == "commit_p99_us" else 0.01
+                near, far = sorted((sign * m["low"], sign * m["high"]))
+                self.assertTrue(0 < near < limit < far, (name, metric))
+                self.assertGreater(sign * m["estimate"], limit)
+
     def test_numbers_match_the_closed_form(self):
         # Half the pairs at +j and half at -j: the standard error of the log is j/3.
         for name, ratio, j in (("identical_10", 1.0, 0.0),
                                ("slower_10", 1.10, 0.002),
-                               ("noisy_10", 1.0, 0.08)):
+                               ("noisy_10", 1.0, 0.08),
+                               ("straddle_above", STRADDLE_ABOVE, 0.002),
+                               ("straddle_below", STRADDLE_BELOW, 0.002)):
             for metric, m in load(f"{name}/expected.json")["metrics"].items():
                 half = 2.93 * j / 3
-                for key, want in (("estimate", ratio - 1),
-                                  ("low", ratio * math.exp(-half) - 1),
-                                  ("high", ratio * math.exp(half) - 1)):
+                r = ratio[metric] if isinstance(ratio, dict) else ratio
+                for key, want in (("estimate", r - 1),
+                                  ("low", r * math.exp(-half) - 1),
+                                  ("high", r * math.exp(half) - 1)):
                     self.assertAlmostEqual(m[key], want, delta=1e-8, msg=(name, metric, key))
 
 
