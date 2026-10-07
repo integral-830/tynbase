@@ -22,6 +22,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "fixtures" / "orders"))
+sys.path.insert(0, str(ROOT / "ci"))
+from device import REHEARSAL_MARK  # noqa: E402
 from generate import FULL_ROWS  # noqa: E402
 
 TOOL = "tyn-accept/1"
@@ -84,7 +86,7 @@ class Accept:
         attempt = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         self.attempt = f"{attempt}-{os.getpid()}"
         self.stage = root / "target" / "ci" / "accept" / self.attempt
-        self.runs = root / "bench" / "results" / "S000"
+        self.results = root / "bench" / "results"
         self.py = sys.executable
         # The harness starts `python3`, which must be the interpreter that runs this file.
         self.env = {**os.environ, "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}"}
@@ -135,26 +137,32 @@ class Accept:
             raise Stop("unfinished", f"{name} gave exit {code} without a matching result: {self.scrub(err.strip())[-300:]}")
         return line
 
+    def run_folders(self):
+        """Run folders of the harness. Paired runs keep their run records under S001."""
+        return sorted([*self.results.glob("S000/*"), *self.results.glob("S001/*")])
+
     def collect(self):
         """Seal each new run folder. A dry run takes it out of bench/results."""
-        for folder in sorted(self.runs.glob("*")):
-            if folder.name in self.seen:
+        for folder in self.run_folders():
+            if folder in self.seen:
                 continue
             if self.dry:
                 (self.stage / "bench").mkdir(parents=True, exist_ok=True)
                 shutil.move(folder, self.stage / "bench" / folder.name)
             else:
-                self.seen.add(folder.name)
+                self.seen.add(folder)
                 seal(folder)
 
     def harness(self, name, benchmark, *options):
         """One harness run. Returns its last line and its record from run.json."""
         cargo = ["cargo", "run", "-q", "--locked", *([] if self.dry else ["--release"]), "-p", "tyn-bench", "--"]
+        paired = benchmark == "BM-00" and "wrong-row" not in options
+        home = self.results / ("S001" if paired else "S000")
         try:
             line = self.tool(name, [*cargo, "run", benchmark, "--profile", "P0", "--host",
                                     "dry" if self.dry else "H1", "--database", DATABASE, *options])
             folder = self.root / line["run_dir"] if line.get("run_dir") else None
-            if folder is None or folder.parent != self.runs:
+            if folder is None or folder.parent != home:
                 raise Stop(line["status"] if line["status"] in ("usage", "unfinished") else "unfinished",
                            f"{name}: no run folder, {line.get('note')}")
             record = json.loads((folder / "run.json").read_text(encoding="utf-8"))
@@ -180,14 +188,12 @@ class Accept:
     # Before anything is changed
 
     def preflight(self, host, facts):
-        """Every reason against starting. A dry run needs only a server."""
+        """Every reason against starting. A dry run starts anyway and records them."""
         try:
             server = json.loads(self.sql("server", SERVER))
         except Stop as stop:  # no server at the start is a missing prerequisite
             raise Stop("usage", str(stop)) from None
         self.summary["server"] = server
-        if self.dry:
-            return []
         pins = tomllib.loads((ROOT / "versions.toml").read_text())
         try:
             measured = json.loads(self.sql("measured-host", HOST))
@@ -213,6 +219,8 @@ class Accept:
                 server["other_host"] is True,
             "the server's kernel, ZFS version and login rules cannot be read": bool(measured),
             "the server's data is not on the dataset tyn/stock": measured.get("on_pool") is True,
+            "this host was set up for a rehearsal":
+                not (facts and facts.is_file() and REHEARSAL_MARK in facts.read_text(errors="replace")),
             "the facts file does not show the dataset settings":
                 bool(facts) and facts.is_file() and all(line in facts.read_text(errors="replace") for line in DATASET),
             f"the server kernel is {measured.get('kernel')}, not the pin":
@@ -223,7 +231,11 @@ class Accept:
             "a case role has rights on the server": measured.get("strong_roles") == 0,
         }
         self.summary["sha"] = self.sha
-        return [reason for reason, good in checks.items() if not good]
+        against = [reason for reason, good in checks.items() if not good]
+        if self.dry:  # a rehearsal on real hosts shows here what a real run would refuse
+            self.summary["would_refuse"] = against
+            return []
+        return against
 
     # The steps, in order
 
@@ -322,7 +334,7 @@ class Accept:
 
     def accept(self, host=None, facts=None):
         """Run everything and return the status. A dry run can never return `match`."""
-        self.seen = {p.name for p in self.runs.glob("*")}
+        self.seen = set(self.run_folders())
         status, problem, started = "match", None, False
         try:
             against = self.preflight(host, facts)

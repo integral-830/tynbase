@@ -27,6 +27,7 @@ class Hosts:
         self.verdicts, self.broken, self.test_code = {}, ("mismatch", ["script_writes"]), 0
         self.audits = {}
         self.records = {}  # fields that replace those of a run record, by kind of run
+        self.steps = {}  # a results folder that replaces the harness's own, by kind of run
 
     def reply(self, status, **fields):
         return accept.EXIT[status], json.dumps({"status": status, **fields}) + "\n", ""
@@ -70,7 +71,8 @@ class Hosts:
         record = {"run_id": f"run-{self.runs}", "shortened": False, "detected": [],
                   "versions": {"git_sha": "abc"}, "not_evidence": [], **record}
         record.update(self.records.get(kind, {}))
-        folder = pathlib.Path("bench", "results", "S000", record["run_id"])
+        step = self.steps.get(kind, "S001" if kind in ("aa", "delay") else "S000")
+        folder = pathlib.Path("bench", "results", step, record["run_id"])
         (self.root / folder / "raw").mkdir(parents=True)
         (self.root / folder / "run.json").write_text(json.dumps(record))
         (self.root / folder / "raw" / "samples.csv").write_text("1\n")
@@ -106,7 +108,10 @@ class Rehearsal(unittest.TestCase):
         results = root / "tests" / "results" / "S000" / run.attempt
         self.assertEqual(json.loads((results / "bm01c.json").read_text())["correct"], 20)
         self.assertEqual(len(json.loads((results / "bm00b.json").read_text())["delay"]), 10)
-        sealed = [results, *(root / "bench" / "results" / "S000").iterdir()]
+        runs = root / "bench" / "results"
+        # Eleven paired runs, then the loads and ten wrong rows.
+        self.assertEqual([len(list((runs / step).iterdir())) for step in ("S001", "S000")], [11, 11])
+        sealed = [results, *runs.glob("*/*")]
         self.assertEqual(len(sealed), 23)
         for folder in sealed:
             for line in (folder / "SHA256SUMS").read_text().splitlines():
@@ -164,6 +169,11 @@ class Rehearsal(unittest.TestCase):
             status, run, _, _ = self.run_accept(change)
             self.assertEqual(status, expected, run.summary)
 
+    def test_a_run_folder_in_the_wrong_place_is_unfinished(self):
+        for kind, step in (("aa", "S000"), ("delay", "S000"), ("wrong_row", "S001"), ("loads", "S001")):
+            status, run, _, _ = self.run_accept(lambda h: h.steps.update({kind: step}))
+            self.assertEqual(status, "unfinished", run.summary)
+
     def test_an_exit_code_that_disagrees_is_unfinished(self):
         def change(hosts):
             hosts.reply = lambda status, **fields: (0, '{"status": "mismatch"}\n', "")
@@ -199,12 +209,24 @@ class Rehearsal(unittest.TestCase):
         self.assertNotIn("pw-7f3a9", "".join(kept))
         self.assertIn("no route to <server> with <password>", "".join(kept))
 
+    def test_a_rehearsal_host_can_never_pass(self):
+        def mark(hosts):
+            facts = hosts.root / "facts.txt"
+            facts.write_text(f"{accept.REHEARSAL_MARK}\n" + facts.read_text())
+
+        status, run, hosts, _ = self.run_accept(mark)
+        self.assertEqual((status, self.ran(hosts, "cargo")), ("usage", 0), run.summary)
+
+    def test_a_dry_run_records_what_a_real_run_would_refuse(self):
+        _, run, _, _ = self.run_accept(lambda h: h.measured.update(on_pool=False), dry=True, host="H1")
+        self.assertEqual(run.summary["would_refuse"], ["the server's data is not on the dataset tyn/stock"])
+
     def test_a_dry_run_cannot_pass(self):
         status, run, hosts, root = self.run_accept(dry=True, host=None, facts=False)
         self.assertEqual(status, "inconclusive", run.summary)
         self.assertTrue((run.stage / "NOT_EVIDENCE").is_file())
         self.assertFalse((root / "tests").exists())
-        self.assertEqual(list((root / "bench" / "results" / "S000").iterdir()), [])
+        self.assertEqual(list((root / "bench" / "results").glob("*/*")), [])
         self.assertIs(json.loads((run.stage / "accept.json").read_text())["evidence"], False)
 
 
