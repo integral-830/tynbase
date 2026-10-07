@@ -11,7 +11,19 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+/// Compare the two run records of a paired run.
+fn compare(dir: &Path) -> Result<Value, Box<dyn Error>> {
+    let done = Command::new(env!("CARGO_BIN_EXE_tynbase-bench"))
+        .arg("compare")
+        .args([dir.join("record-a.json"), dir.join("record-b.json")])
+        .output()?;
+    let text = String::from_utf8(done.stdout)?;
+    let line: Value = serde_json::from_str(text.lines().last().ok_or("no output")?)?;
+    Ok(serde_json::json!({"code": done.status.code(), "line": line}))
+}
+
 /// Exit code and last line. The run folder is removed after its record is read.
+/// For a paired run the record also holds both run records and their comparison.
 fn bench(args: &str) -> Result<(Option<i32>, Value, Value), Box<dyn Error>> {
     let done = Command::new(env!("CARGO_BIN_EXE_tynbase-bench"))
         .args(args.split(' '))
@@ -22,7 +34,17 @@ fn bench(args: &str) -> Result<(Option<i32>, Value, Value), Box<dyn Error>> {
     let mut record = Value::Null;
     if let Some(dir) = line["run_dir"].as_str() {
         let dir = root().join(dir);
-        record = serde_json::from_str(&std::fs::read_to_string(dir.join("run.json"))?)?;
+        let read = |name: &str| -> Result<Value, Box<dyn Error>> {
+            Ok(serde_json::from_str(&std::fs::read_to_string(
+                dir.join(name),
+            )?)?)
+        };
+        record = read("run.json")?;
+        if dir.join("record-a.json").is_file() {
+            record["compare"] = compare(&dir)?;
+            record["a"] = read("record-a.json")?;
+            record["b"] = read("record-b.json")?;
+        }
         std::fs::remove_dir_all(dir)?;
     }
     Ok((done.status.code(), line, record))
@@ -59,6 +81,22 @@ fn smoke() -> Result<(), Box<dyn Error>> {
     );
     let sides = record["sides"].as_array().ok_or("no sides")?;
     assert_eq!(sides.len(), 6, "{record}");
+    for side in ["a", "b"] {
+        let run = &record[side];
+        assert_eq!(run["state"], "finished", "{run}");
+        assert_eq!(run["pairs"].as_array().map(Vec::len), Some(3), "{run}");
+        assert_eq!(
+            run["raw_samples"].as_array().map(Vec::len),
+            Some(3),
+            "{run}"
+        );
+        assert!(run["log_bytes"].as_u64().is_some_and(|b| b > 0), "{run}");
+        assert!(run["failures"]["skipped"].is_u64(), "{run}");
+    }
+    // Three pairs decide nothing.
+    let compared = &record["compare"];
+    assert_eq!(compared["code"], 3, "{compared}");
+    assert_eq!(compared["line"]["verdict"], "inconclusive", "{compared}");
     if cfg!(target_os = "linux") {
         assert!(
             sides.iter().all(|s| s["cpu_ns_per_commit"].is_number()),

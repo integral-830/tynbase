@@ -1,0 +1,570 @@
+//! Run records, `tyn-run/1`, and `tynbase-bench compare`. See docs/testing.md.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::Fail;
+use crate::bench::SEED;
+use crate::stats::{self, Side, Status};
+
+pub const FORMAT: &str = "tyn-run/1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Name {
+    A,
+    B,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum State {
+    Finished,
+    Failed,
+}
+
+/// Which side of a pair ran first.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+enum Order {
+    AB,
+    BA,
+}
+
+// Serde reads a missing `Option` as null. `deserialize_with` makes it refuse,
+// because a record must hold every field.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Host {
+    r#type: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    kernel: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Program {
+    #[serde(deserialize_with = "Option::deserialize")]
+    sha: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    sha256: Option<String>,
+}
+
+/// Here an absent metric is read as null: both mean it is missing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Metrics {
+    commit_p50_us: Option<f64>,
+    commit_p95_us: Option<f64>,
+    commit_p99_us: Option<f64>,
+    commit_mean_us: Option<f64>,
+    cpu_us_per_commit: Option<f64>,
+    log_bytes_per_commit: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Trial {
+    pair: usize,
+    metrics: Metrics,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RawFile {
+    file: String,
+    sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Record {
+    format: String,
+    run_id: String,
+    session_id: String,
+    side: Name,
+    step: String,
+    benchmark: String,
+    budget_rows: Vec<String>,
+    profile: String,
+    host: Host,
+    #[serde(deserialize_with = "Option::deserialize")]
+    build: Option<Program>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    baseline: Option<Program>,
+    config_sha256: String,
+    fixture_seed: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    cache_state: Option<String>,
+    started_unix_ms: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    ended_unix_ms: Option<u64>,
+    state: State,
+    pair_order: Vec<Order>,
+    pairs: Vec<Trial>,
+    raw_samples: Vec<RawFile>,
+    failures: BTreeMap<String, u64>,
+    censored: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    cpu_seconds: Option<f64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    peak_memory_bytes: Option<u64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    log_bytes: Option<u64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    disk_bytes: Option<u64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    network_bytes: Option<u64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    price_usd_per_hour: Option<f64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    step_change: Option<f64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    cumulative_change: Option<f64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    margin_over_rival: Option<f64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    interval: Option<Value>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    verdict: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    reviewer: Option<String>,
+}
+
+/// Digest of a file, from Python's hashlib.
+pub fn sha256(path: &Path) -> Result<String, Fail> {
+    let code =
+        "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())";
+    let done = Command::new("python3")
+        .args(["-I", "-c", code])
+        .arg(path)
+        .output()?;
+    let text = String::from_utf8_lossy(&done.stdout).trim().to_string();
+    if !done.status.success() || text.len() != 64 {
+        let why = format!("no digest of {}", path.display());
+        return Err(Fail::Unfinished(why));
+    }
+    Ok(text)
+}
+
+/// The two records of one paired session. They are on disk from the start and
+/// say `failed` until the session finishes, so an interrupted run leaves them.
+pub struct Session {
+    dir: PathBuf,
+    records: [Record; 2],
+}
+
+impl Session {
+    /// `fields` is the record both sides start from.
+    pub fn start(dir: &Path, fields: Value) -> Result<Session, Fail> {
+        let mut a: Record =
+            serde_json::from_value(fields).map_err(|e| Fail::Unfinished(e.to_string()))?;
+        let mut b = a.clone();
+        a.run_id = format!("{}-a", a.session_id);
+        b.run_id = format!("{}-b", b.session_id);
+        b.side = Name::B;
+        let session = Session {
+            dir: dir.to_path_buf(),
+            records: [a, b],
+        };
+        session.write()?;
+        Ok(session)
+    }
+
+    /// One side of one pair ended. `done` is `None` if it failed.
+    pub fn trial(
+        &mut self,
+        side: char,
+        pair: usize,
+        file: &str,
+        done: Option<&Side>,
+    ) -> Result<(), Fail> {
+        let [a, b] = &mut self.records;
+        let record = if side == 'A' { a } else { b };
+        let samples = self.dir.join(file);
+        if samples.is_file() {
+            record.raw_samples.push(RawFile {
+                file: file.into(),
+                sha256: sha256(&samples)?,
+            });
+        }
+        let Some(done) = done else {
+            *record.failures.entry("unfinished".into()).or_default() += 1;
+            return self.write();
+        };
+        let us = |ns: Option<f64>| ns.map(|ns| ns / 1000.0);
+        // A total is known only if every trial so far could be measured.
+        let first = record.pairs.is_empty();
+        let commits = done.commits as f64;
+        record.cpu_seconds = done
+            .cpu_ns_per_commit
+            .zip(record.cpu_seconds.or(first.then_some(0.0)))
+            .map(|(per, sum)| sum + per * commits / 1e9);
+        record.log_bytes = done
+            .log_bytes_per_commit
+            .zip(record.log_bytes.or(first.then_some(0)))
+            .map(|(per, sum)| sum + (per * commits).round() as u64);
+        record.pairs.push(Trial {
+            pair,
+            metrics: Metrics {
+                commit_p50_us: us(done.median_ns),
+                commit_p95_us: us(done.p95_ns),
+                commit_p99_us: us(done.p99_ns),
+                commit_mean_us: us(done.mean_ns),
+                cpu_us_per_commit: us(done.cpu_ns_per_commit),
+                log_bytes_per_commit: done.log_bytes_per_commit,
+            },
+        });
+        *record.failures.entry("skipped".into()).or_default() += done.skipped;
+        self.write()
+    }
+
+    pub fn finish(&mut self, finished: bool, ended_unix_ms: u128) -> Result<(), Fail> {
+        for record in &mut self.records {
+            record.state = if finished {
+                State::Finished
+            } else {
+                State::Failed
+            };
+            record.ended_unix_ms = u64::try_from(ended_unix_ms).ok();
+        }
+        self.write()
+    }
+
+    fn write(&self) -> Result<(), Fail> {
+        for (name, record) in ["record-a.json", "record-b.json"].iter().zip(&self.records) {
+            let text = serde_json::to_string_pretty(record)
+                .map_err(|e| Fail::Unfinished(e.to_string()))?;
+            // Renamed into place, so a killed run never leaves half a record.
+            let part = self.dir.join(format!("{name}.part"));
+            fs::write(&part, text + "\n")?;
+            fs::rename(part, self.dir.join(name))?;
+        }
+        Ok(())
+    }
+}
+
+fn read(path: &Path) -> Result<Record, Fail> {
+    let refuse = |why: String| Fail::Usage(format!("{}: {why}", path.display()));
+    let text = fs::read_to_string(path).map_err(|e| refuse(e.to_string()))?;
+    let record: Record = serde_json::from_str(&text).map_err(|e| refuse(e.to_string()))?;
+    if record.format != FORMAT {
+        return Err(refuse(format!("unknown format {}", record.format)));
+    }
+    if numbers(&record).len() != record.pairs.len() {
+        return Err(refuse("a pair number appears twice".into()));
+    }
+    Ok(record)
+}
+
+fn numbers(record: &Record) -> BTreeSet<usize> {
+    record.pairs.iter().map(|t| t.pair).collect()
+}
+
+pub struct Comparison {
+    pub status: Status,
+    pub metrics: Map<String, Value>,
+}
+
+/// Name, the half-width limit of a metric that decides, and the value.
+type Measure = (&'static str, Option<f64>, fn(&Metrics) -> Option<f64>);
+
+const MEASURES: [Measure; 6] = [
+    ("commit_p99_us", Some(0.03), |m| m.commit_p99_us),
+    ("commit_mean_us", Some(0.01), |m| m.commit_mean_us),
+    ("commit_p50_us", Some(0.01), |m| m.commit_p50_us),
+    ("cpu_us_per_commit", Some(0.01), |m| m.cpu_us_per_commit),
+    ("commit_p95_us", None, |m| m.commit_p95_us),
+    ("log_bytes_per_commit", None, |m| m.log_bytes_per_commit),
+];
+
+/// The separate schedules of the run protocol at the two selection steps.
+fn schedule(record: &Record) -> Result<(), Fail> {
+    if !["S006", "S011"].contains(&record.step.as_str()) {
+        return Ok(());
+    }
+    let pairs = record.pairs.len();
+    let seal = record.budget_rows.iter().any(|r| r == "BM-03.b");
+    if record.benchmark == "BM-02" && pairs > 30 {
+        let why = "at S006 and S011 a BM-02 load run has at most 30 pairs";
+        return Err(Fail::Usage(why.into()));
+    }
+    if record.benchmark == "BM-03" && seal && pairs < 100 {
+        let why = "the BM-03.b seal verdict is a p95 and needs at least 100 pairs";
+        return Err(Fail::Usage(why.into()));
+    }
+    Ok(())
+}
+
+/// A is the reference and B the candidate.
+pub fn compare(a: &Path, b: &Path) -> Result<Comparison, Fail> {
+    judge(&read(a)?, &read(b)?)
+}
+
+fn judge(a: &Record, b: &Record) -> Result<Comparison, Fail> {
+    let usage = |why: &str| Fail::Usage(why.into());
+    if (a.side, b.side) != (Name::A, Name::B) {
+        return Err(usage("give the record of side a, then the one of side b"));
+    }
+    if (&a.session_id, &a.benchmark, &a.profile, &a.host)
+        != (&b.session_id, &b.benchmark, &b.profile, &b.host)
+        || (&a.config_sha256, a.fixture_seed) != (&b.config_sha256, b.fixture_seed)
+    {
+        return Err(usage(
+            "the records are not from one session and configuration",
+        ));
+    }
+    let mut done = Comparison {
+        status: Status::Inconclusive,
+        metrics: Map::new(),
+    };
+    // Checked before the pair numbers: an interrupted run can end inside a pair.
+    if a.state == State::Failed || b.state == State::Failed {
+        return Ok(done);
+    }
+    if numbers(a) != numbers(b) {
+        return Err(usage("the records do not hold the same pairs"));
+    }
+    schedule(a)?;
+    schedule(b)?;
+
+    let by_pair = |r: &Record| -> BTreeMap<usize, Metrics> {
+        r.pairs
+            .iter()
+            .map(|t| (t.pair, t.metrics.clone()))
+            .collect()
+    };
+    let (in_a, in_b) = (by_pair(a), by_pair(b));
+    let (mut same, mut different, mut missing) = (true, false, false);
+    for (name, limit, get) in MEASURES {
+        let logs: Option<Vec<f64>> = in_a
+            .iter()
+            .map(|(pair, m)| {
+                let (a, b) = (get(m)?, get(in_b.get(pair)?)?);
+                (a > 0.0 && b > 0.0).then(|| (b / a).ln())
+            })
+            .collect();
+        let Some((estimate, low, high)) = logs.and_then(|logs| stats::estimate(&logs, SEED)) else {
+            missing |= limit.is_some();
+            continue;
+        };
+        let (estimate, low, high) = (estimate.exp_m1(), low.exp_m1(), high.exp_m1());
+        let half_width = (high - low) / 2.0;
+        if let Some(limit) = limit {
+            let zero = low <= 0.0 && high >= 0.0;
+            same &= zero && half_width <= limit;
+            different |= !zero && estimate.abs() > limit;
+        }
+        done.metrics.insert(
+            name.into(),
+            json!({"estimate": estimate, "low": low, "high": high, "half_width": half_width}),
+        );
+    }
+    // Too few pairs or a missing metric decide nothing, whatever the numbers.
+    if in_a.len() >= 10 && !missing {
+        if different {
+            done.status = Status::Mismatch;
+        } else if same {
+            done.status = Status::Match;
+        }
+    }
+    Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Records of a session in which every metric of A is 1000 and of B `b(pair)`.
+    fn sides(b: impl Fn(usize) -> f64, pairs: usize) -> [Value; 2] {
+        ["a", "b"].map(|side| {
+            let trials: Vec<Value> = (1..=pairs)
+                .map(|p| {
+                    let v = if side == "a" { 1000.0 } else { b(p) };
+                    json!({"pair": p, "metrics": {
+                        "commit_p50_us": v, "commit_p95_us": v, "commit_p99_us": v,
+                        "commit_mean_us": v, "cpu_us_per_commit": v, "log_bytes_per_commit": v,
+                    }})
+                })
+                .collect();
+            json!({
+                "format": FORMAT, "run_id": side, "session_id": "s", "side": side,
+                "step": "S001", "benchmark": "BM-00", "budget_rows": ["BM-00.a"], "profile": "P0",
+                "host": {"type": "h", "kernel": null}, "build": null, "baseline": null,
+                "config_sha256": "c", "fixture_seed": 1, "cache_state": "warm",
+                "started_unix_ms": 1, "ended_unix_ms": 2, "state": "finished",
+                "pair_order": ["AB", "BA"], "pairs": trials, "raw_samples": [], "failures": {},
+                "censored": 0, "cpu_seconds": null, "peak_memory_bytes": null, "log_bytes": null,
+                "disk_bytes": null, "network_bytes": null, "price_usd_per_hour": null,
+                "step_change": null, "cumulative_change": null, "margin_over_rival": null,
+                "interval": null, "verdict": null, "reviewer": null,
+            })
+        })
+    }
+
+    fn judged(records: &[Value; 2]) -> Result<Comparison, Fail> {
+        let read = |v: &Value| {
+            serde_json::from_value::<Record>(v.clone()).map_err(|e| Fail::Usage(e.to_string()))
+        };
+        judge(&read(&records[0])?, &read(&records[1])?)
+    }
+
+    fn status(records: &[Value; 2]) -> Option<Status> {
+        judged(records).ok().map(|c| c.status)
+    }
+
+    fn set(records: &mut [Value; 2], field: &str, value: Value) {
+        for record in records {
+            record[field] = value.clone();
+        }
+    }
+
+    #[test]
+    fn verdicts_on_known_differences() -> Result<(), Fail> {
+        assert_eq!(status(&sides(|_| 1000.0, 10)), Some(Status::Match));
+        let slower = judged(&sides(|_| 1100.0, 10))?;
+        assert_eq!(slower.status, Status::Mismatch);
+        let p99 = slower.metrics["commit_p99_us"]["estimate"].as_f64();
+        assert!(p99.is_some_and(|e| (e - 0.1).abs() < 1e-9), "{p99:?}");
+        assert_eq!(status(&sides(|_| 900.0, 30)), Some(Status::Mismatch));
+        // Fewer than 10 pairs decide nothing, in either direction.
+        assert_eq!(status(&sides(|_| 1000.0, 9)), Some(Status::Inconclusive));
+        assert_eq!(status(&sides(|_| 2000.0, 9)), Some(Status::Inconclusive));
+        // A real difference under the limit is neither.
+        assert_eq!(status(&sides(|_| 1005.0, 10)), Some(Status::Inconclusive));
+        let noisy = sides(|p| if p % 2 == 0 { 1100.0 } else { 909.0 }, 10);
+        assert_eq!(status(&noisy), Some(Status::Inconclusive));
+
+        // p95 and log bytes are reported and decide nothing.
+        let mut reported = sides(|_| 1000.0, 10);
+        for trial in 0..10 {
+            reported[1]["pairs"][trial]["metrics"]["commit_p95_us"] = 2000.into();
+            reported[1]["pairs"][trial]["metrics"]["log_bytes_per_commit"] = Value::Null;
+        }
+        let found = judged(&reported)?;
+        assert_eq!(found.status, Status::Match);
+        assert!(found.metrics.contains_key("commit_p95_us"));
+        assert!(!found.metrics.contains_key("log_bytes_per_commit"));
+
+        // A missing deciding metric, null or absent.
+        for absent in [false, true] {
+            let mut missing = sides(|_| 2000.0, 10);
+            let metrics = &mut missing[1]["pairs"][0]["metrics"];
+            if absent {
+                metrics
+                    .as_object_mut()
+                    .map(|m| m.remove("cpu_us_per_commit"));
+            } else {
+                metrics["cpu_us_per_commit"] = Value::Null;
+            }
+            assert_eq!(status(&missing), Some(Status::Inconclusive));
+        }
+
+        // An interrupted run, even one that stopped inside a pair.
+        let mut failed = sides(|_| 2000.0, 10);
+        failed[1]["state"] = "failed".into();
+        failed[1]["pairs"] = json!([]);
+        assert_eq!(status(&failed), Some(Status::Inconclusive));
+        Ok(())
+    }
+
+    #[test]
+    fn separate_schedules_at_the_selection_steps() {
+        let of = |step: &str, benchmark: &str, row: &str, pairs| {
+            let mut records = sides(|_| 1000.0, pairs);
+            set(&mut records, "step", step.into());
+            set(&mut records, "benchmark", benchmark.into());
+            set(&mut records, "budget_rows", json!([row]));
+            status(&records)
+        };
+        for step in ["S006", "S011"] {
+            assert_eq!(of(step, "BM-02", "BM-02.e", 120), None);
+            assert_eq!(of(step, "BM-02", "BM-02.e", 30), Some(Status::Match));
+            assert_eq!(of(step, "BM-03", "BM-03.b", 30), None);
+            assert_eq!(of(step, "BM-03", "BM-03.b", 100), Some(Status::Match));
+        }
+        assert_eq!(of("S018", "BM-02", "BM-02.e", 120), Some(Status::Match));
+    }
+
+    #[test]
+    fn records_that_are_refused() {
+        let refused = |change: &dyn Fn(&mut [Value; 2])| {
+            let mut records = sides(|_| 1000.0, 10);
+            change(&mut records);
+            matches!(judged(&records), Err(Fail::Usage(_)))
+        };
+        let others = [
+            ("session_id", json!("x")),
+            ("benchmark", json!("x")),
+            ("profile", json!("x")),
+            ("host", json!({"type": "x", "kernel": null})),
+            ("config_sha256", json!("x")),
+            ("fixture_seed", json!(2)),
+            // Wrong types.
+            ("censored", json!("0")),
+            ("pair_order", json!(["AA"])),
+            ("failures", json!([])),
+        ];
+        for (field, other) in others {
+            assert!(refused(&|r| r[1][field] = other.clone()), "{field}");
+        }
+        assert!(refused(&|r| r.swap(0, 1)));
+        assert!(refused(&|r| r[1]["pairs"][0]["pair"] = 11.into()));
+        // Every field must be there, also those that may be null.
+        let fields: Vec<String> = sides(|_| 1.0, 1)[0]
+            .as_object()
+            .map(|o| o.keys().cloned().collect())
+            .unwrap_or_default();
+        assert_eq!(fields.len(), 34);
+        for field in fields {
+            let gone = |r: &mut [Value; 2]| {
+                r[1].as_object_mut().map(|o| o.remove(&field));
+            };
+            assert!(refused(&gone), "{field}");
+        }
+    }
+
+    #[test]
+    fn a_file_with_a_repeated_pair_or_another_format_is_refused() -> Result<(), Fail> {
+        let path = std::env::temp_dir().join(format!("tyn-record-{}.json", std::process::id()));
+        let good = sides(|_| 1.0, 2)[0].clone();
+        fs::write(&path, good.to_string())?;
+        assert!(read(&path).is_ok());
+        let twice = json!([good["pairs"][0], good["pairs"][0]]);
+        for (field, value) in [("format", json!("tyn-run/2")), ("pairs", twice)] {
+            let mut bad = good.clone();
+            bad[field] = value;
+            fs::write(&path, bad.to_string())?;
+            assert!(matches!(read(&path), Err(Fail::Usage(_))), "{field}");
+        }
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
+    /// The writer stops during the second side, as a lost server would.
+    #[test]
+    fn an_interrupted_session_leaves_failed_records() -> Result<(), Fail> {
+        let dir = std::env::temp_dir().join(format!("tyn-session-{}", std::process::id()));
+        fs::create_dir_all(dir.join("raw"))?;
+        fs::write(dir.join("raw/pair-001-A.csv"), "abc")?;
+        let mut fields = sides(|_| 1.0, 0)[0].clone();
+        fields["state"] = "failed".into();
+        let mut session = Session::start(&dir, fields)?;
+        let (a, b) = (dir.join("record-a.json"), dir.join("record-b.json"));
+        // On disk before any trial ran.
+        assert_eq!(read(&b)?.state, State::Failed);
+        let side = stats::summarize(1, 'A', &[], 3, None, None);
+        session.trial('A', 1, "raw/pair-001-A.csv", Some(&side))?;
+        session.trial('B', 1, "raw/pair-001-B.csv", None)?;
+        session.finish(false, 4)?;
+        assert_eq!(compare(&a, &b)?.status, Status::Inconclusive);
+        let (a, b) = (read(&a)?, read(&b)?);
+        assert_eq!(
+            a.raw_samples[0].sha256,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!((a.pairs.len(), a.failures.get("skipped")), (1, Some(&3)));
+        assert_eq!(b.state, State::Failed);
+        assert_eq!(b.failures.get("unfinished"), Some(&1));
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+}

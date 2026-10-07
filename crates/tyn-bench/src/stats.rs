@@ -22,8 +22,11 @@ pub struct Side {
     pub commits: usize,
     pub mean_ns: Option<f64>,
     pub median_ns: Option<f64>,
+    pub p95_ns: Option<f64>,
     pub p99_ns: Option<f64>,
     pub cpu_ns_per_commit: Option<f64>,
+    pub log_bytes_per_commit: Option<f64>,
+    pub skipped: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -47,7 +50,14 @@ impl Metric {
     }
 }
 
-pub fn summarize(pair: usize, side: char, samples: &[Sample], cpu_ns: Option<u64>) -> Side {
+pub fn summarize(
+    pair: usize,
+    side: char,
+    samples: &[Sample],
+    skipped: u64,
+    cpu_ns: Option<u64>,
+    log_bytes: Option<u64>,
+) -> Side {
     let mut times: Vec<u64> = samples.iter().map(Sample::commit_ns).collect();
     times.sort_unstable();
     let n = times.len();
@@ -65,8 +75,11 @@ pub fn summarize(pair: usize, side: char, samples: &[Sample], cpu_ns: Option<u64
         commits: n,
         mean_ns: (n > 0).then(|| times.iter().sum::<u64>() as f64 / n as f64),
         median_ns: rank(50),
+        p95_ns: rank(95),
         p99_ns: rank(99).filter(|_| n >= MIN_P99_SAMPLES),
         cpu_ns_per_commit: cpu_ns.filter(|_| n > 0).map(|c| c as f64 / n as f64),
+        log_bytes_per_commit: log_bytes.filter(|_| n > 0).map(|b| b as f64 / n as f64),
+        skipped,
     }
 }
 
@@ -90,17 +103,48 @@ pub fn interval(logs: &[f64], seed: u64) -> Option<(f64, f64)> {
         let half = critical * (variance / n as f64).sqrt();
         return Some((m - half, m + half));
     }
-    let mut rng = Rng(seed);
-    let mut means: Vec<f64> = (0..10_000)
-        .map(|_| {
-            let picked = (0..n).map(|_| logs[(rng.next() % n as u64) as usize]);
-            picked.sum::<f64>() / n as f64
-        })
-        .collect();
+    let mut means = resampled_means(logs, seed);
     means.sort_unstable_by(f64::total_cmp);
     // One-sided tail of the normal distribution at 2.54 and 2.43, times 10,000.
     let tail = if n < 120 { 55 } else { 75 };
     Some((means[tail], means[means.len() - 1 - tail]))
+}
+
+/// Means of 10,000 resamples of the pairs.
+fn resampled_means(values: &[f64], seed: u64) -> Vec<f64> {
+    let n = values.len();
+    let mut rng = Rng(seed);
+    (0..10_000)
+        .map(|_| {
+            let picked = (0..n).map(|_| values[(rng.next() % n as u64) as usize]);
+            picked.sum::<f64>() / n as f64
+        })
+        .collect()
+}
+
+/// Estimate, low and high of the mean of one value per pair, as `compare` states
+/// them. Below 30 pairs the t interval of `interval`. From 30 on, the standard
+/// error of a paired bootstrap times 2.54, or 2.43 from 120 pairs.
+pub fn estimate(values: &[f64], seed: u64) -> Option<(f64, f64, f64)> {
+    let n = values.len();
+    let centre = mean(values);
+    if n < 30 {
+        let (low, high) = interval(values, seed)?;
+        return Some((centre, low, high));
+    }
+    let means = resampled_means(values, seed);
+    let middle = mean(&means);
+    let squares = means.iter().map(|m| (m - middle).powi(2)).sum::<f64>();
+    let half = if n < 120 { 2.54 } else { 2.43 } * (squares / (means.len() - 1) as f64).sqrt();
+    Some((centre, centre - half, centre + half))
+}
+
+/// `estimate` of the paired differences B - A in original units, for the effect
+/// rows BM-02.b and BM-02.d. No command uses it yet.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn difference(pairs: &[(f64, f64)], seed: u64) -> Option<(f64, f64, f64)> {
+    let each: Vec<f64> = pairs.iter().map(|(a, b)| b - a).collect();
+    estimate(&each, seed)
 }
 
 /// One metric per measure that every pair has on both sides.
@@ -217,8 +261,11 @@ mod tests {
             commits: MIN_COMMITS,
             mean_ns: Some(value),
             median_ns: Some(value),
+            p95_ns: Some(value),
             p99_ns: Some(value),
             cpu_ns_per_commit: Some(value),
+            log_bytes_per_commit: Some(value),
+            skipped: 0,
         }
     }
 
@@ -256,6 +303,35 @@ mod tests {
         let (low, high) = interval(&logs, 1).ok_or("no interval")?;
         assert!(low < 0.0 && high > 0.0 && high - low < 1.0);
         assert_eq!(interval(&logs, 1), Some((low, high)));
+        Ok(())
+    }
+
+    #[test]
+    fn standard_errors_from_30_pairs() -> Result<(), &'static str> {
+        let values: Vec<f64> = (0..120).map(|i| f64::from(i % 3) - 1.0).collect();
+        for (n, critical) in [(30, 2.54), (120, 2.43)] {
+            let (centre, low, high) = estimate(&values[..n], 1).ok_or("no interval")?;
+            // The standard error of the mean of -1, 0 and 1, within bootstrap noise.
+            let expected = critical * (2.0 / 3.0 / n as f64).sqrt();
+            assert!(centre.abs() < 1e-12 && (high - centre - (centre - low)).abs() < 1e-12);
+            assert!(
+                (high / expected - 1.0).abs() < 0.03,
+                "{n}: {high} {expected}"
+            );
+            assert_eq!(estimate(&values[..n], 1), Some((centre, low, high)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn differences_stay_in_original_units() -> Result<(), &'static str> {
+        let pairs: Vec<(f64, f64)> = (1..=10).map(|p| (1000.0, 1100.0 + f64::from(p))).collect();
+        let (centre, low, high) = difference(&pairs, 1).ok_or("no interval")?;
+        // The differences are 101 to 110: variance 55 / 6, ten pairs, 2.93.
+        let half = 2.93 * (55.0_f64 / 6.0 / 10.0).sqrt();
+        assert!((centre - 105.5).abs() < 1e-9);
+        assert!((high - 105.5 - half).abs() < 1e-9 && (105.5 - low - half).abs() < 1e-9);
+        assert_eq!(difference(&pairs[..1], 1), None);
         Ok(())
     }
 

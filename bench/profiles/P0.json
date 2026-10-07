@@ -1,0 +1,6 @@
+{
+  "profile": "P0",
+  "rate_per_second": 500,
+  "skip_after_ms": 1000,
+  "checkpoint_at_share": 0.5
+}

@@ -2,6 +2,7 @@
 //! Run it from the repository root.
 
 mod bench;
+mod record;
 mod stats;
 mod trial;
 
@@ -11,13 +12,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant, SystemTime};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::stats::{Judgement, Status};
 
 const TOOL: &str = "tyn-bench/1";
 const USAGE: &str = "usage: tynbase-bench run <BM-00|fixture-load> --profile P0 --host <id> \
-                     --database tyn_<name> [--pairs <n>] [--seconds <n>] [--inject delay:0.10|wrong-row]";
+                     --database tyn_<name> [--pairs <n>] [--seconds <n>] [--inject delay:0.10|wrong-row]\n\
+                     or:    tynbase-bench compare <record-a> <record-b>";
+/// The step that paired runs and their records belong to.
+const STEP: &str = "S001";
 /// Ten pairs of five minutes for BM-00, 30 loads for fixture-load.
 const PAIRS: usize = 10;
 const SECONDS: u64 = 300;
@@ -313,22 +318,47 @@ fn gate(mut judgement: Judgement, why: &[String]) -> Judgement {
     judgement
 }
 
+/// How a profile in bench/profiles/ loads the server.
+#[derive(Debug, Serialize, Deserialize)]
+struct Profile {
+    profile: String,
+    rate_per_second: u32,
+    skip_after_ms: u64,
+    /// The one checkpoint starts after this share of the run.
+    checkpoint_at_share: f64,
+}
+
+fn profile(text: &str, id: &str) -> Result<Profile, Fail> {
+    serde_json::from_str::<Profile>(text)
+        .ok()
+        .filter(|p| p.profile == id && (1..=1_000_000).contains(&p.rate_per_second))
+        .filter(|p| (0.0..1.0).contains(&p.checkpoint_at_share))
+        .ok_or_else(|| Fail::Usage(format!("the file of profile {id} is not valid")))
+}
+
 /// BM-00 with paired timed runs.
 async fn timed(
     args: &Args,
+    profile: &Profile,
     pg: &mut bench::Pg,
-    raw: &Path,
+    dir: &Path,
     record: &mut Map<String, Value>,
 ) -> Result<Judgement, Fail> {
     let pairs = args.pairs.unwrap_or(PAIRS);
     let seconds = args.seconds.unwrap_or(SECONDS);
     let injected = args.inject == Some(Inject::Delay);
+    let length = Duration::from_secs(seconds);
     let plan = bench::Plan {
         pairs,
-        length: Duration::from_secs(seconds),
         warmup: Duration::from_secs(seconds.min(60)),
-        delay: if injected { 0.10 } else { 0.0 },
-        max_key: pg.max_key,
+        load: trial::Load {
+            length,
+            interval: Duration::from_secs(1) / profile.rate_per_second,
+            skip_after: Duration::from_millis(profile.skip_after_ms),
+            checkpoint_at: Some(length.mul_f64(profile.checkpoint_at_share)),
+            delay: if injected { 0.10 } else { 0.0 },
+            max_key: pg.max_key,
+        },
     };
     record.insert("server".into(), pg.server.clone().into());
     record.insert("pairs".into(), pairs.into());
@@ -336,9 +366,68 @@ async fn timed(
     record.insert("warmup_seconds".into(), plan.warmup.as_secs().into());
     record.insert("cache_state".into(), "warm".into());
     record.insert("pair_order".into(), bench::order(pairs).into());
+    // What both sides run under. The injected delay is not part of it.
+    let config = json!({
+        "benchmark": args.benchmark,
+        "profile": profile,
+        "pairs": pairs,
+        "seconds": seconds,
+        "warmup_seconds": plan.warmup.as_secs(),
+        "server": pg.server,
+        "settings": pg.settings,
+    });
+    let config_file = dir.join("config.json");
+    fs::write(&config_file, format!("{config:#}\n"))?;
+    let program = record::sha256(&std::env::current_exe()?)?;
+    let mut session = record::Session::start(
+        dir,
+        json!({
+            "format": record::FORMAT,
+            "run_id": record["run_id"],
+            "session_id": record["run_id"],
+            "side": "a",
+            "step": STEP,
+            "benchmark": args.benchmark,
+            "budget_rows": record["budget_rows"],
+            "profile": args.profile,
+            "host": {"type": args.host, "kernel": record["versions"]["kernel"]},
+            "build": {"sha": record["versions"]["git_sha"], "sha256": program},
+            "baseline": null,
+            "config_sha256": record::sha256(&config_file)?,
+            "fixture_seed": bench::SEED,
+            "cache_state": "warm",
+            "started_unix_ms": record["started_unix_ms"],
+            "ended_unix_ms": null,
+            "state": "failed",
+            "pair_order": bench::order(pairs),
+            "pairs": [],
+            "raw_samples": [],
+            "failures": {},
+            "censored": 0,
+            "cpu_seconds": null,
+            "peak_memory_bytes": null,
+            "log_bytes": null,
+            "disk_bytes": null,
+            "network_bytes": null,
+            "price_usd_per_hour": null,
+            "step_change": null,
+            "cumulative_change": null,
+            "margin_over_rival": null,
+            "interval": null,
+            "verdict": null,
+            "reviewer": null,
+        }),
+    )?;
     let mut sides = Vec::new();
     let clock = trial::Monotonic(Instant::now());
-    let done = bench::paired(&clock, pg, &plan, raw, &mut sides).await;
+    let raw = dir.join("raw");
+    let done = bench::paired(&clock, pg, &plan, &raw, &mut |side, pair, file, summary| {
+        session.trial(side, pair, file, summary.as_ref())?;
+        sides.extend(summary);
+        Ok(())
+    })
+    .await;
+    session.finish(done.is_ok(), unix_ms())?;
     record.insert("sides".into(), json!(sides));
     done?;
     let metrics = stats::metrics(&sides, bench::SEED);
@@ -353,21 +442,65 @@ fn failed(fail: Fail) -> (u8, &'static str, String) {
     }
 }
 
+fn exit(status: Status) -> (u8, &'static str) {
+    match status {
+        Status::Match => (0, "match"),
+        Status::Mismatch => (1, "mismatch"),
+        Status::Inconclusive => (3, "inconclusive"),
+    }
+}
+
+fn compare(args: &[String]) -> Result<(u8, Value), Fail> {
+    let [a, b] = args else {
+        return Err(Fail::Usage("compare takes two record files".into()));
+    };
+    let done = record::compare(Path::new(a), Path::new(b))?;
+    let (code, status) = exit(done.status);
+    let verdict = match done.status {
+        Status::Match => "no_difference",
+        Status::Mismatch => "difference",
+        Status::Inconclusive => "inconclusive",
+    };
+    let line = json!({
+        "tool": TOOL,
+        "status": status,
+        "verdict": verdict,
+        "metrics": done.metrics,
+    });
+    Ok((code, line))
+}
+
 /// Exit code and the last line of output.
 async fn execute(args: &[String]) -> Result<(u8, Value), Fail> {
+    if let [command, rest @ ..] = args
+        && command == "compare"
+    {
+        return compare(rest);
+    }
     let args = parse(args)?;
     let pins = fs::read_to_string("versions.toml")
         .map_err(|_| Fail::Usage("run from the repository root".into()))?;
     let wrong_row_only = args.inject == Some(Inject::WrongRow);
+    let paired = args.benchmark == "BM-00" && !wrong_row_only;
+    let load = if paired {
+        let file = format!("bench/profiles/{}.json", args.profile);
+        let text =
+            fs::read_to_string(&file).map_err(|_| Fail::Usage(format!("{file} is missing")))?;
+        Some(profile(&text, &args.profile)?)
+    } else {
+        None
+    };
     // Connect before anything is written, so a missing server leaves no run behind.
-    let mut pg = if args.benchmark == "BM-00" && !wrong_row_only {
+    let mut pg = if paired {
         Some(bench::Pg::connect(&args.database).await?)
     } else {
         None
     };
 
     let run_id = format!("{}-{}", unix_ms(), std::process::id());
-    let dir: PathBuf = ["bench", "results", "S000", &run_id].iter().collect();
+    // Only paired runs write run records. The other checks stay with the step that added them.
+    let step = if paired { STEP } else { "S000" };
+    let dir: PathBuf = ["bench", "results", step, &run_id].iter().collect();
     let raw = dir.join("raw");
     fs::create_dir_all(&raw)?;
 
@@ -398,10 +531,10 @@ async fn execute(args: &[String]) -> Result<(u8, Value), Fail> {
     record.insert("fixture_seed".into(), bench::SEED.into());
     record.insert("started_unix_ms".into(), json!(unix_ms()));
 
-    let mut done = match pg.as_mut() {
-        Some(pg) => timed(&args, pg, &raw, &mut record).await,
-        None if wrong_row_only => wrong_row(Path::new("."), &dir, &mut record),
-        None => fixture_load(&args, &raw, &mut record),
+    let mut done = match (pg.as_mut(), &load) {
+        (Some(pg), Some(load)) => timed(&args, load, pg, &dir, &mut record).await,
+        _ if wrong_row_only => wrong_row(Path::new("."), &dir, &mut record),
+        _ => fixture_load(&args, &raw, &mut record),
     };
     // fixture-load has no connection of its own, so ask the loaded database.
     if args.benchmark == "fixture-load" && done.is_ok() {
@@ -420,11 +553,7 @@ async fn execute(args: &[String]) -> Result<(u8, Value), Fail> {
 
     let (code, status, detected, note) = match done {
         Ok(j) => {
-            let (code, status) = match j.status {
-                Status::Match => (0, "match"),
-                Status::Mismatch => (1, "mismatch"),
-                Status::Inconclusive => (3, "inconclusive"),
-            };
+            let (code, status) = exit(j.status);
             (code, status, j.detected, j.note)
         }
         Err(fail) => {
@@ -491,6 +620,14 @@ mod tests {
 
     fn args(text: &str) -> Result<Args, Fail> {
         parse(&text.split(' ').map(str::to_string).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn the_p0_load_gives_enough_commits() -> Result<(), Fail> {
+        let p0 = profile(include_str!("../../../bench/profiles/P0.json"), "P0")?;
+        assert!(u64::from(p0.rate_per_second) * SECONDS >= 100_000);
+        assert!(profile("{}", "P0").is_err());
+        Ok(())
     }
 
     #[test]

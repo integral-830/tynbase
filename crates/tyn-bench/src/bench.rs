@@ -3,6 +3,7 @@
 use std::fs;
 use std::io::{BufWriter, Write as _};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio_postgres::types::ToSql;
@@ -10,7 +11,7 @@ use tokio_postgres::{Client, Config, NoTls, Statement};
 
 use crate::Fail;
 use crate::stats::{self, Side};
-use crate::trial::{self, Clock, Sample, Writer};
+use crate::trial::{self, Clock, Load, Sample, Writer};
 
 /// The fixture seed in versions.toml.
 pub const SEED: u64 = 20_260_926;
@@ -35,11 +36,9 @@ async fn within<T>(
 
 pub struct Plan {
     pub pairs: usize,
-    pub length: Duration,
     pub warmup: Duration,
-    /// Share added to the commit time of side B.
-    pub delay: f64,
-    pub max_key: i64,
+    /// The timed run. Its delay applies to side B only.
+    pub load: Load,
 }
 
 /// Which side runs first in each pair: a random order fixed by the seed, with as
@@ -54,64 +53,83 @@ pub fn order(pairs: usize) -> Vec<&'static str> {
     order
 }
 
+/// `ended` hears of every side as it ends: its letter, pair number, raw sample
+/// file and summary, or no summary if it failed.
 pub async fn paired(
     clock: &impl Clock,
     writer: &mut impl Writer,
     plan: &Plan,
     raw: &Path,
-    sides: &mut Vec<Side>,
+    ended: &mut impl FnMut(char, usize, &str, Option<Side>) -> Result<(), Fail>,
 ) -> Result<(), Fail> {
-    for (pair, first_to_last) in order(plan.pairs).into_iter().enumerate() {
-        // Both sides of a pair change the same keys in the same order.
-        let seed = SEED + pair as u64;
+    for (index, first_to_last) in order(plan.pairs).into_iter().enumerate() {
+        let pair = index + 1;
         for side in first_to_last.chars() {
-            let delay = if side == 'B' { plan.delay } else { 0.0 };
-            writer.reset().await?;
-            let mut warm = Vec::new();
-            trial::run(
-                clock,
-                writer,
-                plan.warmup,
-                0.0,
-                plan.max_key,
-                !seed,
-                &mut warm,
-            )
-            .await?;
-            let mut samples = Vec::new();
-            let before = writer.cpu_ns();
-            let done = trial::run(
-                clock,
-                writer,
-                plan.length,
-                delay,
-                plan.max_key,
-                seed,
-                &mut samples,
-            )
-            .await;
-            let after = writer.cpu_ns();
-            // Written before the error is passed on, so a failed run keeps its samples.
-            store(
-                &raw.join(format!("pair-{:03}-{side}.csv", pair + 1)),
-                &samples,
-            )?;
+            let name = format!("pair-{pair:03}-{side}.csv");
+            let done = one(clock, writer, plan, &raw.join(&name), pair, side).await;
+            let summary = done.as_ref().ok().cloned();
+            ended(side, pair, &format!("raw/{name}"), summary)?;
             done?;
-            let cpu = before.zip(after).and_then(|(b, a)| a.checked_sub(b));
-            sides.push(stats::summarize(pair + 1, side, &samples, cpu));
         }
     }
     Ok(())
 }
 
+/// One side of one pair: reset, warm up, then the timed load.
+async fn one(
+    clock: &impl Clock,
+    writer: &mut impl Writer,
+    plan: &Plan,
+    file: &Path,
+    pair: usize,
+    side: char,
+) -> Result<Side, Fail> {
+    // Both sides of a pair change the same keys in the same order.
+    let seed = SEED + pair as u64 - 1;
+    writer.reset().await?;
+    let warmup = Load {
+        length: plan.warmup,
+        checkpoint_at: None,
+        delay: 0.0,
+        ..plan.load.clone()
+    };
+    trial::run(clock, writer, &warmup, !seed, &mut Vec::new()).await?;
+    let load = Load {
+        delay: if side == 'B' { plan.load.delay } else { 0.0 },
+        ..plan.load.clone()
+    };
+    let mut samples = Vec::new();
+    let cpu_before = writer.cpu_ns();
+    let log_before = writer.log_position().await?;
+    let done = trial::run(clock, writer, &load, seed, &mut samples).await;
+    // Written before the error is passed on, so a failed run keeps its samples.
+    store(file, &samples)?;
+    let skipped = done?;
+    writer.end_checkpoint().await?;
+    let log_after = writer.log_position().await?;
+    let cpu_after = writer.cpu_ns();
+    let used = |before: Option<u64>, after: Option<u64>| {
+        before.zip(after).and_then(|(b, a)| a.checked_sub(b))
+    };
+    Ok(stats::summarize(
+        pair,
+        side,
+        &samples,
+        skipped,
+        used(cpu_before, cpu_after),
+        used(log_before, log_after),
+    ))
+}
+
 fn store(path: &Path, samples: &[Sample]) -> Result<(), Fail> {
     let mut out = BufWriter::new(fs::File::create(path)?);
-    writeln!(out, "submitted_ns,first_write_ns,committed_ns,result_ns")?;
+    let header = "planned_ns,submitted_ns,first_write_ns,committed_ns,result_ns";
+    writeln!(out, "{header}")?;
     for s in samples {
         writeln!(
             out,
-            "{},{},{},{}",
-            s.submitted, s.first_write, s.committed, s.result
+            "{},{},{},{},{}",
+            s.planned, s.submitted, s.first_write, s.committed, s.result
         )?;
     }
     out.flush()?;
@@ -120,6 +138,9 @@ fn store(path: &Path, samples: &[Sample]) -> Result<(), Fail> {
 
 pub struct Pg {
     client: Client,
+    /// A second connection, so that a checkpoint runs while the load goes on.
+    beside: Arc<Client>,
+    checkpoint: Option<tokio::task::JoinHandle<Result<(), tokio_postgres::Error>>>,
     update: Statement,
     /// Set only when the server processes can be read from this machine.
     postmaster: Option<u32>,
@@ -148,6 +169,8 @@ impl Pg {
         let setup = async {
             let (client, connection) = config.connect(NoTls).await?;
             // A lost connection shows up as an error of the next statement.
+            tokio::spawn(connection);
+            let (beside, connection) = config.connect(NoTls).await?;
             tokio::spawn(connection);
             let update = client
                 .prepare("UPDATE orders SET status = $2 WHERE id = $1")
@@ -179,6 +202,8 @@ impl Pg {
                     .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
                     .collect::<Result<_, tokio_postgres::Error>>()?,
                 client,
+                beside: Arc::new(beside),
+                checkpoint: None,
                 update,
             })
         };
@@ -220,6 +245,31 @@ impl Writer for Pg {
 
     fn cpu_ns(&self) -> Option<u64> {
         cluster_cpu_ns(self.postmaster?)
+    }
+
+    async fn log_position(&mut self) -> Result<Option<u64>, Fail> {
+        let sql = "SELECT (pg_current_wal_insert_lsn() - '0/0'::pg_lsn)::bigint";
+        let ask = self.client.query_one(sql, &[]);
+        let row = within(STATEMENT, "the log position", ask).await?;
+        Ok(u64::try_from(row.try_get::<_, i64>(0)?).ok())
+    }
+
+    fn start_checkpoint(&mut self) {
+        let beside = Arc::clone(&self.beside);
+        self.checkpoint = Some(tokio::spawn(async move {
+            beside.batch_execute("CHECKPOINT").await
+        }));
+    }
+
+    async fn end_checkpoint(&mut self) -> Result<(), Fail> {
+        let Some(running) = self.checkpoint.take() else {
+            return Ok(());
+        };
+        match tokio::time::timeout(RESET, running).await {
+            Ok(Ok(done)) => Ok(done?),
+            Ok(Err(e)) => Err(Fail::Unfinished(e.to_string())),
+            Err(_) => Err(Fail::Unfinished("CHECKPOINT passed its deadline".into())),
+        }
     }
 }
 
@@ -277,19 +327,22 @@ mod tests {
         let clock = FakeClock::default();
         let plan = Plan {
             pairs: 10,
-            length: Duration::from_millis(25),
             warmup: Duration::from_micros(10),
-            delay,
-            max_key: 1000,
+            load: Load {
+                length: Duration::from_millis(30),
+                interval: Duration::from_nanos(2500),
+                skip_after: Duration::from_millis(1),
+                checkpoint_at: Some(Duration::from_millis(15)),
+                delay,
+                max_key: 1000,
+            },
         };
         let mut sides = Vec::new();
-        paired(
-            &clock,
-            &mut FakeWriter(&clock, Rng(1)),
-            &plan,
-            &dir,
-            &mut sides,
-        )
+        let writer = &mut FakeWriter(&clock, Rng(1));
+        paired(&clock, writer, &plan, &dir, &mut |_, _, _, done| {
+            sides.extend(done);
+            Ok(())
+        })
         .await?;
         let first = fs::read_to_string(dir.join("pair-001-A.csv"))?;
         fs::remove_dir_all(&dir)?;
