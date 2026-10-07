@@ -95,6 +95,11 @@ class Suite:
                 known = {1: ("mismatch", 1), 2: ("usage", 2), 101: ("mismatch", 1)}
             raise Failed(*known.get(code, ("unfinished", 4)), f"exit {code}: {' '.join(cmd)}")
 
+    def require(self, *names):
+        missing = [n for n in names if not (ROOT / n).is_file()]
+        if missing:
+            raise Failed("usage", 2, f"required test file is gone: {', '.join(missing)}")
+
     def tests(self, pattern, wrap=()):
         """Run tracked and new test files. At least one must exist, so an empty suite cannot pass."""
         # -z keeps unusual names intact. Without it git quotes them and the file would be missed.
@@ -111,6 +116,8 @@ def check(suite, _out):
     suite.run("cargo", "clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings")
     suite.run("cargo", "test", "--workspace", "--locked")
     suite.tests("test_*.py")
+    # Each of these must exist by name: other test files would hide their removal.
+    suite.require("tests/cases/S001/test_compare.py", "tests/cases/S001/test_fixtures.py")
 
 
 def prep(suite, out):
