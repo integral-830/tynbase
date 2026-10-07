@@ -373,7 +373,8 @@ fn judge(a: &Record, b: &Record) -> Result<Comparison, Fail> {
         let (estimate, low, high) = (estimate.exp_m1(), low.exp_m1(), high.exp_m1());
         let half_width = (high - low) / 2.0;
         if let Some(limit) = limit {
-            same &= low <= 0.0 && high >= 0.0 && half_width <= limit;
+            // The interval holds zero and does not reach past the limit.
+            same &= (-limit..=0.0).contains(&low) && (0.0..=limit).contains(&high);
             different |= low > limit || high < -limit;
         }
         done.metrics.insert(
@@ -457,6 +458,15 @@ mod tests {
         // An interval that leaves zero but not the whole limit is neither.
         let near = sides(|p| if p % 2 == 0 { 1005.0 } else { 1025.0 }, 10);
         assert_eq!(status(&near), Some(Status::Inconclusive));
+
+        // Narrow and around zero, but reaching past the 1% limit.
+        let lopsided = sides(|p| if p % 2 == 0 { 1019.5 } else { 999.7 }, 10);
+        let found = judged(&lopsided)?;
+        let mean = &found.metrics["commit_mean_us"];
+        assert!(mean["low"].as_f64().is_some_and(|l| l < 0.0));
+        assert!(mean["high"].as_f64().is_some_and(|h| h > 0.01));
+        assert!(mean["half_width"].as_f64().is_some_and(|w| w < 0.01));
+        assert_eq!(found.status, Status::Inconclusive);
 
         // No evidence, or too many skipped requests, on either side.
         for side in 0..2 {
