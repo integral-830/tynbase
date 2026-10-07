@@ -162,7 +162,8 @@ A paired session runs two builds, A and B, in turn. It leaves one record for eac
 | `started_unix_ms`, `ended_unix_ms`, `state` | `state` is `finished` or `failed`. An interrupted run is `failed` and is kept |
 | `pair_order`, `pairs` | Order of the sides, and one entry per finished trial: `{"pair": 1, "metrics": {...}}` |
 | `raw_samples` | List of `{"file", "sha256"}` |
-| `failures`, `censored` | Counts by kind, and the number of censored batches |
+| `failures`, `censored`, `scheduled` | Counts by kind, the number of censored or skipped requests, and the number of requests planned. `scheduled` may be `null` |
+| `not_evidence` | List of reasons why this run may not be used to judge a limit, such as a debug build, `fsync` off or a shortened run. Empty when there is none |
 | `cpu_seconds`, `peak_memory_bytes`, `log_bytes`, `disk_bytes`, `network_bytes`, `price_usd_per_hour` | |
 | `step_change`, `cumulative_change`, `margin_over_rival`, `interval`, `verdict`, `reviewer` | Filled when judged, else `null` |
 
@@ -181,5 +182,9 @@ The BM-02.b and BM-02.d contrasts use paired differences in original units. They
 | `verdict` | `status`, exit | When |
 |---|---|---|
 | `no_difference` | `match`, 0 | Every interval holds zero, the half-width is at most 3% for `commit_p99_us` and 1% for `commit_mean_us`, `commit_p50_us` and `cpu_us_per_commit`, and both records finished |
-| `difference` | `mismatch`, 1 | Some interval lies wholly on one side of zero and its estimate is beyond the half-width limit |
+| `difference` | `mismatch`, 1 | Some deciding interval lies wholly beyond its limit: `low` above the limit or `high` below minus the limit. The limits are those of the half-width |
 | `inconclusive` | `inconclusive`, 3 | Anything else, including a `failed` record, missing metrics or too few pairs |
+
+The answer is also `inconclusive`, whatever the numbers say, when either record has a `not_evidence` reason, or when its `censored` count is above 0.1% of `scheduled` (or above zero while `scheduled` is `null`). Such a run has lost part of its slowest tail.
+
+The two records must also agree on `step`, `budget_rows`, `cache_state` and `pair_order`. In a `finished` record `pair_order` has one entry per pair. A metric that is zero, negative or not finite, or whose ratio is not finite, is missing.
