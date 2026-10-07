@@ -56,6 +56,11 @@ class Fixtures(unittest.TestCase):
                 self.assertTrue(0 < near < limit < far, (name, metric))
                 self.assertGreater(sign * m["estimate"], limit)
 
+    def test_past_limit_case_holds_zero_and_is_narrow(self):
+        m = load("holds_zero_past_limit/expected.json")["metrics"]["commit_mean_us"]
+        self.assertTrue(m["low"] < 0 < 0.01 < m["high"], m)
+        self.assertLessEqual(m["half_width"], 0.01)
+
     def test_numbers_match_the_closed_form(self):
         # Half the pairs at +j and half at -j: the standard error of the log is j/3.
         for name, ratio, j in (("identical_10", 1.0, 0.0),

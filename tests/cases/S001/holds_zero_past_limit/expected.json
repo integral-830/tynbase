@@ -1,0 +1,31 @@
+{
+ "verdict": "inconclusive",
+ "status": "inconclusive",
+ "exit": 3,
+ "metrics": {
+  "commit_p99_us": {
+   "estimate": 0.0,
+   "low": 0.0,
+   "high": 0.0,
+   "half_width": 0.0
+  },
+  "commit_mean_us": {
+   "estimate": 0.009,
+   "low": -0.0005137933,
+   "high": 0.018604352,
+   "half_width": 0.0095590727
+  },
+  "commit_p50_us": {
+   "estimate": 0.0,
+   "low": 0.0,
+   "high": 0.0,
+   "half_width": 0.0
+  },
+  "cpu_us_per_commit": {
+   "estimate": 0.0,
+   "low": 0.0,
+   "high": 0.0,
+   "half_width": 0.0
+  }
+ }
+}

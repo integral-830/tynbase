@@ -153,6 +153,9 @@ def cases():
 
     add("straddle_above", pair(10, STRADDLE_ABOVE, 0.002), "inconclusive", "inconclusive", True)
     add("straddle_below", pair(10, STRADDLE_BELOW, 0.002), "inconclusive", "inconclusive", True)
+    # Holds zero and is narrow enough, but its upper end is past the limit.
+    add("holds_zero_past_limit", pair(10, {"commit_mean_us": 1.009}, 0.0097),
+        "inconclusive", "inconclusive", True)
     add("one_metric_slower", pair(10, {"commit_p99_us": 1.10}, 0.002), "difference", "mismatch")
 
     def changed(name, verdict, status, change, **shape):
