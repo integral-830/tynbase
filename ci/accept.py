@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+"""Everything S000 needs from the measurement hosts, in order. It runs on the load host.
+
+Usage: ci/run accept S000 --host H1 --host-facts <file>
+       ci/run accept S000 --dry-run
+
+The PG* variables name the server on the measured host. See docs/host.md.
+A dry run uses any server, small tables and short runs. It is not evidence and cannot pass.
+"""
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import platform
+import shutil
+import signal
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "fixtures" / "orders"))
+from generate import FULL_ROWS  # noqa: E402
+
+TOOL = "tyn-accept/1"
+EXIT = {"match": 0, "mismatch": 1, "usage": 2, "inconclusive": 3, "unfinished": 4}
+CASES = [f"k{n:02}" for n in range(1, 21)]
+# What the facts file of the measured host must show for the dataset under the server.
+DATASET = [f"tyn/stock\t{name}\t{value}\t" for name, value in
+           (("recordsize", "16K"), ("compression", "lz4"), ("sync", "standard"), ("direct", "disabled"))]
+DATABASE = "tyn_accept"
+LOADS, INJECTIONS = 30, 10
+METRICS = {"commit_p99", "commit_mean", "commit_median", "cpu_per_commit"}
+SERVER = ("SELECT json_build_object('version', current_setting('server_version'), "
+          "'fsync', current_setting('fsync'), 'prepared', current_setting('max_prepared_transactions'), "
+          # Only whether the two differ: results must hold no host address.
+          "'other_host', coalesce(inet_client_addr() <> inet_server_addr(), false), "
+          "'settings', (SELECT json_object_agg(name, setting) FROM pg_settings "
+          "WHERE source <> 'default' AND name <> 'listen_addresses'))")
+LEFT = ("SELECT datname FROM pg_database WHERE datname LIKE 'tyn\\_%' "
+        "UNION ALL SELECT rolname FROM pg_roles WHERE rolname LIKE 'tyn\\_%'")
+
+
+# Read on the measured host: what it runs, and who may log in without a password.
+HOST = ("SELECT json_build_object("
+        "'kernel', rtrim(pg_read_file('/proc/sys/kernel/osrelease'), E'\\n'), "
+        "'zfs', rtrim(pg_read_file('/sys/module/zfs/version'), E'\\n'), "
+        "'on_pool', EXISTS (SELECT 1 FROM regexp_split_to_table(pg_read_file('/proc/mounts'), E'\\n') AS m "
+        "WHERE split_part(m, ' ', 1) = 'tyn/stock' AND split_part(m, ' ', 3) = 'zfs' "
+        "AND starts_with(current_setting('data_directory'), split_part(m, ' ', 2) || '/')), "
+        "'open_logins', (SELECT count(*) FROM pg_hba_file_rules "
+        "WHERE auth_method IS DISTINCT FROM 'scram-sha-256' AND NOT coalesce(auth_method = 'trust' "
+        "AND type = 'host' AND netmask = '255.255.255.255' AND database = ARRAY['/^tyn_oracle_'] "
+        "AND user_name <@ ARRAY['tyn_writer', 'tyn_other'], false)), "
+        "'strong_roles', (SELECT count(*) FROM pg_roles r WHERE r.rolname IN ('tyn_writer', 'tyn_other') "
+        "AND (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls "
+        "OR EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member = r.oid))))")
+
+
+class Stop(Exception):
+    def __init__(self, status, what):
+        super().__init__(what)
+        self.status = status
+
+
+# shortcut: no time limit of its own. The tools end a hung statement, and the operator watches the window.
+def system(cmd, env, cwd):
+    done = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, errors="replace")
+    return done.returncode, done.stdout, done.stderr
+
+
+def seal(folder):
+    """Write SHA256SUMS over every file below the folder, in the form `sha256sum -c` reads."""
+    files = sorted(p for p in folder.rglob("*") if p.is_file() and p != folder / "SHA256SUMS")
+    (folder / "SHA256SUMS").write_text("".join(
+        f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(folder).as_posix()}\n" for p in files))
+
+
+class Accept:
+    def __init__(self, root=ROOT, dry=False, run=system, python_version=platform.python_version()):
+        self.root, self.dry, self.run, self.python_version = root, dry, run, python_version
+        attempt = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        self.attempt = f"{attempt}-{os.getpid()}"
+        self.stage = root / "target" / "ci" / "accept" / self.attempt
+        self.runs = root / "bench" / "results" / "S000"
+        self.py = sys.executable
+        # The harness starts `python3`, which must be the interpreter that runs this file.
+        self.env = {**os.environ, "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}"}
+        if not dry:
+            self.env.pop("TYN_PG_ANY_VERSION", None)
+        self.calls, self.open, self.seen, self.sha = 0, [], set(), None
+        self.summary = {"tool": TOOL, "attempt": self.attempt, "evidence": not dry, "steps": [], "notes": []}
+
+    # Running commands
+
+    def scrub(self, text):
+        """Results hold neither the server address nor the password."""
+        for name, mark in (("PGHOST", "<server>"), ("PGPASSWORD", "<password>")):
+            if value := self.env.get(name):
+                text = text.replace(value, mark)
+        return text
+
+    def call(self, name, cmd, extra=None):
+        cmd = [str(c) for c in cmd]
+        self.calls += 1
+        print(f"accept: {name}", flush=True)
+        code, out, err = self.run(cmd, {**self.env, **(extra or {})}, self.root)
+        out_kept, err_kept = self.scrub(out), self.scrub(err)  # error texts of psql name the server
+        (self.stage / "logs").mkdir(parents=True, exist_ok=True)
+        (self.stage / "logs" / f"{self.calls:03}-{name}.log").write_text(
+            f"$ {' '.join(cmd)}\nexit {code}\n--- stdout\n{out_kept}--- stderr\n{err_kept}", encoding="utf-8")
+        return code, out, err
+
+    def ask(self, name, cmd):
+        """Output of a command that must succeed."""
+        code, out, err = self.call(name, cmd)
+        if code:
+            raise Stop("unfinished", f"{name} ended with {code}: {self.scrub(err.strip())[-300:]}")
+        return out.strip()
+
+    def sql(self, name, text):
+        return self.ask(name, ["psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-c", text])
+
+    def tool(self, name, cmd):
+        """The last line of a tool, accepted only if the exit code and status agree."""
+        code, out, err = self.call(name, cmd)
+        try:
+            line = json.loads(out.strip().splitlines()[-1])
+            agreed = EXIT[line["status"]] == code
+        except (IndexError, KeyError, TypeError, ValueError):
+            agreed = False
+        if not agreed:
+            raise Stop("unfinished", f"{name} gave exit {code} without a matching result: {self.scrub(err.strip())[-300:]}")
+        return line
+
+    def collect(self):
+        """Seal each new run folder. A dry run takes it out of bench/results."""
+        for folder in sorted(self.runs.glob("*")):
+            if folder.name in self.seen:
+                continue
+            if self.dry:
+                (self.stage / "bench").mkdir(parents=True, exist_ok=True)
+                shutil.move(folder, self.stage / "bench" / folder.name)
+            else:
+                self.seen.add(folder.name)
+                seal(folder)
+
+    def harness(self, name, benchmark, *options):
+        """One harness run. Returns its last line and its record from run.json."""
+        cargo = ["cargo", "run", "-q", "--locked", *([] if self.dry else ["--release"]), "-p", "tyn-bench", "--"]
+        try:
+            line = self.tool(name, [*cargo, "run", benchmark, "--profile", "P0", "--host",
+                                    "dry" if self.dry else "H1", "--database", DATABASE, *options])
+            folder = self.root / line["run_dir"] if line.get("run_dir") else None
+            if folder is None or folder.parent != self.runs:
+                raise Stop(line["status"] if line["status"] in ("usage", "unfinished") else "unfinished",
+                           f"{name}: no run folder, {line.get('note')}")
+            record = json.loads((folder / "run.json").read_text(encoding="utf-8"))
+        finally:
+            self.collect()
+        if line["status"] in ("usage", "unfinished"):
+            raise Stop(line["status"], f"{name}: {record.get('note')}")
+        if record.get("status") != line["status"]:
+            raise Stop("unfinished", f"{name}: run.json and the last line disagree")
+        if not self.dry:
+            if record.get("shortened") is not False or record.get("not_evidence") != []:
+                # Such a run can show neither a pass nor a fault.
+                raise Stop("inconclusive", f"{name}: the record says it is not evidence: "
+                                       f"{record.get('not_evidence') or record.get('note')}")
+            if record.get("versions", {}).get("git_sha") != self.sha:
+                raise Stop("mismatch", f"{name}: the run is not of the checked-out commit")
+        return line, record
+
+    def write(self, name, value):
+        self.stage.mkdir(parents=True, exist_ok=True)
+        (self.stage / name).write_text(json.dumps(value, indent=1) + "\n", encoding="utf-8")
+
+    # Before anything is changed
+
+    def preflight(self, host, facts):
+        """Every reason against starting. A dry run needs only a server."""
+        try:
+            server = json.loads(self.sql("server", SERVER))
+        except Stop as stop:  # no server at the start is a missing prerequisite
+            raise Stop("usage", str(stop)) from None
+        self.summary["server"] = server
+        if self.dry:
+            return []
+        pins = tomllib.loads((ROOT / "versions.toml").read_text())
+        try:
+            measured = json.loads(self.sql("measured-host", HOST))
+        except Stop:  # not Linux, or no ZFS: one reason among the others
+            measured = {}
+        self.summary["measured_host"] = measured
+        self.sha = self.ask("git-head", ["git", "rev-parse", "HEAD"])
+        dirty = self.ask("git-status", ["git", "status", "--porcelain", "--untracked-files=all", "--", ".",
+                                        ":(exclude)bench/results", ":(exclude)tests/results"])
+        rustc = self.ask("rustc", ["rustc", "-V"]).split()
+        checks = {
+            "--host must be H1": host == "H1",
+            "--host-facts must name the facts file of the measured host":
+                bool(facts) and facts.is_file() and facts.stat().st_size > 0,
+            "the tree has changes": not dirty,
+            f"Python is {self.python_version}, not the pin": self.python_version == pins["python"]["version"],
+            "rustc is not the pin": rustc[1:2] == [pins["rust"]["version"]],
+            f"the server is {server['version']}, not the pin":
+                server["version"].split()[0] == pins["postgresql"]["version"],
+            "fsync is not on": server["fsync"] == "on",
+            "max_prepared_transactions is 0": server["prepared"] != "0",
+            "the load must come from another host: connect to the server's network address":
+                server["other_host"] is True,
+            "the server's kernel, ZFS version and login rules cannot be read": bool(measured),
+            "the server's data is not on the dataset tyn/stock": measured.get("on_pool") is True,
+            "the facts file does not show the dataset settings":
+                bool(facts) and facts.is_file() and all(line in facts.read_text(errors="replace") for line in DATASET),
+            f"the server kernel is {measured.get('kernel')}, not the pin":
+                measured.get("kernel") == pins["kernel"]["release"],
+            f"ZFS is {measured.get('zfs')}, not the pin":
+                str(measured.get("zfs")).split("-")[0] == pins["zfs"]["version"],
+            "a login other than the two case roles works without a password": measured.get("open_logins") == 0,
+            "a case role has rights on the server": measured.get("strong_roles") == 0,
+        }
+        self.summary["sha"] = self.sha
+        return [reason for reason, good in checks.items() if not good]
+
+    # The steps, in order
+
+    def loads(self):
+        line, record = self.harness("fixture-load", "fixture-load", *(["--seconds", "1"] if self.dry else []))
+        if line["status"] == "mismatch":
+            raise Stop("mismatch", "the loads gave different checksums")
+        if not self.dry and (line["status"], record.get("loads"), record.get("rows")) != ("match", LOADS, FULL_ROWS):
+            raise Stop("mismatch", "not 30 equal loads of 1 GiB")
+
+    def cases(self):
+        """K01 to K20 through the checker only. BM-01.c is counted from the same runs."""
+        result = {"budget": "BM-01.c", "due": len(CASES), "correct": 0, "false_passes": 0, "cases": []}
+        for case in CASES:
+            line = self.tool(case, [self.py, "-B", "tools/oracle/check.py", case])
+            record = json.loads((ROOT / "fixtures" / "kcases" / f"{case}.json").read_text(encoding="utf-8"))
+            want = [(run["verdict"], run["reason"]) for run in record["runs"]]
+            got = [(run.get("verdict"), run.get("reason")) for run in line.get("runs", [])]
+            right = line["status"] == "match" and got == want
+            result["correct"] += right
+            result["false_passes"] += sum(g[0] == "PASS" and w[0] != "PASS" for g, w in zip(got, want))
+            result["cases"].append(line)
+            self.write("bm01c.json", result)
+            if not right:
+                status = line["status"] if line["status"] in ("usage", "unfinished") else "mismatch"
+                raise Stop(status, f"{case}: wrong or missing verdict")
+
+    def scripts(self):
+        """Each case script writes what its record says. Some cases name no keys, so the verdict cannot show it."""
+        for case in CASES:
+            line = self.tool(f"audit-{case}", [self.py, "-B", "tools/oracle/check.py", "audit", case])
+            if line["status"] != "match":
+                status = line["status"] if line["status"] in ("usage", "unfinished") else "mismatch"
+                raise Stop(status, f"{case}: the script does not write what its record says")
+
+    def broken_k02(self):
+        line = self.tool("broken-k02", [self.py, "-B", "tools/oracle/check.py", "audit", "k02", "--script",
+                                        "fixtures/kcases/broken/k02.sql"])
+        if (line["status"], line.get("detected")) != ("mismatch", ["script_writes"]):
+            status = line["status"] if line["status"] in ("usage", "unfinished") else "mismatch"
+            raise Stop(status, "the damaged K02 was not rejected")
+
+    def server_test(self, name, test):
+        """One checker test on a throwaway server of its own, which it may stop."""
+        code, _, err = self.call(name, [self.py, "-B", "ci/with_postgres.py", self.py, "-B", "-m", "unittest",
+                                        f"dbtest_check.Server.{test}"], {"PYTHONPATH": "tools/oracle"})
+        if code:
+            raise Stop("mismatch" if code == 1 else "unfinished", f"{name} failed: {self.scrub(err.strip())[-300:]}")
+
+    def killed_server(self):
+        self.server_test("killed-server", "test_stopped_server_is_unfinished")
+
+    def truncated_export(self):
+        self.server_test("truncated-export", "test_truncated_export_is_refused")
+
+    def short(self):
+        return ["--pairs", "2", "--seconds", "1"] if self.dry else []
+
+    def bm00a(self):
+        line, record = self.harness("bm00a", "BM-00", *self.short())
+        if line["status"] == "mismatch":
+            raise Stop("mismatch", "BM-00.a: A/A runs show a difference")
+        if line["status"] == "match" or self.dry:
+            return
+        metrics = {m["name"]: m for m in record.get("metrics", [])}
+        p99 = metrics.get("commit_p99", {})
+        only_small = (str(record.get("note")).startswith("half-width over the limit")
+                      and set(metrics) == METRICS and p99["half_width"] <= p99["limit"])
+        if only_small:
+            self.summary["notes"].append("only the 1% part of BM-00.a is missed: later tests start with 30 pairs")
+        else:
+            self.open.append(f"BM-00.a: {record.get('note')}")
+
+    def bm00b(self):
+        """Counted from run.json. The cheap injection goes first."""
+        counts = {"budget": "BM-00.b", "wrong_row": [], "delay": []}
+        for name, inject in (("wrong_row", "wrong-row"), ("delay", "delay:0.10")):
+            # A wrong-row run takes no timing options.
+            options = [] if name == "wrong_row" else self.short()
+            for number in range(1, INJECTIONS + 1):
+                line, record = self.harness(f"bm00b-{name}-{number:02}", "BM-00", "--inject", inject, *options)
+                found = line["status"] == "mismatch" and name in record.get("detected", [])
+                counts[name].append({"run_id": record.get("run_id"), "detected": found})
+                self.write("bm00b.json", counts)
+                # A run of one second is too thin to have to find the delay.
+                if not found and not (self.dry and name == "delay"):
+                    raise Stop("mismatch", f"BM-00.b: {name} missed in run {number}")
+
+    def undo(self):
+        self.sql("drop-database", f'DROP DATABASE IF EXISTS "{DATABASE}" WITH (FORCE)')
+        left = self.sql("left-over", LEFT)
+        if left:
+            raise Stop("mismatch", f"undo left: {left}")
+
+    STEPS = (loads, scripts, cases, broken_k02, killed_server, truncated_export, bm00a, bm00b, undo)
+
+    def accept(self, host=None, facts=None):
+        """Run everything and return the status. A dry run can never return `match`."""
+        self.seen = {p.name for p in self.runs.glob("*")}
+        status, problem, started = "match", None, False
+        try:
+            against = self.preflight(host, facts)
+            if against:
+                raise Stop("usage", "; ".join(against))
+            started = True
+            if facts:
+                shutil.copyfile(facts, self.stage / "host-facts.txt")
+            for step in self.STEPS:
+                entry = {"step": step.__name__, "done": False}
+                self.summary["steps"].append(entry)
+                step(self)
+                entry["done"] = True
+                self.write("accept.json", self.summary)
+        except Stop as stop:
+            status, problem = stop.status, str(stop)
+        except BaseException as error:  # never a verdict
+            status, problem = "unfinished", f"{type(error).__name__}: {error}"
+        if status == "match" and (self.open or self.dry):
+            status, problem = "inconclusive", "; ".join(self.open) or "a dry run is not evidence"
+        if problem:
+            problem = self.scrub(problem)
+        self.summary.update(status=status, problem=problem)
+        self.write("accept.json", self.summary)
+        folder = self.stage
+        if self.dry:
+            (folder / "NOT_EVIDENCE").write_text("Dry run. Nothing here counts for any limit.\n")
+        elif started:
+            folder = self.root / "tests" / "results" / "S000" / self.attempt
+            shutil.copytree(self.stage, folder)
+        seal(folder)
+        if problem:
+            print(f"accept: {problem}", file=sys.stderr)
+        print(json.dumps({"tool": TOOL, "status": status, "evidence": not self.dry, "results": str(folder)}), flush=True)
+        return status
+
+
+def main(arguments):
+    parser = argparse.ArgumentParser(prog="ci/run accept", allow_abbrev=False)
+    parser.add_argument("step", choices=["S000"])
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--host")
+    mode.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--host-facts", type=Path)
+    options = parser.parse_args(arguments)
+    # A time limit sends SIGTERM. Leave through the publishing of what there is.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(4))
+    return EXIT[Accept(dry=options.dry_run).accept(options.host, options.host_facts)]
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

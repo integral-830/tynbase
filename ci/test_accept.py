@@ -1,0 +1,212 @@
+"""Rehearsal of `ci/run accept S000` with fake commands. No server and no harness."""
+import contextlib
+import hashlib
+import io
+import json
+import pathlib
+import tempfile
+import tomllib
+import unittest
+import unittest.mock
+
+import accept
+
+PINS = tomllib.loads((accept.ROOT / "versions.toml").read_text())
+
+
+class Hosts:
+    """Answers each command as two good hosts would, unless a test changes an answer."""
+
+    def __init__(self, root):
+        self.root, self.commands, self.runs = root, [], 0
+        self.server = {"version": PINS["postgresql"]["version"] + " (Ubuntu)", "fsync": "on", "prepared": "4",
+                       "other_host": True, "settings": {}}
+        self.measured = {"kernel": PINS["kernel"]["release"], "zfs": PINS["zfs"]["version"] + "-1",
+                         "on_pool": True, "open_logins": 0, "strong_roles": 0}
+        self.dirty = self.left = ""
+        self.verdicts, self.broken, self.test_code = {}, ("mismatch", ["script_writes"]), 0
+        self.audits = {}
+        self.records = {}  # fields that replace those of a run record, by kind of run
+
+    def reply(self, status, **fields):
+        return accept.EXIT[status], json.dumps({"status": status, **fields}) + "\n", ""
+
+    def __call__(self, cmd, env, cwd):
+        self.commands.append(" ".join(cmd))
+        if cmd[0] == "psql":
+            text = cmd[-1]
+            out = json.dumps(self.server) if text == accept.SERVER else self.left if text == accept.LEFT else ""
+            if text == accept.HOST:
+                out = json.dumps(self.measured)
+            return 0, out, ""
+        if cmd[0] == "git":
+            return 0, "abc\n" if cmd[1] == "rev-parse" else self.dirty, ""
+        if cmd[0] == "rustc":
+            return 0, f"rustc {PINS['rust']['version']} (x)\n", ""
+        if cmd[0] == "cargo":
+            return self.harness(cmd)
+        if "ci/with_postgres.py" in cmd:
+            return self.test_code, "", ""
+        if "audit" in cmd:
+            status, detected = self.broken if "--script" in cmd else self.audits.get(cmd[-1], ("match", []))
+            return self.reply(status, detected=detected)
+        case = cmd[-1]
+        record = json.loads((accept.ROOT / "fixtures" / "kcases" / f"{case}.json").read_text())
+        runs = [{"verdict": r["verdict"], "reason": r["reason"]} for r in record["runs"]]
+        status, runs = self.verdicts.get(case, ("match", runs))
+        return self.reply(status, runs=runs)
+
+    def harness(self, cmd):
+        self.runs += 1
+        if "fixture-load" in cmd:
+            kind, record = "loads", {"status": "match", "loads": 30, "rows": accept.FULL_ROWS}
+        elif "wrong-row" in cmd:
+            kind, record = "wrong_row", {"status": "mismatch", "detected": ["wrong_row"]}
+        elif "delay:0.10" in cmd:
+            kind, record = "delay", {"status": "mismatch", "detected": ["delay"]}
+        else:
+            metrics = [{"name": n, "limit": 0.01, "half_width": 0.001} for n in accept.METRICS]
+            kind, record = "aa", {"status": "match", "metrics": metrics, "note": ""}
+        record = {"run_id": f"run-{self.runs}", "shortened": False, "detected": [],
+                  "versions": {"git_sha": "abc"}, "not_evidence": [], **record}
+        record.update(self.records.get(kind, {}))
+        folder = pathlib.Path("bench", "results", "S000", record["run_id"])
+        (self.root / folder / "raw").mkdir(parents=True)
+        (self.root / folder / "run.json").write_text(json.dumps(record))
+        (self.root / folder / "raw" / "samples.csv").write_text("1\n")
+        return self.reply(record["status"], run_dir=str(folder), detected=record["detected"])
+
+
+class Rehearsal(unittest.TestCase):
+    def run_accept(self, change=lambda hosts: None, host="H1", facts=True, dry=False,
+                   python=PINS["python"]["version"]):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = pathlib.Path(folder.name)
+        (root / "facts.txt").write_text("cpu\n" + "".join(f"{line}local\n" for line in accept.DATASET))
+        hosts = Hosts(root)
+        change(hosts)
+        run = accept.Accept(root, dry=dry, run=hosts, python_version=python)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            status = run.accept(host, root / "facts.txt" if facts else None)
+        if run.summary["problem"]:
+            print(f"  accept {status}: {run.summary['problem']}")
+        return status, run, hosts, root
+
+    def ran(self, hosts, text):
+        return sum(text in command for command in hosts.commands)
+
+    def test_good_hosts_match_and_the_files_are_sealed(self):
+        status, run, hosts, root = self.run_accept()
+        self.assertEqual(status, "match", run.summary)
+        self.assertEqual([self.ran(hosts, t) for t in ("fixture-load", "audit k02", "delay:0.10", "wrong-row")],
+                         [1, 2, 10, 10])  # K02 is audited as written and damaged
+        self.assertEqual(self.ran(hosts, "--release"), 22, "a debug build is never evidence")
+        self.assertEqual(self.ran(hosts, "--seconds"), 0)
+        results = root / "tests" / "results" / "S000" / run.attempt
+        self.assertEqual(json.loads((results / "bm01c.json").read_text())["correct"], 20)
+        self.assertEqual(len(json.loads((results / "bm00b.json").read_text())["delay"]), 10)
+        sealed = [results, *(root / "bench" / "results" / "S000").iterdir()]
+        self.assertEqual(len(sealed), 23)
+        for folder in sealed:
+            for line in (folder / "SHA256SUMS").read_text().splitlines():
+                digest, name = line.split("  ")
+                self.assertEqual(hashlib.sha256((folder / name).read_bytes()).hexdigest(), digest)
+
+    def test_refused_before_anything_runs(self):
+        def server(**fields):
+            return lambda hosts: hosts.server.update(fields)
+
+        def measured(**fields):
+            return lambda hosts: hosts.measured.update(fields)
+
+        for options in ({"change": measured(on_pool=False)}, {"change": measured(kernel="6.8.0-1000-aws")},
+                        {"change": measured(zfs="2.2.2-0ubuntu9")},
+                        {"change": measured(open_logins=1)}, {"change": measured(strong_roles=1)},
+                        {"host": "H2"}, {"facts": False}, {"python": "3.0.0"},
+                        {"change": lambda h: setattr(h, "dirty", " M ci/run")},
+                        {"change": server(version="17.1")}, {"change": server(fsync="off")},
+                        {"change": server(prepared="0")},
+                        {"change": server(other_host=False)}):
+            status, run, hosts, root = self.run_accept(**options)
+            self.assertEqual(status, "usage", run.summary)
+            self.assertEqual(self.ran(hosts, "cargo") + self.ran(hosts, "check.py"), 0)
+            self.assertFalse((root / "tests").exists())
+
+    def test_the_first_wrong_verdict_stops(self):
+        status, run, hosts, root = self.run_accept(lambda h: h.verdicts.update(
+            k02=("match", [{"verdict": "PASS", "reason": None}])))
+        self.assertEqual(status, "mismatch")
+        self.assertEqual((self.ran(hosts, "check.py k03"), self.ran(hosts, "BM-00"), self.ran(hosts, "DROP")), (0, 0, 0))
+        found = json.loads((root / "tests" / "results" / "S000" / run.attempt / "bm01c.json").read_text())
+        self.assertEqual((found["correct"], found["false_passes"]), (1, 1))
+
+    def test_each_wrong_result_fails(self):
+        def records(kind, **fields):
+            return lambda hosts: hosts.records.update({kind: fields})
+
+        for expected, change in (
+                ("unfinished", lambda h: h.verdicts.update(k14=("unfinished", []))),
+                ("mismatch", lambda h: setattr(h, "broken", ("match", []))),
+                ("mismatch", lambda h: setattr(h, "test_code", 1)),
+                ("unfinished", lambda h: setattr(h, "test_code", 4)),
+                ("mismatch", records("loads", status="mismatch")),
+                ("mismatch", records("loads", rows=10_000)),
+                ("inconclusive", records("loads", not_evidence=["fsync is not on"])),
+                ("mismatch", records("aa", status="mismatch", detected=["delay"])),
+                ("mismatch", records("delay", status="inconclusive", detected=[])),
+                ("inconclusive", records("delay", not_evidence=["debug build of the harness"])),
+                ("inconclusive", records("delay", shortened=True)),
+                ("mismatch", records("delay", versions={"git_sha": "other"})),
+                ("mismatch", records("wrong_row", detected=[])),
+                ("unfinished", records("wrong_row", status="unfinished")),
+                ("mismatch", lambda h: setattr(h, "left", "tyn_accept"))):
+            status, run, _, _ = self.run_accept(change)
+            self.assertEqual(status, expected, run.summary)
+
+    def test_an_exit_code_that_disagrees_is_unfinished(self):
+        def change(hosts):
+            hosts.reply = lambda status, **fields: (0, '{"status": "mismatch"}\n', "")
+
+        self.assertEqual(self.run_accept(change)[0], "unfinished")
+
+    def test_only_the_one_percent_part_may_be_missed(self):
+        def missed(*names, note="half-width over the limit or not measured: [..]", drop=()):
+            metrics = [{"name": n, "limit": 0.01, "half_width": 0.02 if n in names else 0.001}
+                       for n in accept.METRICS if n not in drop]
+            return lambda h: h.records.update(aa={"status": "inconclusive", "metrics": metrics, "note": note})
+
+        status, run, _, _ = self.run_accept(missed("commit_mean"))
+        self.assertEqual((status, len(run.summary["notes"])), ("match", 1))
+        for change in (missed("commit_p99"), missed(drop=["cpu_per_commit"]), missed(note="too few commits")):
+            status, run, hosts, _ = self.run_accept(change)
+            self.assertEqual(status, "inconclusive", run.summary)
+            self.assertEqual(self.ran(hosts, "delay:0.10"), 10, "an open result does not end the window")
+
+    def test_a_script_that_writes_other_keys_stops(self):
+        status, run, hosts, _ = self.run_accept(lambda h: h.audits.update(k15=("mismatch", ["script_writes"])))
+        self.assertEqual(status, "mismatch", run.summary)
+        self.assertEqual(self.ran(hosts, "BM-00"), 0)
+
+    def test_results_hold_no_server_address_or_password(self):
+        def change(hosts):
+            hosts.reply = lambda status, **fields: (4, '{"status": "unfinished"}\n', "no route to 10.9.8.7 with pw-7f3a9")
+
+        with unittest.mock.patch.dict("os.environ", {"PGHOST": "10.9.8.7", "PGPASSWORD": "pw-7f3a9"}):
+            _, run, _, root = self.run_accept(change)
+        kept = [p.read_text() for p in (root / "tests").rglob("*") if p.is_file()]
+        self.assertNotIn("10.9.8.7", "".join(kept))
+        self.assertNotIn("pw-7f3a9", "".join(kept))
+        self.assertIn("no route to <server> with <password>", "".join(kept))
+
+    def test_a_dry_run_cannot_pass(self):
+        status, run, hosts, root = self.run_accept(dry=True, host=None, facts=False)
+        self.assertEqual(status, "inconclusive", run.summary)
+        self.assertTrue((run.stage / "NOT_EVIDENCE").is_file())
+        self.assertFalse((root / "tests").exists())
+        self.assertEqual(list((root / "bench" / "results" / "S000").iterdir()), [])
+        self.assertIs(json.loads((run.stage / "accept.json").read_text())["evidence"], False)
+
+
+if __name__ == "__main__":
+    unittest.main()

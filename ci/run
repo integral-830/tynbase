@@ -2,6 +2,7 @@
 """One entry for every check, so a job file only prepares the machine.
 
 Usage: ci/run <local|check|prep|clean-build>
+       ci/run accept S000 --host H1 --host-facts <file>    (see ci/accept.py)
 Writes target/ci/<suite>/log.txt and result.json. Exit codes are in docs/testing.md.
 """
 import datetime
@@ -19,7 +20,7 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 LIMITS = {"local": 180, "check": 180, "prep": 1500, "clean-build": 2400}  # seconds
-NEEDS_HOST = {"merge", "nightly", "accept", "weekly", "release"}
+NEEDS_HOST = {"merge", "nightly", "weekly", "release"}
 PY = [sys.executable, "-B"]
 
 
@@ -145,6 +146,8 @@ def clean_build(suite, out):
 
 
 def main():
+    if sys.argv[1:2] == ["accept"]:
+        return subprocess.call([*PY, str(ROOT / "ci" / "accept.py"), *sys.argv[2:]])
     name = sys.argv[1] if len(sys.argv) == 2 else ""
     if name in NEEDS_HOST:
         print(f"ci/run: {name} needs a measurement host and is not built yet", file=sys.stderr)
