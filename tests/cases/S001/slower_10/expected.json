@@ -1,0 +1,31 @@
+{
+ "verdict": "difference",
+ "status": "mismatch",
+ "exit": 1,
+ "metrics": {
+  "commit_p99_us": {
+   "estimate": 0.1,
+   "low": 0.0978534305,
+   "high": 0.1021507666,
+   "half_width": 0.002148668
+  },
+  "commit_mean_us": {
+   "estimate": 0.1,
+   "low": 0.0978534305,
+   "high": 0.1021507666,
+   "half_width": 0.002148668
+  },
+  "commit_p50_us": {
+   "estimate": 0.1,
+   "low": 0.0978534305,
+   "high": 0.1021507666,
+   "half_width": 0.002148668
+  },
+  "cpu_us_per_commit": {
+   "estimate": 0.1,
+   "low": 0.0978534305,
+   "high": 0.1021507666,
+   "half_width": 0.002148668
+  }
+ }
+}

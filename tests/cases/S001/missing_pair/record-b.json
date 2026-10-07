@@ -1,0 +1,160 @@
+{
+ "format": "tyn-run/1",
+ "run_id": "synthetic-b",
+ "session_id": "synthetic-session",
+ "side": "b",
+ "step": "S001",
+ "benchmark": "BM-00",
+ "budget_rows": [
+  "BM-00.a"
+ ],
+ "profile": "P0",
+ "host": {
+  "type": "synthetic",
+  "kernel": "6.8.0"
+ },
+ "build": {
+  "sha": "0000000000000000000000000000000000000000",
+  "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+ },
+ "baseline": null,
+ "config_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+ "fixture_seed": 20260926,
+ "cache_state": "warm",
+ "started_unix_ms": 1000,
+ "ended_unix_ms": 2000,
+ "state": "finished",
+ "pair_order": [
+  "AB",
+  "BA",
+  "AB",
+  "BA",
+  "AB",
+  "BA",
+  "AB",
+  "BA",
+  "AB",
+  "BA"
+ ],
+ "pairs": [
+  {
+   "pair": 1,
+   "metrics": {
+    "commit_p50_us": 1020.0,
+    "commit_p95_us": 2040.0,
+    "commit_p99_us": 4080.0,
+    "commit_mean_us": 1224.0,
+    "cpu_us_per_commit": 306.0,
+    "log_bytes_per_commit": 255.0
+   }
+  },
+  {
+   "pair": 2,
+   "metrics": {
+    "commit_p50_us": 1040.0,
+    "commit_p95_us": 2080.0,
+    "commit_p99_us": 4160.0,
+    "commit_mean_us": 1248.0,
+    "cpu_us_per_commit": 312.0,
+    "log_bytes_per_commit": 260.0
+   }
+  },
+  {
+   "pair": 3,
+   "metrics": {
+    "commit_p50_us": 1060.0,
+    "commit_p95_us": 2120.0,
+    "commit_p99_us": 4240.0,
+    "commit_mean_us": 1272.0,
+    "cpu_us_per_commit": 318.0,
+    "log_bytes_per_commit": 265.0
+   }
+  },
+  {
+   "pair": 4,
+   "metrics": {
+    "commit_p50_us": 1080.0,
+    "commit_p95_us": 2160.0,
+    "commit_p99_us": 4320.0,
+    "commit_mean_us": 1296.0,
+    "cpu_us_per_commit": 324.0,
+    "log_bytes_per_commit": 270.0
+   }
+  },
+  {
+   "pair": 5,
+   "metrics": {
+    "commit_p50_us": 1000.0,
+    "commit_p95_us": 2000.0,
+    "commit_p99_us": 4000.0,
+    "commit_mean_us": 1200.0,
+    "cpu_us_per_commit": 300.0,
+    "log_bytes_per_commit": 250.0
+   }
+  },
+  {
+   "pair": 6,
+   "metrics": {
+    "commit_p50_us": 1020.0,
+    "commit_p95_us": 2040.0,
+    "commit_p99_us": 4080.0,
+    "commit_mean_us": 1224.0,
+    "cpu_us_per_commit": 306.0,
+    "log_bytes_per_commit": 255.0
+   }
+  },
+  {
+   "pair": 8,
+   "metrics": {
+    "commit_p50_us": 1060.0,
+    "commit_p95_us": 2120.0,
+    "commit_p99_us": 4240.0,
+    "commit_mean_us": 1272.0,
+    "cpu_us_per_commit": 318.0,
+    "log_bytes_per_commit": 265.0
+   }
+  },
+  {
+   "pair": 9,
+   "metrics": {
+    "commit_p50_us": 1080.0,
+    "commit_p95_us": 2160.0,
+    "commit_p99_us": 4320.0,
+    "commit_mean_us": 1296.0,
+    "cpu_us_per_commit": 324.0,
+    "log_bytes_per_commit": 270.0
+   }
+  },
+  {
+   "pair": 10,
+   "metrics": {
+    "commit_p50_us": 1000.0,
+    "commit_p95_us": 2000.0,
+    "commit_p99_us": 4000.0,
+    "commit_mean_us": 1200.0,
+    "cpu_us_per_commit": 300.0,
+    "log_bytes_per_commit": 250.0
+   }
+  }
+ ],
+ "raw_samples": [
+  {
+   "file": "raw/b.csv",
+   "sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+  }
+ ],
+ "failures": {},
+ "censored": 0,
+ "cpu_seconds": 1.0,
+ "peak_memory_bytes": 1048576,
+ "log_bytes": 4096,
+ "disk_bytes": 8192,
+ "network_bytes": 0,
+ "price_usd_per_hour": null,
+ "step_change": null,
+ "cumulative_change": null,
+ "margin_over_rival": null,
+ "interval": null,
+ "verdict": null,
+ "reviewer": null
+}
