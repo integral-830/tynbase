@@ -29,7 +29,7 @@ enum State {
 }
 
 /// Which side of a pair ran first.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 enum Order {
     AB,
     BA,
@@ -103,6 +103,11 @@ struct Record {
     raw_samples: Vec<RawFile>,
     failures: BTreeMap<String, u64>,
     censored: u64,
+    /// Requests planned in the timed runs.
+    #[serde(deserialize_with = "Option::deserialize")]
+    scheduled: Option<u64>,
+    /// Why this run can never pass or fail a limit.
+    not_evidence: Vec<String>,
     #[serde(deserialize_with = "Option::deserialize")]
     cpu_seconds: Option<f64>,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -214,6 +219,14 @@ impl Session {
             },
         });
         *record.failures.entry("skipped".into()).or_default() += done.skipped;
+        record.censored += done.skipped;
+        record.scheduled = record
+            .scheduled
+            .map(|n| n + done.commits as u64 + done.skipped);
+        let few = "a run has fewer than 100000 commits";
+        if done.commits < stats::MIN_COMMITS && !record.not_evidence.iter().any(|w| w == few) {
+            record.not_evidence.push(few.into());
+        }
         self.write()
     }
 
@@ -307,9 +320,18 @@ fn judge(a: &Record, b: &Record) -> Result<Comparison, Fail> {
     if (&a.session_id, &a.benchmark, &a.profile, &a.host)
         != (&b.session_id, &b.benchmark, &b.profile, &b.host)
         || (&a.config_sha256, a.fixture_seed) != (&b.config_sha256, b.fixture_seed)
+        || (&a.step, &a.budget_rows, &a.cache_state, &a.pair_order)
+            != (&b.step, &b.budget_rows, &b.cache_state, &b.pair_order)
     {
         return Err(usage(
             "the records are not from one session and configuration",
+        ));
+    }
+    let short_order =
+        |r: &Record| r.state == State::Finished && r.pair_order.len() != r.pairs.len();
+    if short_order(a) || short_order(b) {
+        return Err(usage(
+            "a finished record needs one pair_order entry per pair",
         ));
     }
     let mut done = Comparison {
@@ -339,7 +361,9 @@ fn judge(a: &Record, b: &Record) -> Result<Comparison, Fail> {
             .iter()
             .map(|(pair, m)| {
                 let (a, b) = (get(m)?, get(in_b.get(pair)?)?);
-                (a > 0.0 && b > 0.0).then(|| (b / a).ln())
+                // A ratio that overflows or vanishes has no finite logarithm.
+                let log = (b / a).ln();
+                (a > 0.0 && b > 0.0 && a.is_finite() && log.is_finite()).then_some(log)
             })
             .collect();
         let Some((estimate, low, high)) = logs.and_then(|logs| stats::estimate(&logs, SEED)) else {
@@ -349,17 +373,18 @@ fn judge(a: &Record, b: &Record) -> Result<Comparison, Fail> {
         let (estimate, low, high) = (estimate.exp_m1(), low.exp_m1(), high.exp_m1());
         let half_width = (high - low) / 2.0;
         if let Some(limit) = limit {
-            let zero = low <= 0.0 && high >= 0.0;
-            same &= zero && half_width <= limit;
-            different |= !zero && estimate.abs() > limit;
+            same &= low <= 0.0 && high >= 0.0 && half_width <= limit;
+            different |= low > limit || high < -limit;
         }
         done.metrics.insert(
             name.into(),
             json!({"estimate": estimate, "low": low, "high": high, "half_width": half_width}),
         );
     }
-    // Too few pairs or a missing metric decide nothing, whatever the numbers.
-    if in_a.len() >= 10 && !missing {
+    // Too few pairs, a missing metric, a run that is no evidence or one that
+    // skipped too much decides nothing, whatever the numbers.
+    let void = |r: &Record| !r.not_evidence.is_empty() || stats::saturated(r.censored, r.scheduled);
+    if in_a.len() >= 10 && !missing && !void(a) && !void(b) {
         if different {
             done.status = Status::Mismatch;
         } else if same {
@@ -375,6 +400,7 @@ mod tests {
 
     /// Records of a session in which every metric of A is 1000 and of B `b(pair)`.
     fn sides(b: impl Fn(usize) -> f64, pairs: usize) -> [Value; 2] {
+        let order: Vec<&str> = (0..pairs).map(|i| ["AB", "BA"][i % 2]).collect();
         ["a", "b"].map(|side| {
             let trials: Vec<Value> = (1..=pairs)
                 .map(|p| {
@@ -391,8 +417,8 @@ mod tests {
                 "host": {"type": "h", "kernel": null}, "build": null, "baseline": null,
                 "config_sha256": "c", "fixture_seed": 1, "cache_state": "warm",
                 "started_unix_ms": 1, "ended_unix_ms": 2, "state": "finished",
-                "pair_order": ["AB", "BA"], "pairs": trials, "raw_samples": [], "failures": {},
-                "censored": 0, "cpu_seconds": null, "peak_memory_bytes": null, "log_bytes": null,
+                "pair_order": order, "pairs": trials, "raw_samples": [], "failures": {},
+                "censored": 0, "scheduled": 1000, "not_evidence": [], "cpu_seconds": null, "peak_memory_bytes": null, "log_bytes": null,
                 "disk_bytes": null, "network_bytes": null, "price_usd_per_hour": null,
                 "step_change": null, "cumulative_change": null, "margin_over_rival": null,
                 "interval": null, "verdict": null, "reviewer": null,
@@ -428,6 +454,42 @@ mod tests {
         // Fewer than 10 pairs decide nothing, in either direction.
         assert_eq!(status(&sides(|_| 1000.0, 9)), Some(Status::Inconclusive));
         assert_eq!(status(&sides(|_| 2000.0, 9)), Some(Status::Inconclusive));
+        // An interval that leaves zero but not the whole limit is neither.
+        let near = sides(|p| if p % 2 == 0 { 1005.0 } else { 1025.0 }, 10);
+        assert_eq!(status(&near), Some(Status::Inconclusive));
+
+        // No evidence, or too many skipped requests, on either side.
+        for side in 0..2 {
+            for (field, value) in [
+                ("not_evidence", json!(["fsync is not on"])),
+                ("censored", json!(2)),
+            ] {
+                let mut void = sides(|_| 2000.0, 10);
+                void[side][field] = value;
+                assert_eq!(status(&void), Some(Status::Inconclusive), "{field}");
+            }
+        }
+        let mut few = sides(|_| 2000.0, 10);
+        few[1]["censored"] = 1.into();
+        assert_eq!(status(&few), Some(Status::Mismatch));
+        few[1]["scheduled"] = Value::Null;
+        assert_eq!(status(&few), Some(Status::Inconclusive));
+
+        // Zero, negative and ratios out of range are missing metrics.
+        for (a, b) in [
+            (1000.0, 0.0),
+            (-1.0, -1.0),
+            (1e-308, 1e308),
+            (1e308, 1e-308),
+        ] {
+            let mut bad = sides(|_| 1000.0, 10);
+            bad[0]["pairs"][0]["metrics"]["commit_mean_us"] = a.into();
+            bad[1]["pairs"][0]["metrics"]["commit_mean_us"] = b.into();
+            let found = judged(&bad)?;
+            assert_eq!(found.status, Status::Inconclusive, "{a} {b}");
+            assert!(!found.metrics.contains_key("commit_mean_us"), "{a} {b}");
+        }
+
         // A real difference under the limit is neither.
         assert_eq!(status(&sides(|_| 1005.0, 10)), Some(Status::Inconclusive));
         let noisy = sides(|p| if p % 2 == 0 { 1100.0 } else { 909.0 }, 10);
@@ -500,6 +562,16 @@ mod tests {
             ("fixture_seed", json!(2)),
             // Wrong types.
             ("censored", json!("0")),
+            ("not_evidence", json!(null)),
+            ("scheduled", json!("1000")),
+            // Both sides must agree.
+            ("step", json!("S002")),
+            ("budget_rows", json!(["BM-00.b"])),
+            ("cache_state", json!(null)),
+            (
+                "pair_order",
+                json!(["BA", "AB", "BA", "AB", "BA", "AB", "BA", "AB", "BA", "AB"]),
+            ),
             ("pair_order", json!(["AA"])),
             ("failures", json!([])),
         ];
@@ -507,13 +579,14 @@ mod tests {
             assert!(refused(&|r| r[1][field] = other.clone()), "{field}");
         }
         assert!(refused(&|r| r.swap(0, 1)));
+        assert!(refused(&|r| set(r, "pair_order", json!(["AB"]))));
         assert!(refused(&|r| r[1]["pairs"][0]["pair"] = 11.into()));
         // Every field must be there, also those that may be null.
         let fields: Vec<String> = sides(|_| 1.0, 1)[0]
             .as_object()
             .map(|o| o.keys().cloned().collect())
             .unwrap_or_default();
-        assert_eq!(fields.len(), 34);
+        assert_eq!(fields.len(), 36);
         for field in fields {
             let gone = |r: &mut [Value; 2]| {
                 r[1].as_object_mut().map(|o| o.remove(&field));
@@ -547,6 +620,7 @@ mod tests {
         fs::write(dir.join("raw/pair-001-A.csv"), "abc")?;
         let mut fields = sides(|_| 1.0, 0)[0].clone();
         fields["state"] = "failed".into();
+        fields["scheduled"] = 1000.into();
         let mut session = Session::start(&dir, fields)?;
         let (a, b) = (dir.join("record-a.json"), dir.join("record-b.json"));
         // On disk before any trial ran.
@@ -562,6 +636,8 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!((a.pairs.len(), a.failures.get("skipped")), (1, Some(&3)));
+        assert_eq!((a.censored, a.scheduled), (3, Some(1003)));
+        assert_eq!(a.not_evidence, ["a run has fewer than 100000 commits"]);
         assert_eq!(b.state, State::Failed);
         assert_eq!(b.failures.get("unfinished"), Some(&1));
         fs::remove_dir_all(dir)?;

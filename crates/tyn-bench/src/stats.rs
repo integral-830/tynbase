@@ -7,7 +7,7 @@ use crate::trial::{Rng, Sample};
 /// A p99 from fewer samples is not reported.
 const MIN_P99_SAMPLES: usize = 10_000;
 /// A shorter side is not evidence for a limit.
-const MIN_COMMITS: usize = 100_000;
+pub const MIN_COMMITS: usize = 100_000;
 /// Student t critical values for 2 to 9 pairs, two-sided, at the confidence that
 /// 2.93 standard errors have with 10 pairs (alpha 0.016757).
 const SMALL_T: [f64; 8] = [37.98, 7.63, 4.85, 3.95, 3.53, 3.28, 3.12, 3.01];
@@ -197,6 +197,12 @@ pub struct Judgement {
     pub note: String,
 }
 
+/// More than 0.1% of the planned requests were not sent, so the timings leave
+/// out the worst ones. With no planned count, one skipped request is too many.
+pub fn saturated(censored: u64, scheduled: Option<u64>) -> bool {
+    censored.saturating_mul(1000) > scheduled.unwrap_or(0)
+}
+
 /// BM-00.a without an injected delay, BM-00.b with it. `short` says why the run
 /// cannot be evidence because of its options, if it cannot.
 pub fn judge(sides: &[Side], metrics: &[Metric], injected: bool, short: bool) -> Judgement {
@@ -205,6 +211,17 @@ pub fn judge(sides: &[Side], metrics: &[Metric], injected: bool, short: bool) ->
         detected,
         note,
     };
+    let overloaded = ['A', 'B'].iter().any(|side| {
+        let of = || sides.iter().filter(|s| s.side == *side);
+        let skipped = of().map(|s| s.skipped).sum::<u64>();
+        let sent = of().map(|s| s.commits as u64).sum::<u64>();
+        saturated(skipped, Some(sent + skipped))
+    });
+    // Neither a found delay nor a missed one can be told from such a run.
+    if overloaded {
+        let note = "more than 0.1% of the requests were skipped";
+        return result(Status::Inconclusive, vec![], note.into());
+    }
     let latency = || metrics.iter().filter(|m| LATENCY.contains(&m.name));
     let found = if injected {
         latency().any(Metric::slower_b)
@@ -353,6 +370,27 @@ mod tests {
             (missed.status, missed.detected),
             (Status::Mismatch, Vec::<&str>::new())
         );
+    }
+
+    #[test]
+    fn a_saturated_run_says_nothing_about_a_delay() {
+        // Side B sends 1,000,000 requests, so 0.1% is just over 1000 skipped.
+        for (skipped, status) in [(1001, Status::Match), (1002, Status::Inconclusive)] {
+            let mut s = sides(|_| 1000.0);
+            s[1].skipped = skipped;
+            assert_eq!(judged(&s, false).status, status, "{skipped}");
+        }
+        let mut slow = sides(|_| 2000.0);
+        slow[1].skipped = 100_000;
+        for injected in [false, true] {
+            let j = judged(&slow, injected);
+            assert_eq!(
+                (j.status, j.detected),
+                (Status::Inconclusive, Vec::<&str>::new())
+            );
+        }
+        assert!(!saturated(1, Some(1000)) && saturated(2, Some(1000)));
+        assert!(!saturated(0, None) && saturated(1, None));
     }
 
     #[test]

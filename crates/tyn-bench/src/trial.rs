@@ -104,14 +104,14 @@ fn nanos(d: Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Send the planned requests and return how many were skipped. Samples go into
-/// `out` as they finish, so a failed run keeps them.
+/// Send the planned requests and return how many were skipped. Each sample goes
+/// to `keep` as it finishes, so a run that stops keeps what it had.
 pub async fn run(
     clock: &impl Clock,
     writer: &mut impl Writer,
     load: &Load,
     seed: u64,
-    out: &mut Vec<Sample>,
+    keep: &mut impl FnMut(Sample) -> Result<(), Fail>,
 ) -> Result<u64, Fail> {
     let keys = u64::try_from(load.max_key - FIRST_KEY + 1).unwrap_or(0);
     if keys == 0 {
@@ -149,13 +149,13 @@ pub async fn run(
             clock.wait_until(submitted + took + (took as f64 * load.delay) as u64);
         }
         let committed = clock.now();
-        out.push(Sample {
+        keep(Sample {
             planned,
             submitted,
             first_write,
             committed,
             result: clock.now(),
-        });
+        })?;
     }
     Ok(skipped)
 }
@@ -251,7 +251,10 @@ mod tests {
         let mut out = Vec::new();
         let skipped = tokio::runtime::Builder::new_current_thread()
             .build()?
-            .block_on(run(&clock, &mut writer, &load, 1, &mut out))?;
+            .block_on(run(&clock, &mut writer, &load, 1, &mut |sample| {
+                out.push(sample);
+                Ok(())
+            }))?;
         // The third request ends at 7000. Those planned for 3000 and 4000 are too late.
         assert_eq!(skipped, 2);
         let times: Vec<u64> = out.iter().map(Sample::commit_ns).collect();

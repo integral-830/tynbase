@@ -340,6 +340,7 @@ fn profile(text: &str, id: &str) -> Result<Profile, Fail> {
 async fn timed(
     args: &Args,
     profile: &Profile,
+    mut why: Vec<String>,
     pg: &mut bench::Pg,
     dir: &Path,
     record: &mut Map<String, Value>,
@@ -378,6 +379,9 @@ async fn timed(
     });
     let config_file = dir.join("config.json");
     fs::write(&config_file, format!("{config:#}\n"))?;
+    if args.shortened() {
+        why.push("shortened run".into());
+    }
     let program = record::sha256(&std::env::current_exe()?)?;
     let mut session = record::Session::start(
         dir,
@@ -404,6 +408,8 @@ async fn timed(
             "raw_samples": [],
             "failures": {},
             "censored": 0,
+            "scheduled": 0,
+            "not_evidence": why,
             "cpu_seconds": null,
             "peak_memory_bytes": null,
             "log_bytes": null,
@@ -532,7 +538,11 @@ async fn execute(args: &[String]) -> Result<(u8, Value), Fail> {
     record.insert("started_unix_ms".into(), json!(unix_ms()));
 
     let mut done = match (pg.as_mut(), &load) {
-        (Some(pg), Some(load)) => timed(&args, load, pg, &dir, &mut record).await,
+        (Some(pg), Some(load)) => {
+            let pinned = pinned_server(&pins);
+            let why = not_evidence(cfg!(debug_assertions), &pg.server, &pg.settings, pinned);
+            timed(&args, load, why, pg, &dir, &mut record).await
+        }
         _ if wrong_row_only => wrong_row(Path::new("."), &dir, &mut record),
         _ => fixture_load(&args, &raw, &mut record),
     };

@@ -11,7 +11,7 @@ use tokio_postgres::{Client, Config, NoTls, Statement};
 
 use crate::Fail;
 use crate::stats::{self, Side};
-use crate::trial::{self, Clock, Load, Sample, Writer};
+use crate::trial::{self, Clock, Load, Writer};
 
 /// The fixture seed in versions.toml.
 pub const SEED: u64 = 20_260_926;
@@ -93,7 +93,7 @@ async fn one(
         delay: 0.0,
         ..plan.load.clone()
     };
-    trial::run(clock, writer, &warmup, !seed, &mut Vec::new()).await?;
+    trial::run(clock, writer, &warmup, !seed, &mut |_| Ok(())).await?;
     let load = Load {
         delay: if side == 'B' { plan.load.delay } else { 0.0 },
         ..plan.load.clone()
@@ -101,9 +101,21 @@ async fn one(
     let mut samples = Vec::new();
     let cpu_before = writer.cpu_ns();
     let log_before = writer.log_position().await?;
-    let done = trial::run(clock, writer, &load, seed, &mut samples).await;
-    // Written before the error is passed on, so a failed run keeps its samples.
-    store(file, &samples)?;
+    // Written while the side runs, so a killed run keeps all but the last buffer.
+    let mut out = BufWriter::new(fs::File::create(file)?);
+    let header = "planned_ns,submitted_ns,first_write_ns,committed_ns,result_ns";
+    writeln!(out, "{header}")?;
+    let done = trial::run(clock, writer, &load, seed, &mut |s| {
+        writeln!(
+            out,
+            "{},{},{},{},{}",
+            s.planned, s.submitted, s.first_write, s.committed, s.result
+        )?;
+        samples.push(s);
+        Ok(())
+    })
+    .await;
+    out.flush()?;
     let skipped = done?;
     writer.end_checkpoint().await?;
     let log_after = writer.log_position().await?;
@@ -119,21 +131,6 @@ async fn one(
         used(cpu_before, cpu_after),
         used(log_before, log_after),
     ))
-}
-
-fn store(path: &Path, samples: &[Sample]) -> Result<(), Fail> {
-    let mut out = BufWriter::new(fs::File::create(path)?);
-    let header = "planned_ns,submitted_ns,first_write_ns,committed_ns,result_ns";
-    writeln!(out, "{header}")?;
-    for s in samples {
-        writeln!(
-            out,
-            "{},{},{},{},{}",
-            s.planned, s.submitted, s.first_write, s.committed, s.result
-        )?;
-    }
-    out.flush()?;
-    Ok(())
 }
 
 pub struct Pg {
