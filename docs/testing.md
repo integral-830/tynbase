@@ -181,7 +181,7 @@ The BM-02.b and BM-02.d contrasts use paired differences in original units. They
 
 | `verdict` | `status`, exit | When |
 |---|---|---|
-| `no_difference` | `match`, 0 | Every interval holds zero, the half-width is at most 3% for `commit_p99_us` and 1% for `commit_mean_us`, `commit_p50_us` and `cpu_us_per_commit`, and both records finished |
+| `no_difference` | `match`, 0 | Every deciding interval holds zero and lies wholly inside its limit, from minus the limit to the limit, and both records finished. The limits are 3% for `commit_p99_us` and 1% for `commit_mean_us`, `commit_p50_us` and `cpu_us_per_commit`. The half-width that BM-00.a asks for is read from the output |
 | `difference` | `mismatch`, 1 | Some deciding interval lies wholly beyond its limit: `low` above the limit or `high` below minus the limit. The limits are those of the half-width |
 | `inconclusive` | `inconclusive`, 3 | Anything else, including a `failed` record, missing metrics or too few pairs |
 
