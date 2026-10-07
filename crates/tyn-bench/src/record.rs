@@ -155,11 +155,13 @@ pub fn sha256(path: &Path) -> Result<String, Fail> {
 pub struct Session {
     dir: PathBuf,
     records: [Record; 2],
+    /// A side with fewer commits is no evidence.
+    min_commits: usize,
 }
 
 impl Session {
     /// `fields` is the record both sides start from.
-    pub fn start(dir: &Path, fields: Value) -> Result<Session, Fail> {
+    pub fn start(dir: &Path, min_commits: usize, fields: Value) -> Result<Session, Fail> {
         let mut a: Record =
             serde_json::from_value(fields).map_err(|e| Fail::Unfinished(e.to_string()))?;
         let mut b = a.clone();
@@ -169,6 +171,7 @@ impl Session {
         let session = Session {
             dir: dir.to_path_buf(),
             records: [a, b],
+            min_commits,
         };
         session.write()?;
         Ok(session)
@@ -182,6 +185,7 @@ impl Session {
         file: &str,
         done: Option<&Side>,
     ) -> Result<(), Fail> {
+        let min_commits = self.min_commits;
         let [a, b] = &mut self.records;
         let record = if side == 'A' { a } else { b };
         let samples = self.dir.join(file);
@@ -223,11 +227,17 @@ impl Session {
         record.scheduled = record
             .scheduled
             .map(|n| n + done.commits as u64 + done.skipped);
-        let few = "a run has fewer than 100000 commits";
-        if done.commits < stats::MIN_COMMITS && !record.not_evidence.iter().any(|w| w == few) {
-            record.not_evidence.push(few.into());
+        if done.commits < min_commits {
+            add(record, "a run has fewer than 100000 commits");
         }
         self.write()
+    }
+
+    /// A reason against the whole session. `finish` writes it.
+    pub fn not_evidence(&mut self, why: &str) {
+        for record in &mut self.records {
+            add(record, why);
+        }
     }
 
     pub fn finish(&mut self, finished: bool, ended_unix_ms: u128) -> Result<(), Fail> {
@@ -252,6 +262,12 @@ impl Session {
             fs::rename(part, self.dir.join(name))?;
         }
         Ok(())
+    }
+}
+
+fn add(record: &mut Record, why: &str) {
+    if !record.not_evidence.iter().any(|w| w == why) {
+        record.not_evidence.push(why.into());
     }
 }
 
@@ -631,13 +647,15 @@ mod tests {
         let mut fields = sides(|_| 1.0, 0)[0].clone();
         fields["state"] = "failed".into();
         fields["scheduled"] = 1000.into();
-        let mut session = Session::start(&dir, fields)?;
+        let mut session = Session::start(&dir, stats::MIN_COMMITS, fields)?;
         let (a, b) = (dir.join("record-a.json"), dir.join("record-b.json"));
         // On disk before any trial ran.
         assert_eq!(read(&b)?.state, State::Failed);
         let side = stats::summarize(1, 'A', &[], 3, None, None);
         session.trial('A', 1, "raw/pair-001-A.csv", Some(&side))?;
         session.trial('B', 1, "raw/pair-001-B.csv", None)?;
+        session.not_evidence("server CPU time cannot be read");
+        session.not_evidence("server CPU time cannot be read");
         session.finish(false, 4)?;
         assert_eq!(compare(&a, &b)?.status, Status::Inconclusive);
         let (a, b) = (read(&a)?, read(&b)?);
@@ -647,7 +665,18 @@ mod tests {
         );
         assert_eq!((a.pairs.len(), a.failures.get("skipped")), (1, Some(&3)));
         assert_eq!((a.censored, a.scheduled), (3, Some(1003)));
-        assert_eq!(a.not_evidence, ["a run has fewer than 100000 commits"]);
+        assert_eq!(
+            a.not_evidence,
+            [
+                "a run has fewer than 100000 commits",
+                "server CPU time cannot be read"
+            ]
+        );
+        // A detection run has no minimum of commits.
+        let mut session = Session::start(&dir, 0, sides(|_| 1.0, 0)[0].clone())?;
+        session.trial('A', 1, "raw/pair-001-A.csv", Some(&side))?;
+        session.finish(true, 5)?;
+        assert!(read(&dir.join("record-a.json"))?.not_evidence.is_empty());
         assert_eq!(b.state, State::Failed);
         assert_eq!(b.failures.get("unfinished"), Some(&1));
         fs::remove_dir_all(dir)?;

@@ -79,10 +79,19 @@ fn smoke() -> Result<(), Box<dyn Error>> {
             || (code == Some(3) && *detected == serde_json::json!([])),
         "{line}"
     );
+    // The test server is on this machine. Only Linux has the files to read.
+    let why = record["not_evidence"].to_string();
+    assert_eq!(why.contains("CPU"), !cfg!(target_os = "linux"), "{record}");
+    assert_eq!(
+        record["server_kernel"].is_string(),
+        cfg!(target_os = "linux"),
+        "{record}"
+    );
     let sides = record["sides"].as_array().ok_or("no sides")?;
     assert_eq!(sides.len(), 6, "{record}");
     for side in ["a", "b"] {
         let run = &record[side];
+        assert_eq!(run["host"]["kernel"], record["server_kernel"], "{run}");
         assert_eq!(run["state"], "finished", "{run}");
         assert_eq!(run["pairs"].as_array().map(Vec::len), Some(3), "{run}");
         assert_eq!(
