@@ -82,6 +82,22 @@ python3 ci/with_postgres.py python3 ci/run accept S000 --dry-run
 
 Small tables and short runs on any server. Output goes to `target/ci/accept/` with a `NOT_EVIDENCE` file. It never returns `match`.
 
+## S001: run records and noise
+
+Same hosts, setup, `export` lines and clean tree as the acceptance run above, after S000 is accepted:
+
+```sh
+nohup python3 ci/run accept S001 --host H1 --host-facts ../host-facts.txt > ../accept-s001.log 2>&1 &
+```
+
+It runs, in this order: one load of 1 GiB, K01 to K20 through the checker (BM-01.c), three groups of 10 A/A pairs, BM-00.b, one paired run that is killed on purpose, and the removal of the fixture database. Each group must show `no difference` in `tynbase-bench compare`. If only a 1% half-width is missed, a note says that later tests start with 30 pairs. A missed 3% on p99 leaves the step open and S002 waits.
+
+**The run cannot pass yet.** The step also wants 30 pairs with both servers at once on separate cores, swapping sides. `tynbase-bench` has no such mode, so they are not run and the best result is `inconclusive`. It does not judge p99 over all 30 pairs either, and it does not freeze `RB-0`.
+
+Results are in `tests/results/S001/<attempt>/` and `bench/results/S001/<run id>/`; the wrong-row runs stay in `bench/results/S000/`. `accept.json` lists every timed run under `runs`, the killed one too, and `calibration.json` holds the intervals of the three groups. Never delete a run folder.
+
+`--dry-run` in place of `--host H1` works as for S000.
+
 ## Not yet tried on real hosts
 
 `ci/host_setup.py` has only run against fake commands. The kernel install and boot order, the ZFS build against that kernel, the pool creation and the connection between two hosts are first tried in the window.

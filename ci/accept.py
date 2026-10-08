@@ -81,6 +81,8 @@ def seal(folder):
 
 
 class Accept:
+    STEP = "S000"  # names the folder of the results; ci/accept_s001.py changes it
+
     def __init__(self, root=ROOT, dry=False, run=system, python_version=platform.python_version()):
         self.root, self.dry, self.run, self.python_version = root, dry, run, python_version
         attempt = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -153,14 +155,17 @@ class Accept:
                 self.seen.add(folder)
                 seal(folder)
 
+    def bench(self, *arguments):
+        profile = [] if self.dry else ["--release"]
+        return ["cargo", "run", "-q", "--locked", *profile, "-p", "tyn-bench", "--", *arguments]
+
     def harness(self, name, benchmark, *options):
         """One harness run. Returns its last line and its record from run.json."""
-        cargo = ["cargo", "run", "-q", "--locked", *([] if self.dry else ["--release"]), "-p", "tyn-bench", "--"]
         paired = benchmark == "BM-00" and "wrong-row" not in options
         home = self.results / ("S001" if paired else "S000")
         try:
-            line = self.tool(name, [*cargo, "run", benchmark, "--profile", "P0", "--host",
-                                    "dry" if self.dry else "H1", "--database", DATABASE, *options])
+            line = self.tool(name, self.bench("run", benchmark, "--profile", "P0", "--host",
+                                              "dry" if self.dry else "H1", "--database", DATABASE, *options))
             folder = self.root / line["run_dir"] if line.get("run_dir") else None
             if folder is None or folder.parent != home:
                 raise Stop(line["status"] if line["status"] in ("usage", "unfinished") else "unfinished",
@@ -363,7 +368,7 @@ class Accept:
         if self.dry:
             (folder / "NOT_EVIDENCE").write_text("Dry run. Nothing here counts for any limit.\n")
         elif started:
-            folder = self.root / "tests" / "results" / "S000" / self.attempt
+            folder = self.root / "tests" / "results" / self.STEP / self.attempt
             shutil.copytree(self.stage, folder)
         seal(folder)
         if problem:
@@ -372,9 +377,9 @@ class Accept:
         return status
 
 
-def main(arguments):
+def main(arguments, kind=Accept):
     parser = argparse.ArgumentParser(prog="ci/run accept", allow_abbrev=False)
-    parser.add_argument("step", choices=["S000"])
+    parser.add_argument("step", choices=[kind.STEP])
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--host")
     mode.add_argument("--dry-run", action="store_true")
@@ -382,7 +387,7 @@ def main(arguments):
     options = parser.parse_args(arguments)
     # A time limit sends SIGTERM. Leave through the publishing of what there is.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(4))
-    return EXIT[Accept(dry=options.dry_run).accept(options.host, options.host_facts)]
+    return EXIT[kind(dry=options.dry_run).accept(options.host, options.host_facts)]
 
 
 if __name__ == "__main__":
