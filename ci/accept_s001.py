@@ -252,7 +252,7 @@ class S001(Accept):
             self.open.append(f"record writing adds {write:.1f} ms per run, the limit is 1 ms")
         elif total >= 1:
             self.open.append(f"record writing with the digest of the raw samples adds {total:.1f} ms per run, over "
-                             "1 ms; the step card does not say whether the digest counts")
+                             "1 ms")
 
     def undo(self):
         if self.beside:

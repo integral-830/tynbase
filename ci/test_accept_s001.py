@@ -119,7 +119,7 @@ class Rehearsal(unittest.TestCase):
         self.assertIn("all 30 pairs: p99", run.open[0])
 
     def test_slow_record_writing_stays_open(self):
-        for field, word in (("record_write_ms", "the limit is 1 ms"), ("record_digest_ms", "does not say")):
+        for field, word in (("record_write_ms", "the limit is 1 ms"), ("record_digest_ms", "with the digest")):
             status, run, _, _ = self.run_accept(lambda h: h.records.update(delay={field: 30.0}))
             self.assertEqual((status, len(run.open)), ("inconclusive", 1), run.open)
             self.assertIn(word, run.open[0])

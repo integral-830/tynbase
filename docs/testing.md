@@ -20,7 +20,7 @@ The checker logs in as `tyn_writer`, and as `tyn_other` for the second writer of
 | `python tools/oracle/check.py all` | The same for all 20 cases |
 | `python tools/oracle/check.py audit <case> [--script <path>]` | Runs the script with audit triggers and compares the written keys with `script_writes`. `--script` puts another file in place of the main script |
 | `python tools/oracle/check.py self-test` | Checks the checker without a database, including a truncated export |
-| `tynbase-bench run <benchmark> --profile <id> --host <id> --database tyn_<name> [--pairs <n>] [--seconds <n>] [--inject delay:0.10\|wrong-row]` | Run from the repository root. Benchmarks are `BM-00` with profile `P0`, and `fixture-load`. `BM-00` runs paired timings against a database made by `generate.py`, changes `status` there and stores raw samples. A full run is 10 pairs, each side warmed up for 60 s and measured for 300 s, or for 30 s with `--inject delay:0.10`. Server CPU time and kernel are read over the connection from `/proc` on the database host, which needs Linux and a superuser, or a role that may execute `pg_ls_dir` and `pg_read_file` on server files. The harness may run on another host, and the record names the two kernels apart. With `--inject wrong-row` it uses no database of its own and connects to `PGDATABASE` only to record the server facts. `fixture-load` drops and loads that database `--pairs` times, 30 by default, at 1 GiB, or with `--seconds` at 10,000 rows. `--seconds` shortens each run for a functional test. A shortened run is never evidence for a limit |
+| `tynbase-bench run <benchmark> --profile <id> --host <id> --database tyn_<name> [--pairs <n>] [--seconds <n>] [--inject delay:0.10\|wrong-row] [--beside <port>]` | Run from the repository root. Benchmarks are `BM-00` with profile `P0`, and `fixture-load`. `BM-00` runs paired timings against a database made by `generate.py`, changes `status` there and stores raw samples. A full run is 10 pairs, each side warmed up for 60 s and measured for 300 s, or for 30 s with `--inject delay:0.10`. Server CPU time and kernel are read over the connection from `/proc` on the database host, which needs Linux and a superuser, or a role that may execute `pg_ls_dir` and `pg_read_file` on server files. The harness may run on another host, and the record names the two kernels apart. With `--inject wrong-row` it uses no database of its own and connects to `PGDATABASE` only to record the server facts. `fixture-load` drops and loads that database `--pairs` times, 30 by default, at 1 GiB, or with `--seconds` at 10,000 rows. `--seconds` shortens each run for a functional test. A shortened run is never evidence for a limit. `--beside` is described [below](#side-by-side-runs) |
 
 `<case>` is an ID in lower case, never a path. The damaged K02 lives in `fixtures/kcases/broken/k02.sql`. It leaves out both writes to order 8, and `audit k02 --script` must reject it.
 
@@ -155,7 +155,7 @@ A paired session runs two builds, A and B, in turn. It leaves one record for eac
 |---|---|
 | `format` | `tyn-run/1` |
 | `run_id`, `session_id`, `side` | Names of this record and of the session it shares with the other side. `side` is `a` or `b` |
-| `step`, `benchmark`, `budget_rows`, `profile` | For example `S001`, `BM-00`, `["BM-00.a"]`, `P0` |
+| `step`, `benchmark`, `budget_rows`, `profile` | For example `S001`, `BM-00`, `["BM-00.a"]`, `P0`. A detection session has `["BM-00.b"]` and a side-by-side one `["side-by-side"]` |
 | `host` | Object with `type` and `kernel` |
 | `build`, `baseline` | Objects with `sha` and `sha256` of the program, or `null` |
 | `config_sha256`, `fixture_seed`, `cache_state` | |
@@ -163,15 +163,23 @@ A paired session runs two builds, A and B, in turn. It leaves one record for eac
 | `pair_order`, `pairs` | Order of the sides, and one entry per finished trial: `{"pair": 1, "metrics": {...}}` |
 | `raw_samples` | List of `{"file", "sha256"}` |
 | `failures`, `censored`, `scheduled` | Counts by kind, the number of censored or skipped requests, and the number of requests planned. `scheduled` may be `null` |
-| `not_evidence` | List of reasons why this run may not be used to judge a limit, such as a debug build, `fsync` off or a shortened run. Empty when there is none |
+| `not_evidence` | List of reasons why this run may not be used to judge a limit, such as a debug build, `fsync` off, a shortened run, a side with fewer than 100,000 commits or servers that are not pinned apart. Empty when there is none |
 | `cpu_seconds`, `peak_memory_bytes`, `log_bytes`, `disk_bytes`, `network_bytes`, `price_usd_per_hour` | |
 | `step_change`, `cumulative_change`, `margin_over_rival`, `interval`, `verdict`, `reviewer` | Filled when judged, else `null` |
 
 `metrics` holds numbers in microseconds or bytes: `commit_p50_us`, `commit_p95_us`, `commit_p99_us`, `commit_mean_us`, `cpu_us_per_commit`, `log_bytes_per_commit`. `commit_p99_us` is `null` for fewer than 10,000 samples.
 
-### `tynbase-bench compare <record-a> <record-b>`
+The `run.json` of a paired run also holds `record_write_ms` and `record_digest_ms`: the longest time one run added for writing the two record files, and for the digest of its raw samples. Both are outside the timed section. Record writing, the digest included, must add under 1 ms per run. The digest of a full A/A run, about 10 MB of raw samples, does not fit in that, so `ci/run accept S001` leaves it open.
+
+### Side-by-side runs
+
+`run BM-00 ... --beside <port>` uses a second server on that port of `PGHOST`, with the same database, version and settings. Both servers are loaded at the same time, one thread each. In an `AB` pair side A runs on the server of `PGPORT` and B on the second, and `BA` swaps them. A full run is 30 pairs. Each server, its child processes included, must be allowed only on physical cores that the other may not use. The harness checks this before and after the run and records the CPUs as `cores` in `run.json`; otherwise the run is no evidence. It does not pin anything itself. Only mean commit time and CPU per commit judge such a run, never p99 or disk effects.
+
+### `tynbase-bench compare <record-a> <record-b> [<record-a> <record-b>]...`
 
 A is the reference and B the candidate. Pairs are matched by `pair`. The records must share `session_id`, `benchmark`, `profile`, `host`, `config_sha256` and `fixture_seed`, have sides `a` and `b`, and hold the same pair numbers, each once. Otherwise the answer is `usage`, exit 2.
+
+Each further couple of files is another session, and all pairs are judged as one set, such as p99 over three groups of 10. Every session must be given once and share `benchmark`, `profile`, `host`, `step`, `budget_rows`, `cache_state`, `config_sha256`, `fixture_seed` and the two builds. A `failed` record or a reason against any of them counts for the whole set. For side-by-side records only `commit_mean_us` and `cpu_us_per_commit` are reported and decide.
 
 The interval rules are those of the run protocol. Below 30 pairs, a t interval on the logarithm of each pair ratio. From 30, the standard error of a paired bootstrap with 10,000 resamples and seed `20260926`. Critical values for three looks are 2.93 from 10 pairs, 2.54 from 30 and 2.43 from 120. With fewer than 10 pairs, or with a `failed` record, the answer is `inconclusive` whatever the numbers say. `pair_order` holds `AB` or `BA` for each pair, `failures` is an object of counts and `fixture_seed` is an integer.
 
@@ -186,5 +194,7 @@ The BM-02.b and BM-02.d contrasts use paired differences in original units. They
 | `inconclusive` | `inconclusive`, 3 | Anything else, including a `failed` record, missing metrics or too few pairs |
 
 The answer is also `inconclusive`, whatever the numbers say, when either record has a `not_evidence` reason, or when its `censored` count is above 0.1% of `scheduled` (or above zero while `scheduled` is `null`). Such a run has lost part of its slowest tail.
+
+One exception: in a detection session (`BM-00.b`) the reason "a run has fewer than 100000 commits" still allows `difference`. It never allows `no_difference`.
 
 The two records must also agree on `step`, `budget_rows`, `cache_state` and `pair_order`. In a `finished` record `pair_order` has one entry per pair. A metric that is zero, negative or not finite, or whose ratio is not finite, is missing.
