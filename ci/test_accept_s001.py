@@ -12,6 +12,7 @@ import accept_s001
 import test_accept
 
 GOOD = {m: {"estimate": 0.0, "low": -0.001, "high": 0.001, "half_width": 0.001} for m in accept_s001.SHOWN}
+BESIDE = {m: {**GOOD[m], "half_width": 0.0005} for m in ("commit_mean_us", "cpu_us_per_commit")}
 WIDE = {"estimate": 0.0, "low": -0.04, "high": 0.04, "half_width": 0.04}
 
 
@@ -20,8 +21,17 @@ class Hosts(test_accept.Hosts):
         super().__init__(root)
         self.kinds, self.compared = {}, {}  # the replies of `compare`, by kind of run
         self.killed_state = "failed"
+        self.second, self.pins, self.pooled = True, [], None
 
     def __call__(self, cmd, env, cwd):
+        port = env.get("PGPORT")
+        if cmd[0] == "psql":
+            if cmd[-1] == accept_s001.CORES:
+                return 0, json.dumps(["0,2", "1,3", "0,2", "1,3"]), ""
+            if cmd[-1].startswith("COPY"):
+                self.pins.append((port == accept_s001.PORT, cmd[-1].split("-c ")[1].split(" $p")[0]))
+            if port == accept_s001.PORT and not self.second:
+                return 2, "", "connection refused"
         if "fixtures/orders/generate.py" in cmd:
             self.commands.append(" ".join(cmd))
             return self.reply("match")
@@ -31,10 +41,14 @@ class Hosts(test_accept.Hosts):
         if "compare" in cmd:
             kind = self.kinds[pathlib.Path(cmd[-1]).parent.name]
             status, metrics = self.compared.get(kind, {
-                "aa": ("match", GOOD), "delay": ("mismatch", GOOD), "killed": ("inconclusive", {})}[kind])
+                "aa": ("match", GOOD), "beside": ("match", BESIDE), "delay": ("mismatch", GOOD),
+                "killed": ("inconclusive", {})}[kind])
+            if len(cmd[cmd.index("compare"):]) == 7 and self.pooled:
+                status, metrics = self.pooled
             return self.reply(status, metrics=metrics)
         reply = super().harness(cmd)
-        kind = "wrong_row" if "wrong-row" in cmd else "delay" if "delay:0.10" in cmd else "aa"
+        kind = ("wrong_row" if "wrong-row" in cmd else "delay" if "delay:0.10" in cmd
+                else "beside" if "--beside" in cmd else "aa")
         self.kinds[pathlib.Path(json.loads(reply[1])["run_dir"]).name] = kind
         return reply
 
@@ -56,24 +70,29 @@ class Rehearsal(unittest.TestCase):
         (root / "facts.txt").write_text("cpu\n" + "".join(f"{line}local\n" for line in accept.DATASET))
         hosts = Hosts(root)
         change(hosts)
+        for kind in ("aa", "delay"):
+            hosts.records.setdefault(kind, {}).setdefault("record_write_ms", 0.1)
+            hosts.records[kind].setdefault("record_digest_ms", 0.2)
         run = accept_s001.S001(root, dry=dry, run=hosts, interrupt=hosts.interrupt,
                                python_version=test_accept.PINS["python"]["version"])
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             status = run.accept("H1", root / "facts.txt")
         return status, run, hosts, root
 
-    def test_good_hosts_stay_open_only_for_the_side_by_side_pairs(self):
+    def test_good_hosts_match(self):
         status, run, hosts, root = self.run_accept()
-        self.assertEqual(status, "inconclusive", run.summary)
-        self.assertEqual(len(run.open), 1, run.open)
-        self.assertIn("side-by-side", run.summary["problem"])
-        self.assertTrue(all(step["done"] for step in run.summary["steps"]))
+        self.assertEqual(status, "match", (run.open, run.summary))
         self.assertEqual(run.summary["notes"], [])
+        self.assertTrue(all(step["done"] for step in run.summary["steps"]))
         results = root / "tests" / "results" / "S001" / run.attempt
-        self.assertEqual(len(json.loads((results / "calibration.json").read_text())["groups"]), 3)
-        # Three groups, ten wrong rows, ten delays and the killed run.
+        calibration = json.loads((results / "calibration.json").read_text())
+        self.assertEqual(len(calibration["groups"]), 3)
+        self.assertEqual(calibration["side_by_side"]["steadier"], {m: True for m in BESIDE})
+        # Half of the cores each, then both freed.
+        self.assertEqual(hosts.pins, [(False, "0,2"), (True, "1,3"), (False, "0,2,1,3"), (True, "0,2,1,3")])
+        # Three groups, side by side, ten wrong rows, ten delays and the killed run.
         runs = json.loads((results / "accept.json").read_text())["runs"]
-        self.assertEqual(len(runs), 24)
+        self.assertEqual(len(runs), 25)
         self.assertEqual([r["status"] for r in runs if r.get("interrupted")], ["failed"])
         self.assertTrue((root / "bench" / "results" / "S001" / "killed" / "SHA256SUMS").is_file())
 
@@ -82,23 +101,40 @@ class Rehearsal(unittest.TestCase):
             def change(hosts):
                 hosts.records["aa"] = {"status": "inconclusive", "note": "half-width over the limit or not measured"}
                 hosts.compared["aa"] = ("inconclusive", {**GOOD, **metrics})
+                hosts.pooled = ("match", GOOD)
             return change
 
-        _, run, _, _ = self.run_accept(aa(commit_mean_us=WIDE))
-        self.assertEqual((len(run.open), len(run.summary["notes"])), (1, 3), run.open)
-        for metrics, word in (({"commit_p99_us": WIDE}, "p99 misses 3%"),
+        status, run, _, _ = self.run_accept(aa(commit_mean_us=WIDE))
+        self.assertEqual((status, len(run.summary["notes"])), ("match", 3), run.open)
+        for metrics, word in (({"commit_p99_us": WIDE}, "only over all 30 pairs"),
                               ({"commit_mean_us": WIDE, "commit_p50_us": {
                                   "low": 0.002, "high": 0.004, "half_width": 0.001}}, "no difference")):
             status, run, hosts, _ = self.run_accept(aa(**metrics))
-            self.assertEqual((status, len(run.open), run.summary["notes"]), ("inconclusive", 4, []), run.open)
+            self.assertEqual((status, len(run.open), run.summary["notes"]), ("inconclusive", 3, []), run.open)
             self.assertIn(word, run.open[0])
             self.assertEqual(self.ran(hosts, "delay:0.10"), 10, "an open result does not end the window")
+        status, run, _, _ = self.run_accept(
+            lambda h: setattr(h, "pooled", ("inconclusive", {**GOOD, "commit_p99_us": WIDE})))
+        self.assertEqual((status, len(run.open)), ("inconclusive", 1), run.open)
+        self.assertIn("all 30 pairs: p99", run.open[0])
+
+    def test_slow_record_writing_stays_open(self):
+        for field, word in (("record_write_ms", "the limit is 1 ms"), ("record_digest_ms", "does not say")):
+            status, run, _, _ = self.run_accept(lambda h: h.records.update(delay={field: 30.0}))
+            self.assertEqual((status, len(run.open)), ("inconclusive", 1), run.open)
+            self.assertIn(word, run.open[0])
+
+    def test_no_second_server_is_refused_before_anything_runs(self):
+        status, run, hosts, _ = self.run_accept(lambda h: setattr(h, "second", False))
+        self.assertEqual((status, self.ran(hosts, "cargo")), ("usage", 0), run.summary)
 
     def ran(self, hosts, text):
         return sum(text in command for command in hosts.commands)
 
     def test_wrong_results_fail(self):
         for change in (lambda h: h.compared.update(aa=("mismatch", GOOD)),
+                       lambda h: h.compared.update(beside=("mismatch", BESIDE)),
+                       lambda h: setattr(h, "pooled", ("mismatch", GOOD)),
                        lambda h: h.compared.update(delay=("match", GOOD)),
                        lambda h: h.records.update(delay={"status": "inconclusive", "detected": []}),
                        lambda h: setattr(h, "killed_state", "finished")):

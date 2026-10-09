@@ -19,14 +19,17 @@ use crate::stats::{Judgement, Status};
 
 const TOOL: &str = "tyn-bench/1";
 const USAGE: &str = "usage: tynbase-bench run <BM-00|fixture-load> --profile P0 --host <id> \
-                     --database tyn_<name> [--pairs <n>] [--seconds <n>] [--inject delay:0.10|wrong-row]\n\
-                     or:    tynbase-bench compare <record-a> <record-b>";
+                     --database tyn_<name> [--pairs <n>] [--seconds <n>] [--inject delay:0.10|wrong-row] \
+                     [--beside <port of a second server>]\n\
+                     or:    tynbase-bench compare <record-a> <record-b> [<record-a> <record-b>]...";
 /// The step that paired runs and their records belong to.
 const STEP: &str = "S001";
 /// BM-00 takes ten pairs: of five minutes for the A/A run, of 30 seconds to
 /// detect the delay, after 60 seconds of warm-up per side. fixture-load takes
 /// 30 loads.
 const PAIRS: usize = 10;
+/// The side-by-side run of BM-00 takes thirty.
+const BESIDE_PAIRS: usize = 30;
 const SECONDS: u64 = 300;
 const DETECT_SECONDS: u64 = 30;
 const WARMUP: u64 = 60;
@@ -65,9 +68,20 @@ struct Args {
     pairs: Option<usize>,
     seconds: Option<u64>,
     inject: Option<Inject>,
+    /// Port of the second server of a side-by-side run.
+    beside: Option<u16>,
 }
 
 impl Args {
+    /// Pairs of a full BM-00 run.
+    fn full_pairs(&self) -> usize {
+        if self.beside.is_some() {
+            BESIDE_PAIRS
+        } else {
+            PAIRS
+        }
+    }
+
     /// Measured seconds per side of a full BM-00 run.
     fn full_seconds(&self) -> u64 {
         if self.inject == Some(Inject::Delay) {
@@ -92,7 +106,8 @@ impl Args {
         if self.inject == Some(Inject::WrongRow) {
             false
         } else if self.benchmark == "BM-00" {
-            self.timing().0 < self.full_seconds() || self.pairs.is_some_and(|p| p < PAIRS)
+            self.timing().0 < self.full_seconds()
+                || self.pairs.is_some_and(|p| p < self.full_pairs())
         } else {
             self.seconds.is_some() || self.pairs.is_some_and(|p| p < LOADS)
         }
@@ -116,6 +131,7 @@ fn parse(args: &[String]) -> Result<Args, Fail> {
     }
     let (mut profile, mut host, mut database) = (None, None, None);
     let (mut pairs, mut seconds, mut inject) = (None, None, None);
+    let mut beside = None;
     for flag in rest.chunks(2) {
         let [name, value] = flag else {
             return Err(usage("a flag without a value"));
@@ -142,6 +158,7 @@ fn parse(args: &[String]) -> Result<Args, Fail> {
                 };
                 inject.replace(fault).is_some()
             }
+            "--beside" => beside.replace(number(1..=65535)? as u16).is_some(),
             _ => return Err(usage("unknown flag")),
         };
         if repeated {
@@ -166,7 +183,11 @@ fn parse(args: &[String]) -> Result<Args, Fail> {
     if benchmark == "fixture-load" && inject.is_some() {
         return Err(usage("fixture-load takes no injection"));
     }
+    if beside.is_some() && (benchmark != "BM-00" || inject.is_some()) {
+        return Err(usage("--beside is for BM-00 without an injection"));
+    }
     Ok(Args {
+        beside,
         benchmark: benchmark.clone(),
         profile,
         host,
@@ -310,6 +331,14 @@ fn pinned_server(pins: &str) -> Option<&str> {
 }
 
 const CPU_MISSED: &str = "server CPU time cannot be read";
+const NOT_PINNED: &str = "the two servers are not pinned to separate cores";
+
+type Cores = Option<std::collections::BTreeSet<i32>>;
+
+/// Both CPU sets are known and share no CPU.
+fn separate((a, b): &(Cores, Cores)) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if a.is_disjoint(b))
+}
 
 /// Why this build and server can never pass a limit.
 fn not_evidence(
@@ -374,7 +403,7 @@ async fn timed(
     dir: &Path,
     record: &mut Map<String, Value>,
 ) -> Result<Judgement, Fail> {
-    let pairs = args.pairs.unwrap_or(PAIRS);
+    let pairs = args.pairs.unwrap_or(args.full_pairs());
     let (seconds, warmup) = args.timing();
     let injected = args.inject == Some(Inject::Delay);
     let length = Duration::from_secs(seconds);
@@ -404,18 +433,39 @@ async fn timed(
         "warmup_seconds": plan.warmup.as_secs(),
         "server": pg.server.version,
         "settings": pg.server.settings,
+        "side_by_side": args.beside.is_some(),
     });
+    // The second server must be the same as the first, on cores of its own.
+    let second = match args.beside {
+        Some(port) => {
+            let server = bench::Server::connect_at(&args.database, Some(port)).await?;
+            let other = bench::Pg::new(server).await?;
+            if (&other.server.version, &other.server.settings, other.max_key)
+                != (&pg.server.version, &pg.server.settings, pg.max_key)
+            {
+                let why = "the two servers differ in version, settings or table";
+                return Err(Fail::Usage(why.into()));
+            }
+            Some(other)
+        }
+        None => None,
+    };
+    let mut cores = None;
+    if let Some(other) = &second {
+        cores = Some((pg.server.cores().await, other.server.cores().await));
+        if !cores.as_ref().is_some_and(separate) {
+            why.push(NOT_PINNED.into());
+        }
+        record.insert("cores".into(), json!(cores));
+    }
     let config_file = dir.join("config.json");
     fs::write(&config_file, format!("{config:#}\n"))?;
     if args.shortened() {
         why.push("shortened run".into());
     }
     let program = record::sha256(&std::env::current_exe()?)?;
-    // A detection run is judged on what it finds, and is too short for the minimum.
-    let min_commits = if injected { 0 } else { stats::MIN_COMMITS };
     let mut session = record::Session::start(
         dir,
-        min_commits,
         json!({
             "format": record::FORMAT,
             "run_id": record["run_id"],
@@ -458,22 +508,61 @@ async fn timed(
     let mut sides = Vec::new();
     let clock = trial::Monotonic(Instant::now());
     let raw = dir.join("raw");
-    let done = bench::paired(&clock, pg, &plan, &raw, &mut |side, pair, file, summary| {
+    let mut ended = |side, pair, file: &str, summary: Option<stats::Side>| {
         session.trial(side, pair, file, summary.as_ref())?;
         sides.extend(summary);
         Ok(())
-    })
-    .await;
-    // The CPU time can also be lost during the run.
-    if pg.server.cpu_missed {
-        session.not_evidence(CPU_MISSED);
+    };
+    let done = match args.beside {
+        Some(port) => {
+            let connect = async |server: usize| {
+                let other = (server == 1).then_some(port);
+                bench::Pg::new(bench::Server::connect_at(&args.database, other).await?).await
+            };
+            bench::beside(&clock, &connect, &plan, &raw, &mut ended)
+        }
+        None => bench::paired(&clock, pg, &plan, &raw, &mut ended).await,
+    };
+    // The pinning must have held until the end. The last line and run.json say so too.
+    if let Some(other) = &second {
+        let now = (pg.server.cores().await, other.server.cores().await);
+        let held = cores.as_ref() == Some(&now) && separate(&now);
+        if !held {
+            session.not_evidence(NOT_PINNED);
+        }
+        if other.server.cpu_missed {
+            session.not_evidence(CPU_MISSED);
+        }
+        let mut found = Vec::new();
+        if !held || !cores.as_ref().is_some_and(separate) {
+            found.push(NOT_PINNED);
+        }
+        if other.server.cpu_missed {
+            found.push(CPU_MISSED);
+        }
+        record.insert("not_evidence".into(), json!(found));
     }
     session.finish(done.is_ok(), unix_ms())?;
+    let millis = |d: Duration| d.as_secs_f64() * 1000.0;
+    record.insert(
+        "record_write_ms".into(),
+        json!(millis(session.longest_write)),
+    );
+    record.insert(
+        "record_digest_ms".into(),
+        json!(millis(session.longest_digest)),
+    );
     record.insert("sides".into(), json!(sides));
     done?;
     let metrics = stats::metrics(&sides, bench::SEED);
     record.insert("metrics".into(), json!(metrics));
-    Ok(stats::judge(&sides, &metrics, injected, args.shortened()))
+    Ok(stats::judge(
+        &sides,
+        &metrics,
+        injected,
+        args.shortened(),
+        args.beside.is_some(),
+    ))
 }
 
 fn failed(fail: Fail) -> (u8, &'static str, String) {
@@ -492,10 +581,16 @@ fn exit(status: Status) -> (u8, &'static str) {
 }
 
 fn compare(args: &[String]) -> Result<(u8, Value), Fail> {
-    let [a, b] = args else {
-        return Err(Fail::Usage("compare takes two record files".into()));
-    };
-    let done = record::compare(Path::new(a), Path::new(b))?;
+    if args.is_empty() || !args.len().is_multiple_of(2) {
+        return Err(Fail::Usage(
+            "compare takes the two record files of each session".into(),
+        ));
+    }
+    let sessions: Vec<_> = args
+        .chunks(2)
+        .map(|pair| (Path::new(&pair[0]), Path::new(&pair[1])))
+        .collect();
+    let done = record::compare(&sessions)?;
     let (code, status) = exit(done.status);
     let verdict = match done.status {
         Status::Match => "no_difference",
@@ -550,6 +645,8 @@ async fn execute(args: &[String]) -> Result<(u8, Value), Fail> {
     fs::create_dir_all(&raw)?;
 
     let budgets: &[&str] = match (args.benchmark.as_str(), args.inject) {
+        // Not BM-00.a: that budget is for sides that run in turn.
+        ("BM-00", None) if args.beside.is_some() => &[stats::BESIDE],
         ("BM-00", None) => &["BM-00.a"],
         ("BM-00", Some(_)) => &["BM-00.b"],
         _ => &[],
@@ -599,7 +696,7 @@ async fn execute(args: &[String]) -> Result<(u8, Value), Fail> {
         }
     }
     if let Some(facts) = pg.as_ref().map(|p| &p.server).or(server.as_ref()) {
-        let why = not_evidence(
+        let mut why = not_evidence(
             cfg!(debug_assertions),
             &facts.version,
             &facts.settings,
@@ -607,6 +704,10 @@ async fn execute(args: &[String]) -> Result<(u8, Value), Fail> {
             // Only BM-00 measures CPU time.
             args.benchmark == "BM-00" && facts.cpu_missed,
         );
+        // Reasons the run found itself.
+        if let Some(found) = record.get("not_evidence").and_then(Value::as_array) {
+            why.extend(found.iter().filter_map(Value::as_str).map(str::to_string));
+        }
         record.insert("server".into(), facts.version.clone().into());
         record.insert("server_kernel".into(), json!(facts.kernel));
         record.insert("settings".into(), json!(facts.settings));
@@ -722,6 +823,18 @@ mod tests {
         ] {
             assert!(args(&format!("{good} {bad}")).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn side_by_side_takes_thirty_pairs_on_separate_cores() {
+        let plain = "run BM-00 --profile P0 --host h1 --database tyn_b --beside 5433";
+        assert!(args(plain).is_ok_and(|a| !a.shortened() && a.full_pairs() == 30));
+        assert!(args(&format!("{plain} --pairs 29")).is_ok_and(|a| a.shortened()));
+        assert!(args(&format!("{plain} --inject delay:0.10")).is_err());
+        let set = |cpus: &[i32]| Some(cpus.iter().copied().collect());
+        assert!(separate(&(set(&[0, 2]), set(&[1, 3]))));
+        assert!(!separate(&(set(&[0, 1]), set(&[1, 2]))));
+        assert!(!separate(&(set(&[0]), None)));
     }
 
     #[test]

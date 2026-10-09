@@ -1,9 +1,10 @@
 //! BM-00 on profile P0: paired runs against stock PostgreSQL.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufWriter, Write as _};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
 use tokio_postgres::types::ToSql;
@@ -66,7 +67,7 @@ pub async fn paired(
         let pair = index + 1;
         for side in first_to_last.chars() {
             let name = format!("pair-{pair:03}-{side}.csv");
-            let done = one(clock, writer, plan, &raw.join(&name), pair, side).await;
+            let done = one(clock, writer, plan, &raw.join(&name), pair, side, || {}).await;
             let summary = done.as_ref().ok().cloned();
             ended(side, pair, &format!("raw/{name}"), summary)?;
             done?;
@@ -75,7 +76,74 @@ pub async fn paired(
     Ok(())
 }
 
-/// One side of one pair: reset, warm up, then the timed load.
+/// Both servers loaded at once, one thread each, because the load spins. In an
+/// `AB` pair side A runs on the first server and B on the second, and `BA` swaps
+/// them. `connect` opens the writer of one server, 0 or 1.
+pub fn beside<W: Writer>(
+    clock: &(impl Clock + Sync),
+    connect: &(impl AsyncFn(usize) -> Result<W, Fail> + Sync),
+    plan: &Plan,
+    raw: &Path,
+    ended: &mut impl FnMut(char, usize, &str, Option<Side>) -> Result<(), Fail>,
+) -> Result<(), Fail> {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+    };
+    for (index, letters) in order(plan.pairs).into_iter().enumerate() {
+        let pair = index + 1;
+        let gate = Barrier::new(2);
+        // Built before the threads start, so that no side can miss the gate.
+        let runtimes = [runtime()?, runtime()?];
+        let done: Vec<_> = std::thread::scope(|scope| {
+            let started: Vec<_> = runtimes
+                .into_iter()
+                .zip(letters.chars())
+                .enumerate()
+                .map(|(server, (runtime, side))| {
+                    let gate = &gate;
+                    let thread = scope.spawn(move || {
+                        let file = raw.join(format!("pair-{pair:03}-{side}.csv"));
+                        let start = || {
+                            gate.wait();
+                        };
+                        runtime.block_on(async {
+                            match connect(server).await {
+                                Ok(mut writer) => {
+                                    one(clock, &mut writer, plan, &file, pair, side, start).await
+                                }
+                                Err(fail) => {
+                                    start();
+                                    Err(fail)
+                                }
+                            }
+                        })
+                    });
+                    (side, thread)
+                })
+                .collect();
+            started
+                .into_iter()
+                .map(|(side, thread)| {
+                    let stopped = |_| Err(Fail::Unfinished("a side stopped".into()));
+                    (side, thread.join().unwrap_or_else(stopped))
+                })
+                .collect()
+        });
+        let mut failed = Ok(());
+        for (side, done) in done {
+            let file = format!("raw/pair-{pair:03}-{side}.csv");
+            ended(side, pair, &file, done.as_ref().ok().cloned())?;
+            failed = failed.and(done.map(drop));
+        }
+        failed?;
+    }
+    Ok(())
+}
+
+/// One side of one pair: reset, warm up, then the timed load. `start` is called
+/// once between the two, also after a failed warm-up.
 async fn one(
     clock: &impl Clock,
     writer: &mut impl Writer,
@@ -83,17 +151,23 @@ async fn one(
     file: &Path,
     pair: usize,
     side: char,
+    start: impl FnOnce(),
 ) -> Result<Side, Fail> {
     // Both sides of a pair change the same keys in the same order.
     let seed = SEED + pair as u64 - 1;
-    writer.reset().await?;
     let warmup = Load {
         length: plan.warmup,
         checkpoint_at: None,
         delay: 0.0,
         ..plan.load.clone()
     };
-    trial::run(clock, writer, &warmup, !seed, &mut |_| Ok(())).await?;
+    let warmed = async {
+        writer.reset().await?;
+        trial::run(clock, writer, &warmup, !seed, &mut |_| Ok(())).await
+    }
+    .await;
+    start();
+    warmed?;
     let load = Load {
         delay: if side == 'B' { plan.load.delay } else { 0.0 },
         ..plan.load.clone()
@@ -155,6 +229,36 @@ const KERNEL: &str = r"
 SELECT btrim(pg_read_file('/proc/sys/kernel/ostype', true), E'\n') || ' ' ||
        btrim(pg_read_file('/proc/sys/kernel/osrelease', true), E'\n')";
 
+/// CPUs that the postmaster and its children may run on, as the kernel lists them.
+const ALLOWED: &str = r"
+WITH server AS (
+    SELECT split_part(regexp_replace(pg_read_file('/proc/' || pg_backend_pid() || '/stat'),
+                                     '^.*\) ', ''), ' ', 2) AS postmaster
+)
+SELECT string_agg(substring(pg_read_file('/proc/' || p.pid || '/status', true)
+                            FROM 'Cpus_allowed_list:\s*([0-9,-]+)'), ',')
+FROM server, pg_ls_dir('/proc') AS p(pid)
+WHERE CASE WHEN p.pid !~ '^[0-9]+$' THEN false
+           ELSE p.pid = server.postmaster
+                OR split_part(regexp_replace(pg_read_file('/proc/' || p.pid || '/stat', true),
+                                             '^.*\) ', ''), ' ', 2) = server.postmaster
+      END";
+
+/// All CPUs on the physical cores of the given ones.
+const SIBLINGS: &str = "
+SELECT string_agg(pg_read_file('/sys/devices/system/cpu/cpu' || n || '/topology/thread_siblings_list'), ',')
+FROM unnest($1::int[]) AS n";
+
+/// A CPU list of the kernel, such as `0-3,8`.
+fn cpu_list(text: &str) -> Option<BTreeSet<i32>> {
+    let mut cpus = BTreeSet::new();
+    for part in text.split([',', '\n']).filter(|p| !p.is_empty()) {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        cpus.extend(first.parse().ok()?..=last.parse::<i32>().ok()?);
+    }
+    (!cpus.is_empty()).then_some(cpus)
+}
+
 /// A connection and the facts about the server behind it.
 pub struct Server {
     client: Client,
@@ -179,12 +283,20 @@ async fn setup<T>(work: impl Future<Output = Result<T, tokio_postgres::Error>>) 
 impl Server {
     /// The connection comes from the PG* variables.
     pub async fn connect(database: &str) -> Result<Server, Fail> {
+        Server::connect_at(database, None).await
+    }
+
+    /// The same, but on another port of that host.
+    pub async fn connect_at(database: &str, other: Option<u16>) -> Result<Server, Fail> {
         let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
         let port = var("PGPORT").map_or(Ok(5432), |p| p.parse());
         let mut config = Config::new();
         config
             .host(var("PGHOST").unwrap_or_else(|| "localhost".into()))
-            .port(port.map_err(|_| Fail::Usage("PGPORT is not a port".into()))?)
+            .port(other.map_or_else(
+                || port.map_err(|_| Fail::Usage("PGPORT is not a port".into())),
+                Ok,
+            )?)
             .dbname(database);
         if let Some(user) = var("PGUSER").or_else(|| var("USER")) {
             config.user(user);
@@ -230,6 +342,16 @@ impl Server {
         };
         server.cpu_time().await;
         Ok(server)
+    }
+
+    /// Every CPU of every physical core this server may use, if it can be read.
+    pub async fn cores(&self) -> Option<BTreeSet<i32>> {
+        let ask = setup(async { self.client.query_one(ALLOWED, &[]).await?.try_get(0) });
+        let allowed: Option<String> = ask.await.ok()?;
+        let cpus: Vec<i32> = cpu_list(&allowed?)?.into_iter().collect();
+        let ask = setup(async { self.client.query_one(SIBLINGS, &[&cpus]).await?.try_get(0) });
+        let siblings: Option<String> = ask.await.ok()?;
+        cpu_list(&siblings?)
     }
 
     async fn cpu_time(&mut self) -> Option<u64> {
@@ -353,6 +475,7 @@ mod tests {
     use crate::stats::{judge, metrics};
     use crate::trial::Rng;
     use crate::trial::fake::{FakeClock, FakeWriter};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     /// Ten pairs through the real loop, interval and judgement on a fake clock.
     async fn fake_run(delay: f64) -> Result<stats::Judgement, Fail> {
@@ -390,7 +513,114 @@ mod tests {
         );
         let found = metrics(&sides, SEED);
         assert_eq!(found.len(), 3, "no CPU time on a fake writer");
-        Ok(judge(&sides, &found, delay > 0.0, false))
+        Ok(judge(&sides, &found, delay > 0.0, false, false))
+    }
+
+    /// A clock both threads of a side-by-side run can read.
+    #[derive(Default)]
+    struct Shared(AtomicU64);
+
+    impl Clock for Shared {
+        fn now(&self) -> u64 {
+            self.0.load(Relaxed)
+        }
+
+        fn wait_until(&self, at: u64) {
+            self.0.fetch_max(at, Relaxed);
+        }
+    }
+
+    /// Only the second server reports CPU time, which tells the servers apart.
+    struct Marked<'a>(&'a Shared, u64, u64);
+
+    impl Writer for Marked<'_> {
+        async fn write(&mut self, _key: i64, _status: i32) -> Result<(), Fail> {
+            Ok(())
+        }
+
+        async fn commit(&mut self) -> Result<(), Fail> {
+            self.0.0.fetch_add(100, Relaxed);
+            Ok(())
+        }
+
+        async fn cpu_ns(&mut self) -> Option<u64> {
+            self.2 += self.1 * 1_000_000;
+            Some(self.2)
+        }
+    }
+
+    /// Per side that ended: its pair, its letter, and whether it ran on the second server.
+    type Seen = Vec<(usize, char, Option<bool>)>;
+
+    fn side_by_side(broken: Option<usize>) -> (Result<(), Fail>, Seen) {
+        let dir = std::env::temp_dir().join(format!(
+            "tyn-beside-{}-{}",
+            std::process::id(),
+            broken.is_some()
+        ));
+        let clock = Shared::default();
+        let plan = Plan {
+            pairs: 4,
+            warmup: Duration::from_nanos(1000),
+            load: Load {
+                length: Duration::from_nanos(10_000),
+                interval: Duration::from_nanos(1000),
+                skip_after: Duration::from_secs(1),
+                checkpoint_at: None,
+                delay: 0.0,
+                max_key: 20,
+            },
+        };
+        let mut seen = Vec::new();
+        let done = fs::create_dir_all(&dir).map_err(Fail::from).and_then(|()| {
+            beside(
+                &clock,
+                &async |server: usize| match broken {
+                    Some(b) if b == server => Err(Fail::Unfinished("gone".into())),
+                    _ => Ok(Marked(&clock, server as u64, 0)),
+                },
+                &plan,
+                &dir,
+                &mut |side, pair, _, done| {
+                    let second = done.map(|d| d.cpu_ns_per_commit.is_some_and(|c| c > 0.0));
+                    seen.push((pair, side, second));
+                    Ok(())
+                },
+            )
+        });
+        let _ = fs::remove_dir_all(&dir);
+        (done, seen)
+    }
+
+    #[test]
+    fn side_by_side_pairs_swap_the_servers() {
+        let (done, seen) = side_by_side(None);
+        assert!(done.is_ok());
+        let expected: Vec<_> = order(4)
+            .iter()
+            .zip(1..)
+            .flat_map(|(letters, pair)| {
+                letters
+                    .chars()
+                    .enumerate()
+                    .map(move |(server, side)| (pair, side, Some(server == 1)))
+            })
+            .collect();
+        assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn a_lost_server_ends_a_side_by_side_run_without_hanging() {
+        let (done, seen) = side_by_side(Some(1));
+        assert!(done.is_err());
+        assert_eq!(seen.len(), 2, "{seen:?}");
+    }
+
+    #[test]
+    fn cpu_lists_of_the_kernel() {
+        assert_eq!(cpu_list("0-2,8\n,9\n"), Some([0, 1, 2, 8, 9].into()));
+        assert_eq!(cpu_list(""), None);
+        assert_eq!(cpu_list("x"), None);
     }
 
     fn block_on<T>(work: impl Future<Output = T>) -> Result<T, Fail> {

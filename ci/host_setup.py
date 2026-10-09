@@ -4,10 +4,12 @@
 Usage: sudo python3 ci/host_setup.py load
        sudo python3 ci/host_setup.py kernel
        sudo python3 ci/host_setup.py server --disk <by-id name> --listen <address> --load <address>
+       sudo python3 ci/host_setup.py beside --listen <address> --load <address>
 
 `kernel` installs the pinned kernel on the measured host and makes it the boot default. Reboot after it.
 `server` creates a ZFS pool on the disk named by --disk, and only if ci/device.py passes.
 A disk with a signature is never touched, so a second run on the same disk refuses.
+`beside` adds the second server of the S001 side-by-side pairs, on port 5433 and the same dataset.
 """
 import argparse
 import ipaddress
@@ -29,6 +31,7 @@ POOL = "tyn"
 DATASET = f"{POOL}/stock"
 BIN = "/usr/lib/postgresql/18/bin"
 ARC_BYTES = 64 * 2**30
+SECOND_PORT = 5433
 # What building OpenZFS from source needs.
 BUILD = ["build-essential", "autoconf", "automake", "libtool", "gawk", "uuid-dev", "libblkid-dev", "libudev-dev",
          "libssl-dev", "zlib1g-dev", "libaio-dev", "libattr1-dev", "libelf-dev", "libffi-dev", "libtirpc-dev",
@@ -64,6 +67,9 @@ def parse(arguments):
     server.add_argument("--load", required=True, type=address)
     # A small spare disk is enough to try the setup. Every other disk check stays.
     server.add_argument("--rehearsal", action="store_true")
+    beside = roles.add_parser("beside")
+    beside.add_argument("--listen", required=True, type=address)
+    beside.add_argument("--load", required=True, type=address)
     return parser.parse_args(arguments)
 
 
@@ -88,6 +94,30 @@ def setup(options, run=system, check=device.check, fetch=install_pins.fetch, mou
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
 
+    def cluster(data, secret, port=None):
+        """A new PostgreSQL cluster on the dataset, started, with the login rules."""
+        run(["install", "-d", "-o", "postgres", "-g", "postgres", "-m", "700", str(data)])
+        postgres = ["runuser", "-u", "postgres", "--"]
+        run([*postgres, f"{BIN}/initdb", "-D", str(data), "-E", "UTF8", "--locale=C"])
+        rules = data / "pg_hba.conf"
+        rules.write_text("local all postgres peer\n")  # only until the password is set
+        with open(data / "postgresql.conf", "a", encoding="utf-8") as config:
+            config.write(f"\nlisten_addresses = '{options.listen}'\nmax_prepared_transactions = 4\n")
+            if port:
+                config.write(f"port = {port}\n")
+        control = [*postgres, f"{BIN}/pg_ctl", "-D", str(data)]
+        run([*control, "-l", str(data / "server.log"), "-w", "start"])
+        run([*postgres, f"{BIN}/psql", "-XqAt", "-v", "ON_ERROR_STOP=1", *(["-p", str(port)] if port else []),
+             "-d", "postgres"], input=f"ALTER ROLE postgres PASSWORD '{secret}';\n".encode())
+        rules.write_text(login_rules(options.load))
+        run([*control, "reload"])
+
+    if options.role == "beside":
+        if not (mount / "pg").is_dir():
+            raise device.Refused("run `server` first")
+        # The same password, so the load host needs one.
+        cluster(mount / "pg2", (etc / "tyn" / "pgpassword").read_text().strip(), SECOND_PORT)
+        return
     if options.role == "server" and release != pins["kernel"]["release"]:
         raise device.Refused(f"the kernel is {release}: run `kernel`, reboot, then run this again")
     run(["systemctl", "disable", "--now", "apt-daily.timer", "apt-daily-upgrade.timer"])
@@ -140,27 +170,13 @@ def setup(options, run=system, check=device.check, fetch=install_pins.fetch, mou
     run(["zfs", "create", "-o", f"mountpoint={mount}", "-o", "recordsize=16K", "-o", "compression=lz4",
          "-o", "direct=disabled", DATASET])
 
-    data = mount / "pg"
-    run(["install", "-d", "-o", "postgres", "-g", "postgres", "-m", "700", str(data)])
-    postgres = ["runuser", "-u", "postgres", "--"]
-    run([*postgres, f"{BIN}/initdb", "-D", str(data), "-E", "UTF8", "--locale=C"])
-
     # The password is made here, kept in a file only root can read, and never printed or passed as an argument.
     secret = secrets.token_urlsafe(32)
     (etc / "tyn").mkdir(mode=0o700, parents=True, exist_ok=True)
     keep = os.open(etc / "tyn" / "pgpassword", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(keep, "w") as out:
         out.write(secret + "\n")
-    rules = data / "pg_hba.conf"
-    rules.write_text("local all postgres peer\n")  # only until the password is set
-    with open(data / "postgresql.conf", "a", encoding="utf-8") as config:
-        config.write(f"\nlisten_addresses = '{options.listen}'\nmax_prepared_transactions = 4\n")
-    control = [*postgres, f"{BIN}/pg_ctl", "-D", str(data)]
-    run([*control, "-l", str(data / "server.log"), "-w", "start"])
-    run([*postgres, f"{BIN}/psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-d", "postgres"],
-        input=f"ALTER ROLE postgres PASSWORD '{secret}';\n".encode())
-    rules.write_text(login_rules(options.load))
-    run([*control, "reload"])
+    cluster(mount / "pg", secret)
 
     facts.parent.mkdir(parents=True, exist_ok=True)
     with open(facts, "w", encoding="utf-8") as out:

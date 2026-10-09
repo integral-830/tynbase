@@ -9,6 +9,7 @@ The preflight, the evidence folders and the fault detection are those of ci/acce
 import contextlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -19,6 +20,17 @@ import accept
 from accept import DATABASE, Accept, Stop
 
 GROUPS = 3
+# The second server of the side-by-side pairs, made by `ci/host_setup.py beside`.
+PORT = "5433"
+SECOND = {"PGPORT": PORT}
+# Settings that name a cluster and may differ between the two.
+OWN = {"port", "data_directory", "config_file", "hba_file", "ident_file"}
+# The kernel's thread lists, one per CPU. Two CPUs of one core share theirs.
+CORES = ("SELECT json_agg(rtrim(pg_read_file('/sys/devices/system/cpu/' || d || '/topology/thread_siblings_list', "
+         "true), E'\\n')) FROM pg_ls_dir('/sys/devices/system/cpu') AS d WHERE d ~ '^cpu[0-9]+$'")
+# Run by the server as its own user: the postmaster and every child of it. New children inherit the list.
+PIN = ("COPY (SELECT 1) TO PROGRAM 'cat >/dev/null; P=$(head -n1 postmaster.pid); "
+       "for p in $P $(pgrep -P $P); do taskset -a -p -c {cpus} $p >/dev/null || [ ! -d /proc/$p ] || exit 1; done'")
 P99 = "commit_p99_us"
 # The half-width limits of BM-00.a, under the names `compare` uses.
 LIMITS = {P99: 0.03, "commit_mean_us": 0.01, "commit_p50_us": 0.01, "cpu_us_per_commit": 0.01}
@@ -52,6 +64,7 @@ class S001(Accept):
     def __init__(self, *args, interrupt=kill_mid_run, **kwargs):
         super().__init__(*args, **kwargs)
         self.interrupt, self.folders = interrupt, {}
+        self.beside, self.costs = False, []  # a usable second server; record writing times of paired runs
         # Every timed run that was started, also the interrupted and the stopped ones.
         self.summary["runs"] = []
 
@@ -60,56 +73,131 @@ class S001(Accept):
         self.summary["runs"].append(entry)
         line, record = super().harness(name, benchmark, *options)
         entry.update(run_id=record.get("run_id"), status=line["status"])
+        if benchmark == "BM-00" and "wrong-row" not in options:
+            self.costs.append((record.get("record_write_ms"), record.get("record_digest_ms")))
         folder = self.root / line["run_dir"]
         self.folders[name] = self.stage / "bench" / folder.name if self.dry else folder  # see collect()
         return line, record
 
-    def compare(self, name, folder):
-        return self.tool(name, self.bench("compare", folder / "record-a.json", folder / "record-b.json"))
+    def compare(self, name, *folders):
+        """`compare` over one session or, as one set of pairs, over several."""
+        records = [folder / f"record-{side}.json" for folder in folders for side in "ab"]
+        return self.tool(name, self.bench("compare", *records))
 
-    def load(self):
+    def preflight(self, host, facts):
+        against = super().preflight(host, facts)
+        reason = self.second_server()
+        self.beside = not reason
+        if reason and self.dry:
+            self.summary["would_refuse"].append(reason)
+        return [*against, reason] if reason and not self.dry else against
+
+    def second_server(self):
+        """Why the server on the second port cannot be the other side, or nothing."""
+        try:
+            server = json.loads(self.sql("second-server", accept.SERVER, SECOND))
+            measured = json.loads(self.sql("second-host", accept.HOST, SECOND))
+        except Stop:
+            return f"no second server on port {PORT}: run `ci/host_setup.py beside` on the measured host"
+
+        def same(facts):
+            settings = {k: v for k, v in facts["settings"].items() if k not in OWN}
+            return facts["version"], facts["fsync"], facts["prepared"], settings
+
+        if same(server) != same(self.summary["server"]):
+            return "the two servers differ in version or settings"
+        if (measured.get("on_pool"), measured.get("open_logins"), measured.get("strong_roles")) != (True, 0, 0):
+            return "the second server is not on the dataset tyn/stock with the same login rules"
+        return None
+
+    def load(self, extra=None):
         size = ["--rows", "10000"] if self.dry else ["--full"]
-        line = self.tool("load", [self.py, "-B", "fixtures/orders/generate.py", "--database", DATABASE, *size])
+        line = self.tool("load", [self.py, "-B", "fixtures/orders/generate.py", "--database", DATABASE, *size], extra)
         if line["status"] != "match":
             raise Stop(line["status"], "the fixture could not be loaded")
 
     def aa_groups(self):
-        calibration = {"host": "dry" if self.dry else "H1", "groups": []}
+        """Instruction 5: 30 A/A pairs, judged as three groups of 10, and p99 also over all 30."""
+        calibration, groups = {"host": "dry" if self.dry else "H1", "groups": []}, []
         for number in range(1, GROUPS + 1):
             name = f"aa-group-{number}"
             line, record = self.harness(name, "BM-00", *self.short())
             compared = self.compare(f"{name}-compare", self.folders[name])
+            groups.append((name, line["status"], record.get("note"), compared))
             calibration["groups"].append({"run_id": record.get("run_id"), "harness": line["status"],
                                           "note": record.get("note"), "verdict": compared.get("verdict"),
                                           "metrics": compared.get("metrics")})
             self.write("calibration.json", calibration)
             if "mismatch" in (line["status"], compared["status"]):
                 raise Stop("mismatch", f"BM-00.a {name}: A/A runs show a difference")
-            if not self.dry:
-                self.judge_group(name, line, record, compared.get("metrics") or {})
+        every = self.compare("aa-all-compare", *(self.folders[name] for name, *_ in groups))
+        calibration["all_pairs"] = {"verdict": every.get("verdict"), "metrics": every.get("metrics")}
+        self.write("calibration.json", calibration)
+        if every["status"] == "mismatch":
+            raise Stop("mismatch", "BM-00.a: the 30 A/A pairs show a difference")
+        if self.dry:
+            return
+        over_all = (every.get("metrics") or {}).get(P99, {}).get("half_width")
+        reduce = "reduce the noise first, S002 waits"
+        advice = (f"p99 reaches 3% only over all 30 pairs: {reduce}, or lower the plan to 2.1 points in review"
+                  if over_all is not None and over_all <= LIMITS[P99] else reduce)
+        for name, status, note, compared in groups:
+            def explained(wide, status=status, note=note, compared=compared):
+                if wide:
+                    return status == "match" or str(note).startswith("half-width over the limit")
+                return status == "match" and compared["status"] == "match"
+            self.judge(name, compared, explained, advice)
+        self.judge("all 30 pairs", every, lambda wide: bool(wide) or every["status"] == "match", reduce)
 
-    def judge_group(self, name, line, record, got):
+    def judge(self, name, compared, explained, advice):
         """`no difference` inside every limit. Only a 1% half-width may be missed."""
+        got = compared.get("metrics") or {}
         if set(got) != SHOWN:
-            self.open.append(f"{name}: not all six values were compared: {record.get('note')}")
+            self.open.append(f"{name}: not all six values were compared")
             return
         wide = [m for m, limit in LIMITS.items() if got[m]["half_width"] > limit]
         off = [m for m, limit in LIMITS.items()
                if m not in wide and not -limit <= got[m]["low"] <= 0 <= got[m]["high"] <= limit]
-        explained = (line["status"] == "match"
-                     or bool(wide) and str(record.get("note")).startswith("half-width over the limit"))
         if P99 in wide:
-            self.open.append(f"{name}: p99 misses 3%: reduce the noise first, S002 waits")
-        elif off or not explained:
-            self.open.append(f"{name}: not 'no difference': {off or record.get('note')}")
+            self.open.append(f"{name}: p99 misses 3%: {advice}")
+        elif off or not explained(wide):
+            self.open.append(f"{name}: not 'no difference': {off or compared.get('verdict')}")
         elif wide:
             self.summary["notes"].append(f"{name}: only the 1% part of BM-00.a is missed: "
                                          "BM-02.b and BM-02.e start with 30 pairs everywhere")
 
-    def side_by_side_not_run(self):
-        """Instruction 6 of the step card. The harness loads one side at a time on one server."""
-        self.open.append("the 30 side-by-side pairs with swapped cores were not run: "
-                         "tynbase-bench cannot run both servers at once or pin and swap cores")
+    def pin(self, cpus, extra):
+        self.sql("pin", PIN.format(cpus=",".join(cpus)), extra)
+
+    def side_by_side(self):
+        """Instruction 6: 30 A/A pairs with both servers at once on separate cores, sides swapped."""
+        if not self.beside:  # only a dry run starts without the second server
+            self.open.append("the side-by-side pairs were not run: no second server")
+            return
+        self.load(SECOND)
+        cores = sorted(set(filter(None, json.loads(self.sql("cores", CORES)))),
+                       key=lambda threads: int(re.split("[,-]", threads)[0]))
+        if len(cores) < 2:
+            raise Stop("unfinished", "the measured host has one core")
+        try:
+            # Half of the physical cores each, with all threads of a core on one side.
+            self.pin(cores[:len(cores) // 2], None)
+            self.pin(cores[len(cores) // 2:], SECOND)
+            line, record = self.harness("side-by-side", "BM-00", "--beside", PORT, *self.short())
+        finally:
+            self.pin(cores, None)
+            self.pin(cores, SECOND)
+        compared = self.compare("side-by-side-compare", self.folders["side-by-side"])
+        calibration = json.loads((self.stage / "calibration.json").read_text(encoding="utf-8"))
+        got, sequential = compared.get("metrics") or {}, calibration["all_pairs"]["metrics"] or {}
+        calibration["side_by_side"] = {
+            "run_id": record.get("run_id"), "verdict": compared.get("verdict"), "metrics": got,
+            # Narrower than the same 30 pairs in turn. Only then may mean time and CPU use this form.
+            "steadier": {m: compared["status"] == "match" and m in sequential
+                         and got[m]["half_width"] < sequential[m]["half_width"] for m in got}}
+        self.write("calibration.json", calibration)
+        if "mismatch" in (line["status"], compared["status"]):
+            raise Stop("mismatch", "side by side, the A/A runs show a difference")
 
     def bm00b(self):
         super().bm00b()
@@ -122,7 +210,11 @@ class S001(Accept):
         self.open.append("compare does not decide on the injected delay")
 
     def interrupted(self):
-        """One run is killed on purpose. Its partial record says failed and stays in the count."""
+        """The card: "The partial record is marked failed and stays in the denominator."
+
+        One run beyond those that are judged is killed. It is never replaced or removed and
+        is counted in `runs`.
+        """
         entry = {"name": "interrupted", "status": "stopped", "interrupted": True}
         self.summary["runs"].append(entry)
         before = set(self.run_folders())
@@ -146,7 +238,30 @@ class S001(Accept):
         finally:
             self.collect()
 
-    STEPS = (load, Accept.cases, aa_groups, side_by_side_not_run, bm00b, interrupted, Accept.undo)
+    def record_writing(self):
+        """The component limit of the card: record writing adds under 1 ms per run."""
+        if self.dry:
+            return
+        if not self.costs or any(value is None for cost in self.costs for value in cost):
+            self.open.append("the time of record writing was not measured")
+            return
+        write = max(cost[0] for cost in self.costs)
+        total = max(sum(cost) for cost in self.costs)
+        self.summary["record_writing_ms"] = {"records": write, "with_sample_digest": total}
+        if write >= 1:
+            self.open.append(f"record writing adds {write:.1f} ms per run, the limit is 1 ms")
+        elif total >= 1:
+            self.open.append(f"record writing with the digest of the raw samples adds {total:.1f} ms per run, over "
+                             "1 ms; the step card does not say whether the digest counts")
+
+    def undo(self):
+        if self.beside:
+            self.sql("drop-second-database", f'DROP DATABASE IF EXISTS "{DATABASE}" WITH (FORCE)', SECOND)
+            if left := self.sql("second-left-over", accept.LEFT, SECOND):
+                raise Stop("mismatch", f"undo left on the second server: {left}")
+        super().undo()
+
+    STEPS = (load, Accept.cases, aa_groups, side_by_side, bm00b, interrupted, record_writing, undo)
 
 
 if __name__ == "__main__":

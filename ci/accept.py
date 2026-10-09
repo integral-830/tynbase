@@ -117,19 +117,19 @@ class Accept:
             f"$ {' '.join(cmd)}\nexit {code}\n--- stdout\n{out_kept}--- stderr\n{err_kept}", encoding="utf-8")
         return code, out, err
 
-    def ask(self, name, cmd):
+    def ask(self, name, cmd, extra=None):
         """Output of a command that must succeed."""
-        code, out, err = self.call(name, cmd)
+        code, out, err = self.call(name, cmd, extra)
         if code:
             raise Stop("unfinished", f"{name} ended with {code}: {self.scrub(err.strip())[-300:]}")
         return out.strip()
 
-    def sql(self, name, text):
-        return self.ask(name, ["psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-c", text])
+    def sql(self, name, text, extra=None):
+        return self.ask(name, ["psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-c", text], extra)
 
-    def tool(self, name, cmd):
+    def tool(self, name, cmd, extra=None):
         """The last line of a tool, accepted only if the exit code and status agree."""
-        code, out, err = self.call(name, cmd)
+        code, out, err = self.call(name, cmd, extra)
         try:
             line = json.loads(out.strip().splitlines()[-1])
             agreed = EXIT[line["status"]] == code

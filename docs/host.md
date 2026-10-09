@@ -84,20 +84,29 @@ Small tables and short runs on any server. Output goes to `target/ci/accept/` wi
 
 ## S001: run records and noise
 
-Same hosts, setup, `export` lines and clean tree as the acceptance run above, after S000 is accepted:
+Same hosts, setup, `export` lines and clean tree as the acceptance run above, after S000 is accepted. First add the second server on the measured host, on the same dataset, port 5433 and the same password:
 
 ```sh
+# measured host
+sudo python3 ci/host_setup.py beside --listen <measured address> --load <load address>
+# load host
 nohup python3 ci/run accept S001 --host H1 --host-facts ../host-facts.txt > ../accept-s001.log 2>&1 &
 ```
 
-It runs, in this order: one load of 1 GiB, K01 to K20 through the checker (BM-01.c), three groups of 10 A/A pairs, BM-00.b, one paired run that is killed on purpose, and the removal of the fixture database. Each group must show `no difference` in `tynbase-bench compare`. If only a 1% half-width is missed, a note says that later tests start with 30 pairs. A missed 3% on p99 leaves the step open and S002 waits.
+It runs, in this order: one load of 1 GiB, K01 to K20 through the checker (BM-01.c), three groups of 10 A/A pairs, 30 side-by-side pairs, BM-00.b, one paired run that is killed on purpose, the check of the record writing time and the removal of the fixture databases.
 
-**The run cannot pass yet.** The step also wants 30 pairs with both servers at once on separate cores, swapping sides. `tynbase-bench` has no such mode, so they are not run and the best result is `inconclusive`. It does not judge p99 over all 30 pairs either, and it does not freeze `RB-0`.
+- Each group, and all 30 pairs together, must show `no difference`. If only a 1% half-width is missed, a note says that later tests start with 30 pairs. A missed 3% on p99 leaves the step open and S002 waits, also when the 30 pairs together reach it.
+- Side by side, `tynbase-bench run BM-00 ... --beside 5433` loads both servers at once. In an `AB` pair side A runs on the first server, in a `BA` pair on the second. The script gives each server half of the physical cores with `taskset`, and frees them afterwards. A run without separate cores is no evidence. Only mean commit time and CPU per commit are read from it; `calibration.json` says for each whether it was steadier. The load host runs two spinning writers then, so give it at least four CPUs.
+- `tynbase-bench compare a1 b1 a2 b2 a3 b3` judges several sessions of one configuration as one set of pairs. A record of a detection run with under 100,000 commits can show a difference, never `no_difference`.
+- Record writing must add under 1 ms per run. The harness times the record files and, apart from them, the digest of the raw samples. The digest starts a Python process, so the total is over 1 ms and the run ends `inconclusive` until a reviewer decides whether it counts.
+- The killed run is one run beyond those judged. It is never replaced and is listed under `runs`.
 
-Results are in `tests/results/S001/<attempt>/` and `bench/results/S001/<run id>/`; the wrong-row runs stay in `bench/results/S000/`. `accept.json` lists every timed run under `runs`, the killed one too, and `calibration.json` holds the intervals of the three groups. Never delete a run folder.
+The run does not freeze `RB-0`.
+
+Results are in `tests/results/S001/<attempt>/` and `bench/results/S001/<run id>/`; the wrong-row runs stay in `bench/results/S000/`. `accept.json` lists every timed run under `runs`, and `calibration.json` holds the intervals. Never delete a run folder.
 
 `--dry-run` in place of `--host H1` works as for S000.
 
 ## Not yet tried on real hosts
 
-`ci/host_setup.py` has only run against fake commands. The kernel install and boot order, the ZFS build against that kernel, the pool creation and the connection between two hosts are first tried in the window.
+`ci/host_setup.py` has only run against fake commands. The kernel install and boot order, the ZFS build against that kernel, the pool creation and the connection between two hosts are first tried in the window. So are `beside`, the pinning of the servers and the check of their cores.

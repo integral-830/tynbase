@@ -9,12 +9,20 @@ const MIN_P99_SAMPLES: usize = 10_000;
 /// A shorter A/A side is not evidence for a limit. A detection run is judged on
 /// what it finds, and its 30 seconds do not reach this.
 pub const MIN_COMMITS: usize = 100_000;
+/// The reason a record gets for a shorter side. In a detection record it only
+/// keeps `compare` from answering `no_difference`.
+pub const FEW_COMMITS: &str = "a run has fewer than 100000 commits";
+/// The budget row of a session with both servers at once. Only mean commit time
+/// and CPU per commit may be read from it: never p99 or disk effects.
+pub const BESIDE: &str = "side-by-side";
 /// Student t critical values for 2 to 9 pairs, two-sided, at the confidence that
 /// 2.93 standard errors have with 10 pairs (alpha 0.016757).
 const SMALL_T: [f64; 8] = [37.98, 7.63, 4.85, 3.95, 3.53, 3.28, 3.12, 3.01];
 
 pub const LATENCY: [&str; 3] = ["commit_p99", "commit_mean", "commit_median"];
 pub const CPU: &str = "cpu_per_commit";
+const ALL: [&str; 4] = [LATENCY[0], LATENCY[1], LATENCY[2], CPU];
+const BESIDE_DECIDES: [&str; 2] = [LATENCY[1], CPU];
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Side {
@@ -205,8 +213,20 @@ pub fn saturated(censored: u64, scheduled: Option<u64>) -> bool {
 }
 
 /// BM-00.a without an injected delay, BM-00.b with it. `short` says why the run
-/// cannot be evidence because of its options, if it cannot.
-pub fn judge(sides: &[Side], metrics: &[Metric], injected: bool, short: bool) -> Judgement {
+/// cannot be evidence because of its options, if it cannot. A side-by-side run
+/// is judged on mean commit time and CPU per commit only.
+pub fn judge(
+    sides: &[Side],
+    metrics: &[Metric],
+    injected: bool,
+    short: bool,
+    beside: bool,
+) -> Judgement {
+    let (watched, measured): (&[&str], &[&str]) = if beside {
+        (&BESIDE_DECIDES, &BESIDE_DECIDES)
+    } else {
+        (&LATENCY, &ALL)
+    };
     let result = |status, detected, note: String| Judgement {
         status,
         detected,
@@ -223,7 +243,7 @@ pub fn judge(sides: &[Side], metrics: &[Metric], injected: bool, short: bool) ->
         let note = "more than 0.1% of the requests were skipped";
         return result(Status::Inconclusive, vec![], note.into());
     }
-    let latency = || metrics.iter().filter(|m| LATENCY.contains(&m.name));
+    let latency = || metrics.iter().filter(|m| watched.contains(&m.name));
     let found = if injected {
         latency().any(Metric::slower_b)
     } else {
@@ -250,9 +270,8 @@ pub fn judge(sides: &[Side], metrics: &[Metric], injected: bool, short: bool) ->
         let note = "injected delay not detected";
         return result(Status::Mismatch, vec![], note.into());
     }
-    let open: Vec<&str> = LATENCY
+    let open: Vec<&str> = measured
         .iter()
-        .chain([&CPU])
         .filter(|name| {
             !metrics
                 .iter()
@@ -294,7 +313,7 @@ mod tests {
     }
 
     fn judged(sides: &[Side], injected: bool) -> Judgement {
-        judge(sides, &metrics(sides, 1), injected, false)
+        judge(sides, &metrics(sides, 1), injected, false, false)
     }
 
     #[test]
@@ -397,7 +416,7 @@ mod tests {
     #[test]
     fn a_short_a_a_run_never_reports_delay() {
         let biased = sides(|_| 2000.0);
-        let j = judge(&biased, &metrics(&biased, 1), false, true);
+        let j = judge(&biased, &metrics(&biased, 1), false, true, false);
         assert_eq!(
             (j.status, j.detected),
             (Status::Inconclusive, Vec::<&str>::new())

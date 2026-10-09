@@ -121,6 +121,30 @@ fn smoke() -> Result<(), Box<dyn Error>> {
         "{record}"
     );
 
+    // The one test server stands in for both, so the cores are never separate.
+    let port = std::env::var("PGPORT").unwrap_or_else(|_| "5432".into());
+    let (code, line, record) = bench(&format!(
+        "run BM-00 {DB} --pairs 2 --seconds 1 --beside {port}"
+    ))?;
+    assert_eq!(code, Some(3), "{line}");
+    assert!(
+        record["a"]["not_evidence"].to_string().contains("pinned"),
+        "{record}"
+    );
+    assert_eq!(
+        record["sides"].as_array().map(Vec::len),
+        Some(4),
+        "{record}"
+    );
+    assert_eq!(record["b"]["state"], "finished", "{record}");
+    assert_eq!(record["compare"]["code"], 3, "{record}");
+    // A query that fails would leave null and look like any unpinned server.
+    assert_eq!(
+        record["cores"][0].is_array(),
+        cfg!(target_os = "linux"),
+        "{record}"
+    );
+
     let (code, line, _) = bench("run BM-00 --profile P0 --host smoke --database tyn_absent")?;
     assert_eq!(
         (code, line["status"].as_str()),

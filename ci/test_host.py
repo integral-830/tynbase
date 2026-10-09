@@ -108,7 +108,7 @@ class Setup(Fake):
             self.ran.append(cmd)
             self.inputs.append(options.get("input", b"").decode())
             if cmd[:2] == ["install", "-d"]:
-                (self.tmp / "mnt" / "pg").mkdir(parents=True)
+                pathlib.Path(cmd[-1]).mkdir(parents=True)
 
         def fetch(url, sha):
             self.fetched.append((url, sha))
@@ -147,6 +147,19 @@ class Setup(Fake):
         self.assertIn(f"ALTER ROLE postgres PASSWORD '{secret}';\n", self.inputs)
         shown = said + " ".join(word for cmd in self.ran for word in cmd) + (self.tmp / "facts.txt").read_text()
         self.assertNotIn(secret, shown)
+
+    def test_the_second_server_shares_the_pool_and_the_password(self):
+        arguments = ["beside", "--listen", "10.0.0.1", "--load", "10.0.0.2"]
+        with self.assertRaises(device.Refused):
+            self.setup_with(arguments)
+        self.setup_with()
+        secret = (self.tmp / "etc" / "tyn" / "pgpassword").read_text().strip()
+        self.setup_with(arguments)
+        data = self.tmp / "mnt" / "pg2"
+        self.assertEqual(self.destructive(), [])
+        self.assertIn("port = 5433\n", (data / "postgresql.conf").read_text())
+        self.assertEqual((data / "pg_hba.conf").read_text(), (self.tmp / "mnt" / "pg" / "pg_hba.conf").read_text())
+        self.assertIn(f"ALTER ROLE postgres PASSWORD '{secret}';\n", self.inputs)
 
     def test_a_small_disk_needs_the_rehearsal_option(self):
         self.disks[1]["size"] = 20 * 2**30

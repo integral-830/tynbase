@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -44,7 +45,7 @@ struct Host {
     kernel: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Program {
     #[serde(deserialize_with = "Option::deserialize")]
     sha: Option<String>,
@@ -155,23 +156,26 @@ pub fn sha256(path: &Path) -> Result<String, Fail> {
 pub struct Session {
     dir: PathBuf,
     records: [Record; 2],
-    /// A side with fewer commits is no evidence.
-    min_commits: usize,
+    /// The longest time one run added for writing the records, and apart from it
+    /// for the digest of its raw samples. Both are outside the timed section.
+    pub longest_write: Duration,
+    pub longest_digest: Duration,
 }
 
 impl Session {
     /// `fields` is the record both sides start from.
-    pub fn start(dir: &Path, min_commits: usize, fields: Value) -> Result<Session, Fail> {
+    pub fn start(dir: &Path, fields: Value) -> Result<Session, Fail> {
         let mut a: Record =
             serde_json::from_value(fields).map_err(|e| Fail::Unfinished(e.to_string()))?;
         let mut b = a.clone();
         a.run_id = format!("{}-a", a.session_id);
         b.run_id = format!("{}-b", b.session_id);
         b.side = Name::B;
-        let session = Session {
+        let mut session = Session {
             dir: dir.to_path_buf(),
             records: [a, b],
-            min_commits,
+            longest_write: Duration::ZERO,
+            longest_digest: Duration::ZERO,
         };
         session.write()?;
         Ok(session)
@@ -185,14 +189,16 @@ impl Session {
         file: &str,
         done: Option<&Side>,
     ) -> Result<(), Fail> {
-        let min_commits = self.min_commits;
         let [a, b] = &mut self.records;
         let record = if side == 'A' { a } else { b };
         let samples = self.dir.join(file);
         if samples.is_file() {
+            let started = Instant::now();
+            let sha256 = sha256(&samples)?;
+            self.longest_digest = self.longest_digest.max(started.elapsed());
             record.raw_samples.push(RawFile {
                 file: file.into(),
-                sha256: sha256(&samples)?,
+                sha256,
             });
         }
         let Some(done) = done else {
@@ -227,8 +233,8 @@ impl Session {
         record.scheduled = record
             .scheduled
             .map(|n| n + done.commits as u64 + done.skipped);
-        if done.commits < min_commits {
-            add(record, "a run has fewer than 100000 commits");
+        if done.commits < stats::MIN_COMMITS {
+            add(record, stats::FEW_COMMITS);
         }
         self.write()
     }
@@ -252,7 +258,8 @@ impl Session {
         self.write()
     }
 
-    fn write(&self) -> Result<(), Fail> {
+    fn write(&mut self) -> Result<(), Fail> {
+        let started = Instant::now();
         for (name, record) in ["record-a.json", "record-b.json"].iter().zip(&self.records) {
             let text = serde_json::to_string_pretty(record)
                 .map_err(|e| Fail::Unfinished(e.to_string()))?;
@@ -261,6 +268,7 @@ impl Session {
             fs::write(&part, text + "\n")?;
             fs::rename(part, self.dir.join(name))?;
         }
+        self.longest_write = self.longest_write.max(started.elapsed());
         Ok(())
     }
 }
@@ -306,11 +314,10 @@ const MEASURES: [Measure; 6] = [
 ];
 
 /// The separate schedules of the run protocol at the two selection steps.
-fn schedule(record: &Record) -> Result<(), Fail> {
+fn schedule(record: &Record, pairs: usize) -> Result<(), Fail> {
     if !["S006", "S011"].contains(&record.step.as_str()) {
         return Ok(());
     }
-    let pairs = record.pairs.len();
     let seal = record.budget_rows.iter().any(|r| r == "BM-03.b");
     if record.benchmark == "BM-02" && pairs > 30 {
         let why = "at S006 and S011 a BM-02 load run has at most 30 pairs";
@@ -323,12 +330,18 @@ fn schedule(record: &Record) -> Result<(), Fail> {
     Ok(())
 }
 
-/// A is the reference and B the candidate.
-pub fn compare(a: &Path, b: &Path) -> Result<Comparison, Fail> {
-    judge(&read(a)?, &read(b)?)
+/// A is the reference and B the candidate. Several sessions of one
+/// configuration are judged as one set of pairs, such as p99 over three groups.
+pub fn compare(sessions: &[(&Path, &Path)]) -> Result<Comparison, Fail> {
+    let records = sessions
+        .iter()
+        .map(|(a, b)| Ok((read(a)?, read(b)?)))
+        .collect::<Result<Vec<_>, Fail>>()?;
+    judge(&records)
 }
 
-fn judge(a: &Record, b: &Record) -> Result<Comparison, Fail> {
+/// Both records of one session belong together.
+fn session(a: &Record, b: &Record) -> Result<(), Fail> {
     let usage = |why: &str| Fail::Usage(why.into());
     if (a.side, b.side) != (Name::A, Name::B) {
         return Err(usage("give the record of side a, then the one of side b"));
@@ -350,33 +363,64 @@ fn judge(a: &Record, b: &Record) -> Result<Comparison, Fail> {
             "a finished record needs one pair_order entry per pair",
         ));
     }
+    Ok(())
+}
+
+fn judge(sessions: &[(Record, Record)]) -> Result<Comparison, Fail> {
+    let usage = |why: &str| Fail::Usage(why.into());
     let mut done = Comparison {
         status: Status::Inconclusive,
         metrics: Map::new(),
     };
+    let Some((first, _)) = sessions.first() else {
+        return Err(usage("no records"));
+    };
+    let mut seen = BTreeSet::new();
+    for (a, b) in sessions {
+        session(a, b)?;
+        if (&a.benchmark, &a.profile, &a.host, &a.step)
+            != (&first.benchmark, &first.profile, &first.host, &first.step)
+            || (&a.config_sha256, a.fixture_seed) != (&first.config_sha256, first.fixture_seed)
+            || (&a.budget_rows, &a.cache_state) != (&first.budget_rows, &first.cache_state)
+            || (&a.build, &b.build) != (&sessions[0].0.build, &sessions[0].1.build)
+        {
+            return Err(usage("the sessions are not of one build and configuration"));
+        }
+        if !seen.insert(&a.session_id) {
+            return Err(usage("a session is given twice"));
+        }
+    }
     // Checked before the pair numbers: an interrupted run can end inside a pair.
-    if a.state == State::Failed || b.state == State::Failed {
+    let failed = |r: &Record| r.state == State::Failed;
+    if sessions.iter().any(|(a, b)| failed(a) || failed(b)) {
         return Ok(done);
     }
-    if numbers(a) != numbers(b) {
-        return Err(usage("the records do not hold the same pairs"));
+    let mut pairs: Vec<(Metrics, Metrics)> = Vec::new();
+    for (a, b) in sessions {
+        if numbers(a) != numbers(b) {
+            return Err(usage("the records do not hold the same pairs"));
+        }
+        let by_pair = |r: &Record| -> BTreeMap<usize, Metrics> {
+            r.pairs
+                .iter()
+                .map(|t| (t.pair, t.metrics.clone()))
+                .collect()
+        };
+        pairs.extend(by_pair(a).into_values().zip(by_pair(b).into_values()));
     }
-    schedule(a)?;
-    schedule(b)?;
+    schedule(first, pairs.len())?;
 
-    let by_pair = |r: &Record| -> BTreeMap<usize, Metrics> {
-        r.pairs
-            .iter()
-            .map(|t| (t.pair, t.metrics.clone()))
-            .collect()
-    };
-    let (in_a, in_b) = (by_pair(a), by_pair(b));
+    let beside = first.budget_rows.iter().any(|r| r == stats::BESIDE);
+    let detection = first.budget_rows.iter().any(|r| r == "BM-00.b");
     let (mut same, mut different, mut missing) = (true, false, false);
     for (name, limit, get) in MEASURES {
-        let logs: Option<Vec<f64>> = in_a
+        if beside && !["commit_mean_us", "cpu_us_per_commit"].contains(&name) {
+            continue;
+        }
+        let logs: Option<Vec<f64>> = pairs
             .iter()
-            .map(|(pair, m)| {
-                let (a, b) = (get(m)?, get(in_b.get(pair)?)?);
+            .map(|(a, b)| {
+                let (a, b) = (get(a)?, get(b)?);
                 // A ratio that overflows or vanishes has no finite logarithm.
                 let log = (b / a).ln();
                 (a > 0.0 && b > 0.0 && a.is_finite() && log.is_finite()).then_some(log)
@@ -399,12 +443,18 @@ fn judge(a: &Record, b: &Record) -> Result<Comparison, Fail> {
         );
     }
     // Too few pairs, a missing metric, a run that is no evidence or one that
-    // skipped too much decides nothing, whatever the numbers.
-    let void = |r: &Record| !r.not_evidence.is_empty() || stats::saturated(r.censored, r.scheduled);
-    if in_a.len() >= 10 && !missing && !void(a) && !void(b) {
+    // skipped too much decides nothing, whatever the numbers. Too few commits in
+    // a detection run still let a difference show, but never `no_difference`.
+    let records = || sessions.iter().flat_map(|(a, b)| [a, b]);
+    let thin = |why: &String| why == stats::FEW_COMMITS;
+    let void = records().any(|r| {
+        r.not_evidence.iter().any(|w| !(detection && thin(w)))
+            || stats::saturated(r.censored, r.scheduled)
+    });
+    if pairs.len() >= 10 && !missing && !void {
         if different {
             done.status = Status::Mismatch;
-        } else if same {
+        } else if same && !records().any(|r| r.not_evidence.iter().any(thin)) {
             done.status = Status::Match;
         }
     }
@@ -447,7 +497,7 @@ mod tests {
         let read = |v: &Value| {
             serde_json::from_value::<Record>(v.clone()).map_err(|e| Fail::Usage(e.to_string()))
         };
-        judge(&read(&records[0])?, &read(&records[1])?)
+        judge(&[(read(&records[0])?, read(&records[1])?)])
     }
 
     fn status(records: &[Value; 2]) -> Option<Status> {
@@ -638,6 +688,57 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_detection_record_with_few_commits_never_shows_no_difference() {
+        let few = |records: &mut [Value; 2]| {
+            set(records, "budget_rows", json!(["BM-00.b"]));
+            set(records, "not_evidence", json!([stats::FEW_COMMITS]));
+        };
+        let mut same = sides(|_| 1000.0, 10);
+        few(&mut same);
+        assert_eq!(status(&same), Some(Status::Inconclusive));
+        let mut slower = sides(|_| 1100.0, 10);
+        few(&mut slower);
+        assert_eq!(status(&slower), Some(Status::Mismatch));
+        // Outside a detection run it decides nothing, as before.
+        set(&mut slower, "budget_rows", json!(["BM-00.a"]));
+        assert_eq!(status(&slower), Some(Status::Inconclusive));
+    }
+
+    #[test]
+    fn sessions_are_pooled_only_if_they_are_distinct_and_alike() -> Result<(), Fail> {
+        let group = |id: &str| -> Result<(Record, Record), Fail> {
+            let mut records = sides(|_| 1000.0, 10);
+            set(&mut records, "session_id", id.into());
+            let read = |v: &Value| {
+                serde_json::from_value::<Record>(v.clone()).map_err(|e| Fail::Usage(e.to_string()))
+            };
+            Ok((read(&records[0])?, read(&records[1])?))
+        };
+        let mut three = vec![group("1")?, group("2")?, group("3")?];
+        assert_eq!(judge(&three)?.status, Status::Match);
+        assert!(judge(&[group("1")?, group("1")?]).is_err());
+        three[2].0.state = State::Failed;
+        assert_eq!(judge(&three)?.status, Status::Inconclusive);
+        three[2].0.config_sha256 = "d".into();
+        three[2].1.config_sha256 = "d".into();
+        assert!(judge(&three).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn side_by_side_records_give_only_mean_and_cpu() -> Result<(), Fail> {
+        let mut records = sides(|_| 1000.0, 10);
+        set(&mut records, "budget_rows", json!([stats::BESIDE]));
+        let done = judged(&records)?;
+        assert_eq!(done.status, Status::Match);
+        assert_eq!(
+            done.metrics.keys().collect::<Vec<_>>(),
+            ["commit_mean_us", "cpu_us_per_commit"]
+        );
+        Ok(())
+    }
+
     /// The writer stops during the second side, as a lost server would.
     #[test]
     fn an_interrupted_session_leaves_failed_records() -> Result<(), Fail> {
@@ -647,7 +748,7 @@ mod tests {
         let mut fields = sides(|_| 1.0, 0)[0].clone();
         fields["state"] = "failed".into();
         fields["scheduled"] = 1000.into();
-        let mut session = Session::start(&dir, stats::MIN_COMMITS, fields)?;
+        let mut session = Session::start(&dir, fields)?;
         let (a, b) = (dir.join("record-a.json"), dir.join("record-b.json"));
         // On disk before any trial ran.
         assert_eq!(read(&b)?.state, State::Failed);
@@ -657,7 +758,7 @@ mod tests {
         session.not_evidence("server CPU time cannot be read");
         session.not_evidence("server CPU time cannot be read");
         session.finish(false, 4)?;
-        assert_eq!(compare(&a, &b)?.status, Status::Inconclusive);
+        assert_eq!(compare(&[(&a, &b)])?.status, Status::Inconclusive);
         let (a, b) = (read(&a)?, read(&b)?);
         assert_eq!(
             a.raw_samples[0].sha256,
@@ -672,11 +773,6 @@ mod tests {
                 "server CPU time cannot be read"
             ]
         );
-        // A detection run has no minimum of commits.
-        let mut session = Session::start(&dir, 0, sides(|_| 1.0, 0)[0].clone())?;
-        session.trial('A', 1, "raw/pair-001-A.csv", Some(&side))?;
-        session.finish(true, 5)?;
-        assert!(read(&dir.join("record-a.json"))?.not_evidence.is_empty());
         assert_eq!(b.state, State::Failed);
         assert_eq!(b.failures.get("unfinished"), Some(&1));
         fs::remove_dir_all(dir)?;
