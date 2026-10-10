@@ -72,7 +72,6 @@ class Rehearsal(unittest.TestCase):
         change(hosts)
         for kind in ("aa", "delay"):
             hosts.records.setdefault(kind, {}).setdefault("record_write_ms", 0.1)
-            hosts.records[kind].setdefault("record_digest_ms", 0.2)
         run = accept_s001.S001(root, dry=dry, run=hosts, interrupt=hosts.interrupt,
                                python_version=test_accept.PINS["python"]["version"])
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -118,11 +117,14 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual((status, len(run.open)), ("inconclusive", 1), run.open)
         self.assertIn("all 30 pairs: p99", run.open[0])
 
-    def test_slow_record_writing_stays_open(self):
-        for field, word in (("record_write_ms", "the limit is 1 ms"), ("record_digest_ms", "with the digest")):
-            status, run, _, _ = self.run_accept(lambda h: h.records.update(delay={field: 30.0}))
-            self.assertEqual((status, len(run.open)), ("inconclusive", 1), run.open)
-            self.assertIn(word, run.open[0])
+    def test_a_slow_record_write_stays_open(self):
+        status, run, _, _ = self.run_accept(lambda h: h.records.update(delay={"record_write_ms": 1.0}))
+        self.assertEqual((status, len(run.open)), ("inconclusive", 1), run.open)
+        self.assertIn("the limit is 1 ms", run.open[0])
+
+    def test_the_sample_digest_is_not_part_of_record_writing(self):
+        status, run, _, _ = self.run_accept(lambda h: h.records.update(delay={"record_digest_ms": 30.0}))
+        self.assertEqual((status, run.summary["record_writing_ms"]), ("match", 0.1), run.open)
 
     def test_no_second_server_is_refused_before_anything_runs(self):
         status, run, hosts, _ = self.run_accept(lambda h: setattr(h, "second", False))

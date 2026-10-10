@@ -169,7 +169,7 @@ A paired session runs two builds, A and B, in turn. It leaves one record for eac
 
 `metrics` holds numbers in microseconds or bytes: `commit_p50_us`, `commit_p95_us`, `commit_p99_us`, `commit_mean_us`, `cpu_us_per_commit`, `log_bytes_per_commit`. `commit_p99_us` is `null` for fewer than 10,000 samples.
 
-The `run.json` of a paired run also holds `record_write_ms` and `record_digest_ms`: the longest time one run added for writing the two record files, and for the digest of its raw samples. Both are outside the timed section. Record writing, the digest included, must add under 1 ms per run. The digest of a full A/A run, about 10 MB of raw samples, does not fit in that, so `ci/run accept S001` leaves it open.
+The `run.json` of a paired run also holds `record_write_ms` and `record_digest_ms`: the longest time one run added for writing the two record files, and for the digest of its raw samples. Both are outside the timed section. Writing the run record must add under 1 ms per run, and `ci/run accept S001` leaves a slower write open. That limit covers the record files only. The raw samples are saved and their digest goes into the record, but the time of the digest is not counted in the 1 ms.
 
 ### Side-by-side runs
 

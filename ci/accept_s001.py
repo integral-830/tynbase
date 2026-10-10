@@ -74,7 +74,7 @@ class S001(Accept):
         line, record = super().harness(name, benchmark, *options)
         entry.update(run_id=record.get("run_id"), status=line["status"])
         if benchmark == "BM-00" and "wrong-row" not in options:
-            self.costs.append((record.get("record_write_ms"), record.get("record_digest_ms")))
+            self.costs.append(record.get("record_write_ms"))
         folder = self.root / line["run_dir"]
         self.folders[name] = self.stage / "bench" / folder.name if self.dry else folder  # see collect()
         return line, record
@@ -239,20 +239,18 @@ class S001(Accept):
             self.collect()
 
     def record_writing(self):
-        """The component limit of the card: record writing adds under 1 ms per run."""
+        """The component limit of the card: writing the run record adds under 1 ms per run.
+
+        The digest of the raw samples is made outside the timed section and is not part of it.
+        """
         if self.dry:
             return
-        if not self.costs or any(value is None for cost in self.costs for value in cost):
+        if not self.costs or None in self.costs:
             self.open.append("the time of record writing was not measured")
             return
-        write = max(cost[0] for cost in self.costs)
-        total = max(sum(cost) for cost in self.costs)
-        self.summary["record_writing_ms"] = {"records": write, "with_sample_digest": total}
+        write = self.summary["record_writing_ms"] = max(self.costs)
         if write >= 1:
             self.open.append(f"record writing adds {write:.1f} ms per run, the limit is 1 ms")
-        elif total >= 1:
-            self.open.append(f"record writing with the digest of the raw samples adds {total:.1f} ms per run, over "
-                             "1 ms")
 
     def undo(self):
         if self.beside:

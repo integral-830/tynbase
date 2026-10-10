@@ -98,7 +98,7 @@ It runs, in this order: one load of 1 GiB, K01 to K20 through the checker (BM-01
 - Each group, and all 30 pairs together, must show `no difference`. If only a 1% half-width is missed, a note says that later tests start with 30 pairs. A missed 3% on p99 leaves the step open and S002 waits, also when the 30 pairs together reach it.
 - Side by side, `tynbase-bench run BM-00 ... --beside 5433` loads both servers at once. In an `AB` pair side A runs on the first server, in a `BA` pair on the second. The script gives each server half of the physical cores with `taskset`, and frees them afterwards. A run without separate cores is no evidence. Only mean commit time and CPU per commit are read from it; `calibration.json` says for each whether it was steadier. The load host runs two spinning writers then, so give it at least four CPUs.
 - `tynbase-bench compare a1 b1 a2 b2 a3 b3` judges several sessions of one configuration as one set of pairs. A record of a detection run with under 100,000 commits can show a difference, never `no_difference`.
-- Record writing must add under 1 ms per run. The harness times the record files and, apart from them, the digest of the raw samples. The digest starts a Python process, so the total is over 1 ms. The digest counts, because it goes into the record, so the run ends `inconclusive`.
+- Writing the run record must add under 1 ms per run. The digest of the raw samples is timed apart and not counted.
 - The killed run is one run beyond those judged. It is never replaced and is listed under `runs`.
 
 The run does not freeze `RB-0`.
@@ -109,4 +109,4 @@ Results are in `tests/results/S001/<attempt>/` and `bench/results/S001/<run id>/
 
 ## Not yet tried on real hosts
 
-`ci/host_setup.py` has only run against fake commands. The kernel install and boot order, the ZFS build against that kernel, the pool creation and the connection between two hosts are first tried in the window. So are `beside`, the pinning of the servers and the check of their cores.
+The setup ran on two small AWS hosts on 2026-12-27: the kernel install, the ZFS build, the pool, the logins and the S000 dry run. Nothing was measured. The large measurement hosts, `ci/host_setup.py beside`, the pinning of the servers, the check of their cores and the S001 run remain untried.

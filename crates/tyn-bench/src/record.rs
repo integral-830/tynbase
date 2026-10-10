@@ -760,6 +760,8 @@ mod tests {
         session.finish(false, 4)?;
         assert_eq!(compare(&[(&a, &b)])?.status, Status::Inconclusive);
         let (a, b) = (read(&a)?, read(&b)?);
+        // The record carries the digest, and its time is counted apart from the write.
+        assert!(session.longest_digest > Duration::ZERO);
         assert_eq!(
             a.raw_samples[0].sha256,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
