@@ -107,7 +107,10 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual((status, len(run.summary["notes"])), ("match", 3), run.open)
         for metrics, word in (({"commit_p99_us": WIDE}, "only over all 30 pairs"),
                               ({"commit_mean_us": WIDE, "commit_p50_us": {
-                                  "low": 0.002, "high": 0.004, "half_width": 0.001}}, "no difference")):
+                                  "low": 0.002, "high": 0.004, "half_width": 0.001}}, "no difference"),
+                              # Too wide for 1% and also beside zero: a biased A/A, not only a noisy one.
+                              ({"commit_mean_us": {"low": 0.001, "high": 0.025, "half_width": 0.012}},
+                               "no difference")):
             status, run, hosts, _ = self.run_accept(aa(**metrics))
             self.assertEqual((status, len(run.open), run.summary["notes"]), ("inconclusive", 3, []), run.open)
             self.assertIn(word, run.open[0])

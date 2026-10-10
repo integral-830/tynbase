@@ -157,7 +157,8 @@ class S001(Accept):
             return
         wide = [m for m, limit in LIMITS.items() if got[m]["half_width"] > limit]
         off = [m for m, limit in LIMITS.items()
-               if m not in wide and not -limit <= got[m]["low"] <= 0 <= got[m]["high"] <= limit]
+               if not got[m]["low"] <= 0 <= got[m]["high"]  # a noisy metric may miss its width, never zero
+               or m not in wide and not -limit <= got[m]["low"] <= got[m]["high"] <= limit]
         if P99 in wide:
             self.open.append(f"{name}: p99 misses 3%: {advice}")
         elif off or not explained(wide):
