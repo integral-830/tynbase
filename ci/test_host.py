@@ -161,6 +161,15 @@ class Setup(Fake):
         self.assertEqual((data / "pg_hba.conf").read_text(), (self.tmp / "mnt" / "pg" / "pg_hba.conf").read_text())
         self.assertIn(f"ALTER ROLE postgres PASSWORD '{secret}';\n", self.inputs)
 
+    def test_a_reduced_disk_needs_the_reduced_option_and_is_marked(self):
+        self.disks[1]["size"] = 937_000_000_000
+        with self.assertRaises(device.Refused):
+            self.setup_with()
+        self.assertEqual(self.destructive(), [])
+        self.setup_with([*self.ARGS, "--reduced"])
+        self.assertIn(device.REDUCED_MARK, (self.tmp / "facts.txt").read_text())
+        self.assertNotIn(device.REHEARSAL_MARK, (self.tmp / "facts.txt").read_text())
+
     def test_a_small_disk_needs_the_rehearsal_option(self):
         self.disks[1]["size"] = 20 * 2**30
         with self.assertRaises(device.Refused):

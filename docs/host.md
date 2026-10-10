@@ -64,6 +64,16 @@ It runs, in this order: 30 loads of 1 GiB, the write audit of every case script,
 
 Results are in `tests/results/S000/<attempt>/`, `bench/results/S000/<run id>/` and, for the paired runs with their run records, `bench/results/S001/<run id>/`, each folder with `SHA256SUMS`. Copy them off the host and check them with `sha256sum -c SHA256SUMS`. Keep failed attempts. Undo ends by deleting both checkouts, after the copy is checked.
 
+## Reduced host, correctness only
+
+For a measured host smaller than H1, with a data disk of at least 900 GB. It runs the loads, every case, the fault checks and the ten injected wrong rows. It does **not** run BM-00.a or the injected delay of BM-00.b: those stay owed on H1, and so does every speed claim. Add `--reduced` to the `server` command, then run with `--host H1-reduced`:
+
+```sh
+python3 ci/run accept S000 --host H1-reduced --host-facts ../host-facts.txt
+```
+
+`accept.json` and the last line of the run name `H1-reduced`, `correctness-only` and what was not measured. A `match` there is about correctness only. The other result files do not repeat this, so keep them together with `accept.json`. A run that claims `H1` refuses a host set up this way.
+
 ## Rehearsal on small hosts
 
 It tries the setup and the whole run on real machines and measures nothing. Any two small amd64 machines on a private network will do, and any spare disk of 10 GB or more. Set up as above, adding `--rehearsal` to the `server` command. A host set up that way is marked and a real run refuses it. Then on the load host, after the three `export` lines of the acceptance run:
@@ -105,7 +115,7 @@ The run does not freeze `RB-0`.
 
 Results are in `tests/results/S001/<attempt>/` and `bench/results/S001/<run id>/`; the wrong-row runs stay in `bench/results/S000/`. `accept.json` lists every timed run under `runs`, and `calibration.json` holds the intervals. Never delete a run folder.
 
-`--dry-run` in place of `--host H1` works as for S000.
+`--dry-run` in place of `--host H1` works as for S000. S001 has no reduced mode: `--host H1-reduced` is refused.
 
 ## Not yet tried on real hosts
 

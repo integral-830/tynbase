@@ -63,7 +63,7 @@ class Hosts(test_accept.Hosts):
 
 
 class Rehearsal(unittest.TestCase):
-    def run_accept(self, change=lambda hosts: None, dry=False):
+    def run_accept(self, change=lambda hosts: None, dry=False, host="H1"):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         root = pathlib.Path(folder.name)
@@ -75,7 +75,7 @@ class Rehearsal(unittest.TestCase):
         run = accept_s001.S001(root, dry=dry, run=hosts, interrupt=hosts.interrupt,
                                python_version=test_accept.PINS["python"]["version"])
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            status = run.accept("H1", root / "facts.txt")
+            status = run.accept(host, root / "facts.txt")
         return status, run, hosts, root
 
     def test_good_hosts_match(self):
@@ -132,6 +132,16 @@ class Rehearsal(unittest.TestCase):
     def test_no_second_server_is_refused_before_anything_runs(self):
         status, run, hosts, _ = self.run_accept(lambda h: setattr(h, "second", False))
         self.assertEqual((status, self.ran(hosts, "cargo")), ("usage", 0), run.summary)
+
+    def test_a_reduced_host_is_refused(self):
+        def reduced(hosts):
+            facts = hosts.root / "facts.txt"
+            facts.write_text(f"{accept.REDUCED_MARK}\n" + facts.read_text())
+
+        for change, host in ((reduced, "H1-reduced"), (reduced, "H1")):
+            status, run, hosts, root = self.run_accept(change, host=host)
+            self.assertEqual((status, self.ran(hosts, "cargo")), ("usage", 0), run.summary)
+            self.assertFalse((root / "tests").exists())
 
     def ran(self, hosts, text):
         return sum(text in command for command in hosts.commands)

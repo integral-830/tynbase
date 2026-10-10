@@ -23,7 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "fixtures" / "orders"))
 sys.path.insert(0, str(ROOT / "ci"))
-from device import REHEARSAL_MARK  # noqa: E402
+from device import REDUCED_MARK, REHEARSAL_MARK  # noqa: E402
 from generate import FULL_ROWS  # noqa: E402
 
 TOOL = "tyn-accept/1"
@@ -34,6 +34,9 @@ DATASET = [f"tyn/stock\t{name}\t{value}\t" for name, value in
            (("recordsize", "16K"), ("compression", "lz4"), ("sync", "standard"), ("direct", "disabled"))]
 DATABASE = "tyn_accept"
 LOADS, INJECTIONS = 30, 10
+REDUCED = "H1-reduced"
+# What a reduced host leaves out. Each stays owed on H1.
+NOT_MEASURED = {"BM-00.a": "A/A noise", "BM-00.b delay": "detection of the injected 10% slowdown"}
 METRICS = {"commit_p99", "commit_mean", "commit_median", "cpu_per_commit"}
 SERVER = ("SELECT json_build_object('version', current_setting('server_version'), "
           "'fsync', current_setting('fsync'), 'prepared', current_setting('max_prepared_transactions'), "
@@ -165,7 +168,7 @@ class Accept:
         home = self.results / ("S001" if paired else "S000")
         try:
             line = self.tool(name, self.bench("run", benchmark, "--profile", "P0", "--host",
-                                              "dry" if self.dry else "H1", "--database", DATABASE, *options))
+                                              "dry" if self.dry else self.host, "--database", DATABASE, *options))
             folder = self.root / line["run_dir"] if line.get("run_dir") else None
             if folder is None or folder.parent != home:
                 raise Stop(line["status"] if line["status"] in ("usage", "unfinished") else "unfinished",
@@ -209,8 +212,12 @@ class Accept:
         dirty = self.ask("git-status", ["git", "status", "--porcelain", "--untracked-files=all", "--", ".",
                                         ":(exclude)bench/results", ":(exclude)tests/results"])
         rustc = self.ask("rustc", ["rustc", "-V"]).split()
+        stated = facts.read_text(errors="replace") if facts and facts.is_file() else ""
         checks = {
-            "--host must be H1": host == "H1",
+            "--host must be H1": host == "H1" or host == REDUCED,
+            "--host H1 names a full host, and these facts are of a reduced one":
+                not (host == "H1" and REDUCED_MARK in stated),
+            "--host H1-reduced needs a host set up with --reduced": host != REDUCED or REDUCED_MARK in stated,
             "--host-facts must name the facts file of the measured host":
                 bool(facts) and facts.is_file() and facts.stat().st_size > 0,
             "the tree has changes": not dirty,
@@ -316,8 +323,10 @@ class Accept:
 
     def bm00b(self):
         """Counted from run.json. The cheap injection goes first."""
-        counts = {"budget": "BM-00.b", "wrong_row": [], "delay": []}
-        for name, inject in (("wrong_row", "wrong-row"), ("delay", "delay:0.10")):
+        counts = {"budget": "BM-00.b", "wrong_row": [], "delay": "not measured" if self.host == REDUCED else []}
+        injections = (("wrong_row", "wrong-row"), ("delay", "delay:0.10"))
+        # The wrong row is a correctness check. The delay is a timing check, which a reduced host leaves out.
+        for name, inject in injections[:1] if self.host == REDUCED else injections:
             # A wrong-row run takes no timing options.
             options = [] if name == "wrong_row" else self.short()
             for number in range(1, INJECTIONS + 1):
@@ -340,6 +349,11 @@ class Accept:
     def accept(self, host=None, facts=None):
         """Run everything and return the status. A dry run can never return `match`."""
         self.seen = set(self.run_folders())
+        self.host = host
+        scope = {}
+        if host == REDUCED:  # said in every result, so that it is never read as a pass on H1
+            scope = {"host": REDUCED, "scope": "correctness-only", "not_measured": NOT_MEASURED}
+            self.summary.update(scope)
         status, problem, started = "match", None, False
         try:
             against = self.preflight(host, facts)
@@ -349,6 +363,8 @@ class Accept:
             if facts:
                 shutil.copyfile(facts, self.stage / "host-facts.txt")
             for step in self.STEPS:
+                if scope and step is Accept.bm00a:
+                    continue
                 entry = {"step": step.__name__, "done": False}
                 self.summary["steps"].append(entry)
                 step(self)
@@ -373,7 +389,7 @@ class Accept:
         seal(folder)
         if problem:
             print(f"accept: {problem}", file=sys.stderr)
-        print(json.dumps({"tool": TOOL, "status": status, "evidence": not self.dry, "results": str(folder)}), flush=True)
+        print(json.dumps({"tool": TOOL, "status": status, "evidence": not self.dry, "results": str(folder), **scope}), flush=True)
         return status
 
 
@@ -381,7 +397,7 @@ def main(arguments, kind=Accept):
     parser = argparse.ArgumentParser(prog="ci/run accept", allow_abbrev=False)
     parser.add_argument("step", choices=[kind.STEP])
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--host")
+    mode.add_argument("--host", help="H1, or H1-reduced for the correctness checks on a smaller host")
     mode.add_argument("--dry-run", action="store_true")
     parser.add_argument("--host-facts", type=Path)
     options = parser.parse_args(arguments)

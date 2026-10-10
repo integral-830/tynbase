@@ -88,9 +88,13 @@ class S001(Accept):
         against = super().preflight(host, facts)
         reason = self.second_server()
         self.beside = not reason
-        if reason and self.dry:
-            self.summary["would_refuse"].append(reason)
-        return [*against, reason] if reason and not self.dry else against
+        reasons = [reason] if reason else []
+        if host != "H1":  # the shared preflight also lets a reduced host start, for S000 only
+            reasons.append("S001 has no reduced mode: --host must be H1")
+        if self.dry:
+            self.summary["would_refuse"] += reasons
+            return against
+        return against + reasons
 
     def second_server(self):
         """Why the server on the second port cannot be the other side, or nothing."""

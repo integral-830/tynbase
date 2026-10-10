@@ -217,6 +217,27 @@ class Rehearsal(unittest.TestCase):
         status, run, hosts, _ = self.run_accept(mark)
         self.assertEqual((status, self.ran(hosts, "cargo")), ("usage", 0), run.summary)
 
+    def reduced(self, hosts):
+        facts = hosts.root / "facts.txt"
+        facts.write_text(f"{accept.REDUCED_MARK}\n" + facts.read_text())
+
+    def test_a_reduced_host_runs_no_timing_check_and_says_so(self):
+        status, run, hosts, root = self.run_accept(self.reduced, host="H1-reduced")
+        self.assertEqual(status, "match", run.summary)
+        self.assertEqual([self.ran(hosts, t) for t in ("fixture-load", "delay:0.10", "wrong-row", "--host H1 ")],
+                         [1, 0, 10, 0])
+        self.assertEqual(self.ran(hosts, "--host H1-reduced "), 11)
+        self.assertEqual([s["step"] for s in run.summary["steps"] if s["step"] == "bm00a"], [])
+        self.assertEqual((run.summary["host"], run.summary["scope"]), ("H1-reduced", "correctness-only"))
+        self.assertEqual(run.summary["not_measured"], accept.NOT_MEASURED)
+        results = root / "tests" / "results" / "S000" / run.attempt
+        self.assertEqual(json.loads((results / "bm00b.json").read_text())["delay"], "not measured")
+
+    def test_a_reduced_host_cannot_be_called_h1_and_h1_cannot_skip_timing_unmarked(self):
+        for change, host in ((self.reduced, "H1"), (lambda hosts: None, "H1-reduced")):
+            status, run, hosts, _ = self.run_accept(change, host=host)
+            self.assertEqual((status, self.ran(hosts, "cargo")), ("usage", 0), run.summary)
+
     def test_a_dry_run_records_what_a_real_run_would_refuse(self):
         _, run, _, _ = self.run_accept(lambda h: h.measured.update(on_pool=False), dry=True, host="H1")
         self.assertEqual(run.summary["would_refuse"], ["the server's data is not on the dataset tyn/stock"])

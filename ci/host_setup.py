@@ -66,7 +66,10 @@ def parse(arguments):
     server.add_argument("--listen", required=True, type=address)
     server.add_argument("--load", required=True, type=address)
     # A small spare disk is enough to try the setup. Every other disk check stays.
-    server.add_argument("--rehearsal", action="store_true")
+    size = server.add_mutually_exclusive_group()
+    size.add_argument("--rehearsal", action="store_true")
+    # A host smaller than H1, for the correctness checks only. The facts say so.
+    size.add_argument("--reduced", action="store_true")
     beside = roles.add_parser("beside")
     beside.add_argument("--listen", required=True, type=address)
     beside.add_argument("--load", required=True, type=address)
@@ -163,7 +166,8 @@ def setup(options, run=system, check=device.check, fetch=install_pins.fetch, mou
     if have.split("-")[0] != zfs["version"]:
         raise device.Refused(f"the loaded ZFS module is {have}, not {zfs['version']}")
 
-    floor = device.REHEARSAL_BYTES if options.rehearsal else device.MIN_BYTES
+    floor = (device.REHEARSAL_BYTES if options.rehearsal else
+             device.REDUCED_BYTES if options.reduced else device.MIN_BYTES)
     check(options.disk, min_bytes=floor)  # right before the only destructive command
     # No -f: zpool itself also refuses a disk that it sees in use.
     run(["zpool", "create", "-o", "autotrim=off", "-O", "mountpoint=none", POOL, f"/dev/disk/by-id/{options.disk}"])
@@ -182,6 +186,8 @@ def setup(options, run=system, check=device.check, fetch=install_pins.fetch, mou
     with open(facts, "w", encoding="utf-8") as out:
         if options.rehearsal:
             out.write(f"{device.REHEARSAL_MARK}: set up with a small disk, never evidence\n")
+        if options.reduced:
+            out.write(f"{device.REDUCED_MARK}: smaller than H1, correctness checks only, no timing\n")
         for cmd in FACTS:
             out.write(f"$ {' '.join(cmd)}\n")
             out.flush()
