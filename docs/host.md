@@ -109,4 +109,4 @@ Results are in `tests/results/S001/<attempt>/` and `bench/results/S001/<run id>/
 
 ## Not yet tried on real hosts
 
-The setup ran on two small AWS hosts on 2026-12-27: the kernel install, the ZFS build, the pool, the logins and the S000 dry run. Nothing was measured. The large measurement hosts, `ci/host_setup.py beside`, the pinning of the servers, the check of their cores and the S001 run remain untried.
+The setup has run on two small AWS hosts: the kernel install, the ZFS build, the pool, the logins and the S000 dry run. Nothing was measured. The large measurement hosts, `ci/host_setup.py beside`, the pinning of the servers, the check of their cores and the S001 run remain untried.
