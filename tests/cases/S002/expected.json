@@ -1,0 +1,236 @@
+{
+  "format": "tyn-seed-expected/1",
+  "step": "S002",
+  "basis": "Written from the S002 step card and the architecture, before any S002 output. State is prep. Never made from the output of a run.",
+  "rules": [
+    "Input is the 1 GiB orders fixture, fixtures/orders/generate.py --full.",
+    "Every case must pass. A case that cannot be run is not passed.",
+    "A published seed is never changed. Every check that starts PostgreSQL uses a scratch copy.",
+    "Expected values are checked independently: pg_settings, the catalogs, pg_controldata, ZFS properties and SQL. The builder's own report is not evidence."
+  ],
+  "fixture": {
+    "seed": 20260926,
+    "rows": 6160384,
+    "checksum": "d6ee9b4bdfabe4be6eb3a80b7eff805fbd16f877d8cad0b0efabe3565be0772c",
+    "checksum_definition": "CHECKSUM in fixtures/orders/generate.py. The value was computed from the row rule in that file, without a database."
+  },
+  "cases": [
+    {
+      "id": "dataset_block_size",
+      "from": "instruction 1",
+      "expected": [
+        "recordsize of the seed dataset is 16K, set before the first file was written",
+        "the block size of the orders table file is 16384 bytes"
+      ]
+    },
+    {
+      "id": "cluster_settings",
+      "from": "instruction 2",
+      "expected": {
+        "server_version": "18.7",
+        "wal_level": "logical",
+        "max_prepared_transactions": "0",
+        "max_replication_slots": "2",
+        "restart_after_crash": "off",
+        "log_connections": "authorization",
+        "wal_init_zero": "off",
+        "wal_recycle": "off",
+        "logical_decoding_work_mem": "64MB",
+        "data_checksums": "on",
+        "full_page_writes": "on"
+      }
+    },
+    {
+      "id": "table_loaded_frozen_full_identity",
+      "from": "instruction 3",
+      "expected": [
+        "row count and checksum of public.orders equal the fixture block",
+        "every page of every table is all-frozen, and every table has been analyzed",
+        "relreplident of public.orders is f (REPLICA IDENTITY FULL)"
+      ]
+    },
+    {
+      "id": "unfrozen_page_refused",
+      "from": "instruction 3: Refuse a seed with pages that are not frozen",
+      "inject": "one table page is not all-frozen when the build checks it",
+      "expected": [
+        "the build exits nonzero",
+        "no manifest is written and no snapshot is published"
+      ]
+    },
+    {
+      "id": "publication",
+      "from": "instruction 4 and ARCHITECTURE content rule",
+      "expected": [
+        "publication tyn_all exists",
+        "puballtables is false",
+        "the published tables are exactly the tables outside tyn_scratch, which for this fixture is public.orders",
+        "publish_generated_columns is stored",
+        "publish_via_partition_root is false"
+      ]
+    },
+    {
+      "id": "revoked_rights",
+      "from": "instruction 4 and SECURITY worker privileges",
+      "expected": [
+        "PUBLIC has no EXECUTE on pg_logical_emit_message, both the text and the bytea form",
+        "as tyn_agent, a call of either form fails with SQLSTATE 42501",
+        "PUBLIC has no EXECUTE on any function that creates a large object",
+        "PUBLIC and tyn_agent have no CONNECT on any database other than the fixture database, including postgres, template0 and template1",
+        "tyn_agent has no CREATE on schema public or on the database"
+      ]
+    },
+    {
+      "id": "roles_and_server_contents",
+      "from": "SECURITY worker privileges, set in the seed",
+      "expected": [
+        "tyn_owner owns all tables and cannot log in",
+        "tyn_agent has SELECT, INSERT, UPDATE and DELETE on public.orders, is not superuser and has a connection limit of 50",
+        "tyn_control is superuser, and it can connect only over the local socket with peer authentication",
+        "schema tyn_scratch exists",
+        "tyn_agent is not a member of pg_read_server_files, pg_write_server_files, pg_execute_server_program, pg_create_subscription or pg_signal_backend",
+        "there is no untrusted language other than internal and c, no dblink, no foreign data wrapper and no pg_cron",
+        "every database has encoding UTF8"
+      ]
+    },
+    {
+      "id": "evidence_slot_and_start_position",
+      "from": "instruction 5, correctness Expected, demonstration",
+      "expected": [
+        "on a scratch copy, slot tyn_ev exists, is logical, uses plugin pgoutput and belongs to the fixture database",
+        "its confirmed_flush_lsn equals start_position (C0) in the manifest",
+        "C0 is not 0/0",
+        "reading the slot by peek, before any write, returns no row change"
+      ]
+    },
+    {
+      "id": "clean_stop",
+      "from": "instruction 6",
+      "expected": [
+        "pg_controldata reports the cluster state as shut down, not in production and not shut down in recovery"
+      ]
+    },
+    {
+      "id": "manifest_content",
+      "from": "instruction 6, correctness Expected, DATA_STRUCTURES seed manifest",
+      "expected": [
+        "the manifest is JSON with format tyn-seed/1",
+        "every field marked not null in the seed manifest table is present and not null",
+        "slot_name is tyn_ev, start_position is the C0 of the slot, publication_digest is present",
+        "the table entry for public.orders has identity full and key column id, so identity is {public.orders: full}",
+        "capture kind is log",
+        "there is exactly one snapshot name, it is the exact ZFS name of the existing snapshot, and dataset is the exact ZFS name of the dataset",
+        "system_identifier equals the value from pg_controldata",
+        "pg_version is 18.7",
+        "catalog_digest, role_digest, config_digest, publication_digest, pg_build_digest and manifest_digest are SHA-256",
+        "seed_id, tenant_id and project_id are UUIDs, seed_id is version 7, and created_at is UTC with microseconds"
+      ]
+    },
+    {
+      "id": "one_read_only_snapshot",
+      "from": "instruction 7, INV-09",
+      "expected": [
+        "the dataset has exactly one snapshot",
+        "the dataset has readonly=on, and a write to the dataset or the snapshot fails"
+      ]
+    },
+    {
+      "id": "one_changed_byte",
+      "from": "performance section: A manifest with one changed byte fails verification",
+      "inject": "for every byte offset of the manifest file in turn, change that byte alone in a copy",
+      "expected": [
+        "the unchanged manifest verifies",
+        "every changed copy fails verification, including changes to white space, to the last byte and to manifest_digest"
+      ]
+    },
+    {
+      "id": "scratch_copy_equals_stock",
+      "from": "demonstration",
+      "expected": [
+        "PostgreSQL starts on a scratch copy of the snapshot",
+        "row count and checksum of public.orders equal the fixture block, and equal the same query on a stock PostgreSQL 18.7 loaded with the fixture"
+      ]
+    },
+    {
+      "id": "k01_by_hand",
+      "from": "end to end: run K01 by hand and compare with the oracle",
+      "inject": "run fixtures/kcases/k01.sql once on a scratch copy",
+      "expected": [
+        "final difference from the fixture is order 7 only, status int4:0 to int4:1, as in fixtures/kcases/k01.json",
+        "a peek from C0 shows one committed transaction with one UPDATE on public.orders for id 7, with the full old row"
+      ]
+    },
+    {
+      "id": "seed_unchanged_after_use",
+      "from": "INV-09",
+      "inject": "start a scratch copy, write to it, stop it and destroy it",
+      "expected": [
+        "the manifest file is byte for byte unchanged and still verifies",
+        "a second scratch copy has the fixture checksum and the slot at C0"
+      ]
+    },
+    {
+      "id": "stock_regression_suite",
+      "from": "INV-01: SQL results, locks and constraints equal stock PostgreSQL 18.7, checked by the stock regression suite on a worker at S002",
+      "expected": [
+        "the PostgreSQL 18.7 regression suite passes on a worker with the seed settings",
+        "the one stated difference: a trial server stops after a crash and does not restart by itself"
+      ]
+    },
+    {
+      "id": "stopped_after_slot_before_shutdown",
+      "from": "failure to inject",
+      "injected_failure": true,
+      "inject": "stop the build after slot tyn_ev is created and before the cluster is shut down",
+      "expected": [
+        "the build does not report success",
+        "no manifest is written, neither complete nor partial",
+        "no snapshot is published",
+        "the seed is unusable: anything that reads or verifies it as a seed refuses it"
+      ]
+    }
+  ],
+  "earlier_cases": {
+    "from": "Cases run for the first time: none. Earlier cases still run. K01 to K20 through the oracle. BM-01.c",
+    "command": "python tools/oracle/check.py all",
+    "records": "fixtures/kcases, unchanged",
+    "expected": {"exit_code": 0, "status": "match", "oracle_cases_correct": 20, "false_passes": 0}
+  },
+  "not_cases": "Budgets (BM-12.b, BM-01.c timing) and the losing case (S026) are not expected results of this file.",
+  "open": [
+    {
+      "id": "signed_manifest",
+      "blocks_pass": true,
+      "quotes": [
+        "S002 card, observable result: 'and a signed manifest that names the exact log position where every branch begins'",
+        "DATA_STRUCTURES seed manifest: '| `manifest_digest` | digest | no | Over all fields above |', and no signature field, signer or key is listed",
+        "S002 card, instruction 6: 'Write the manifest with C0, system identifier, version, configuration digest and catalog digest.'"
+      ],
+      "expected": "The card says signed. A digest alone is not a signature, because anyone who changes the file can compute it again. The observable result is not shown until the manifest has a signature that fails on any change, or the owner of the card decides that signed means manifest_digest and changes the text."
+    },
+    {
+      "id": "digest_inputs",
+      "quote": "'Over all fields above' and 'Compared at start and seal'. The byte encoding of manifest_digest and the inputs of the catalog, role, config, publication and build digests are not defined, so no literal digest is expected here."
+    },
+    {
+      "id": "bytes_outside_the_digest",
+      "quote": "Card: 'A manifest with one changed byte fails verification.' DATA_STRUCTURES: 'Over all fields above'. A digest over parsed fields would accept a changed space. The card wording is used."
+    },
+    {
+      "id": "identity_key",
+      "quote": "Card: 'Manifest with slot `tyn_ev`, a nonzero C0, `identity: {public.orders: full}` and one snapshot name.' DATA_STRUCTURES has no identity field, only identity inside each entry of `tables`. The table form is used."
+    },
+    {
+      "id": "read_only_it",
+      "quote": "'Snapshot the dataset once and mark it read-only.' It can mean the snapshot or the dataset. A ZFS snapshot cannot be written anyway, so the dataset is expected to be read-only too."
+    },
+    {
+      "id": "publication_sentence",
+      "quote": "'with an explicit list of covered tables `publish_generated_columns = stored` and `publish_via_partition_root = false`'. Read as a list of tables and then the two options."
+    },
+    {
+      "id": "interfaces_for_injection",
+      "quote": "The card gives only the command `tynbase seed build`. It does not say how to stop the build after the slot, how to leave a page unfrozen, what verifies a manifest or where the manifest is written."
+    }
+  ]
+}
