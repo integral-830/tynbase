@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/tyn-bench"]
+members = ["crates/tyn-bench", "crates/tyn-core"]
 
 [workspace.package]
 version = "0.0.0"
