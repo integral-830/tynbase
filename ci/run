@@ -126,10 +126,13 @@ def prep(suite, out):
     """Tests that need the pinned server. Each file gets its own new cluster."""
     suite.tests("dbtest_*.py", wrap=[*PY, "ci/with_postgres.py"])
     suite.run(*PY, "ci/with_postgres.py", "cargo", "test", "-p", "tyn-bench", "--test", "server", "--locked", "--", "--ignored")
+    suite.run(*PY, "ci/with_postgres.py", "cargo", "test", "-p", "tyn-cell", "--test", "seed", "--locked", "--", "--ignored")
     # A renamed or removed test would leave nothing to run, and cargo would still succeed.
     suite.log.flush()
     if "test smoke ... ok" not in pathlib.Path(out, "log.txt").read_text(encoding="utf-8", errors="replace"):
         raise Failed("usage", 2, "the harness server test did not run")
+    if "test a_seed_is_built ... ok" not in pathlib.Path(out, "log.txt").read_text(encoding="utf-8", errors="replace"):
+        raise Failed("usage", 2, "the seed server test did not run")
 
 
 def clean_build(suite, out):

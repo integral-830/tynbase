@@ -1,0 +1,245 @@
+//! Builds a small seed against a real PostgreSQL, with a plain folder in place of ZFS. It checks
+//! tests/cases/S002 on a small fixture only. The 1 GiB fixture, ZFS itself, the regression suite
+//! and every timing need a host, so a pass here is not a pass of the step.
+//! Run by `ci/run prep`.
+
+#![allow(clippy::expect_used, clippy::unwrap_used)] // helpers of a test
+
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use tyn_cell::seed::{Build, Fault, RECORD_SIZE, Result, Storage};
+
+struct Folder {
+    root: PathBuf,
+    published: Cell<bool>,
+}
+
+impl Storage for Folder {
+    fn dataset(&self) -> &str {
+        "test/seed"
+    }
+    fn create(&self) -> Result<PathBuf> {
+        std::fs::create_dir_all(&self.root).map_err(|e| e.to_string())?;
+        Ok(self.root.clone())
+    }
+    fn block_size(&self, _file: &Path) -> Result<u64> {
+        Ok(RECORD_SIZE)
+    }
+    fn publish(&self) -> Result<String> {
+        self.published.set(true);
+        Ok("test/seed@seed".into())
+    }
+    fn bytes(&self) -> Result<u64> {
+        Ok(1)
+    }
+}
+
+fn out(command: &mut Command) -> (bool, String) {
+    let done = command.output().expect("program runs");
+    let mut text = String::from_utf8_lossy(&done.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&done.stderr));
+    (done.status.success(), text)
+}
+
+fn build(pg_bin: &Path, root: &Path, fault: Option<Fault>) -> (Build, Folder) {
+    let generator = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/orders/generate.py"
+    );
+    let load = [
+        "python3",
+        generator,
+        "--database",
+        "tyn_seedtest",
+        "--rows",
+        "2000",
+    ];
+    let build = Build {
+        pg_bin: pg_bin.into(),
+        database: "tyn_seedtest".into(),
+        load: load.map(String::from).to_vec(),
+        tenant_id: "00000000-0000-4000-8000-000000000001".into(),
+        project_id: "00000000-0000-4000-8000-000000000002".into(),
+        manifest: root.join("manifest.json"),
+        fault,
+    };
+    (
+        build,
+        Folder {
+            root: root.join("dataset"),
+            published: Cell::new(false),
+        },
+    )
+}
+
+#[test]
+#[ignore = "needs PostgreSQL, run by ci/run prep"]
+fn a_seed_is_built() {
+    let path = std::env::var_os("PATH").expect("PATH");
+    let pg_bin = std::env::split_paths(&path)
+        .find(|d| d.join("initdb").exists())
+        .expect("initdb on PATH");
+    let root = PathBuf::from(format!("/tmp/tynseedtest-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+
+    for (name, fault) in [
+        ("unfrozen", Fault::UnfrozenPage),
+        ("stopped", Fault::StopAfterSlot),
+    ] {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (build, folder) = build(&pg_bin, &dir, Some(fault));
+        let why = build.run(&folder).unwrap_err();
+        let want = if fault == Fault::UnfrozenPage {
+            "not frozen"
+        } else {
+            "injected"
+        };
+        assert!(why.contains(want), "{why}");
+        assert!(!build.manifest.exists() && !folder.published.get());
+        assert!(
+            !folder.root.join("data/postmaster.pid").exists(),
+            "server left running"
+        );
+    }
+
+    let (build, folder) = build(&pg_bin, &root, None);
+    let manifest = build.run(&folder).expect("seed build");
+    assert!(folder.published.get());
+    assert_eq!(manifest.pg_version.split('.').next(), Some("18"));
+    let table = &manifest.tables[0];
+    assert_eq!(
+        (table.name.as_str(), table.key_columns.as_slice()),
+        ("orders", &["id".to_string()][..])
+    );
+    assert!(
+        build.run(&folder).is_err(),
+        "a published seed is never built over"
+    );
+
+    // Every check that starts PostgreSQL uses a scratch copy.
+    let data = root.join("copy");
+    assert!(
+        out(Command::new("cp")
+            .arg("-a")
+            .arg(folder.root.join("data"))
+            .arg(&data))
+        .0
+    );
+    let pg_ctl = pg_bin.join("pg_ctl");
+    let options = format!("-k {} -p 5432", root.display());
+    let mut start = Command::new(&pg_ctl);
+    start
+        .arg("-D")
+        .arg(&data)
+        .args(["-w", "-o", &options, "-l"])
+        .arg(root.join("copy.log"))
+        .arg("start");
+    assert!(start.status().unwrap().success());
+    let sql = |text: &str| {
+        let mut psql = Command::new(pg_bin.join("psql"));
+        psql.args([
+            "-XqAt",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-v",
+            "VERBOSITY=verbose",
+            "-p",
+            "5432",
+        ]);
+        psql.args(["-U", "tyn_control", "-d", "tyn_seedtest", "-h"])
+            .arg(&root)
+            .args(["-c", text]);
+        out(&mut psql)
+    };
+    let value = |text: &str| {
+        let (ok, answer) = sql(text);
+        assert!(ok, "{answer}");
+        answer.trim().to_string()
+    };
+
+    let settings = "SELECT string_agg(current_setting(n), ' ' ORDER BY o) FROM unnest(ARRAY[\
+        'wal_level','max_prepared_transactions','max_replication_slots','restart_after_crash',\
+        'log_connections','wal_init_zero','wal_recycle','logical_decoding_work_mem',\
+        'data_checksums','full_page_writes']) WITH ORDINALITY AS s(n, o)";
+    assert_eq!(
+        value(settings),
+        "logical 0 2 off authorization off off 64MB on on"
+    );
+    assert_eq!(
+        value(
+            "SELECT puballtables, pubviaroot, pubgencols FROM pg_publication WHERE pubname = 'tyn_all'"
+        ),
+        "f|f|s"
+    );
+    assert_eq!(
+        value("SELECT string_agg(schemaname || '.' || tablename, ',') FROM pg_publication_tables"),
+        "public.orders"
+    );
+    assert_eq!(
+        value("SELECT relreplident FROM pg_class WHERE oid = 'public.orders'::regclass"),
+        "f"
+    );
+    assert_eq!(
+        value(
+            "SELECT plugin, slot_type, database, confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name = 'tyn_ev'"
+        ),
+        format!(
+            "pgoutput|logical|tyn_seedtest|{}",
+            manifest.start_position.as_deref().unwrap()
+        )
+    );
+    for body in ["'x'::text", "'x'::bytea"] {
+        let (ok, answer) = sql(&format!(
+            "SET ROLE tyn_agent; SELECT pg_logical_emit_message(true, 'p', {body})"
+        ));
+        assert!(!ok && answer.contains("42501"), "{answer}");
+    }
+    let (ok, answer) = sql("SET ROLE tyn_agent; SELECT lo_create(0)");
+    assert!(!ok && answer.contains("42501"), "{answer}");
+    assert_eq!(
+        value(
+            "SELECT bool_or(has_database_privilege('tyn_agent', datname, 'CONNECT')) FILTER (WHERE datname <> 'tyn_seedtest') FROM pg_database"
+        ),
+        "f"
+    );
+    assert_eq!(
+        value(
+            "SELECT has_schema_privilege('tyn_agent', 'public', 'CREATE'), has_database_privilege('tyn_agent', current_database(), 'CREATE')"
+        ),
+        "f|f"
+    );
+    assert_eq!(
+        value(
+            "SELECT tableowner, has_table_privilege('tyn_agent', 'public.orders', 'SELECT,INSERT,UPDATE,DELETE') FROM pg_tables WHERE tablename = 'orders'"
+        ),
+        "tyn_owner|t"
+    );
+    assert_eq!(
+        value(
+            "SELECT rolsuper, rolconnlimit, rolcanlogin FROM pg_roles WHERE rolname = 'tyn_agent'"
+        ),
+        "f|50|f"
+    );
+
+    let peek = "SELECT count(*) FILTER (WHERE get_byte(data, 0) = ascii('U')), \
+        count(*) FILTER (WHERE get_byte(data, 0) = ascii('B')) \
+        FROM pg_logical_slot_peek_binary_changes('tyn_ev', NULL, NULL, \
+        'proto_version', '4', 'publication_names', 'tyn_all')";
+    assert_eq!(value(peek), "0|0");
+    value(include_str!("../../../fixtures/kcases/k01.sql"));
+    assert_eq!(value(peek), "1|1");
+
+    let mut stop = Command::new(&pg_ctl);
+    assert!(
+        stop.arg("-D")
+            .arg(&data)
+            .args(["-w", "-m", "fast", "stop"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
