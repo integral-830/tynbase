@@ -1,7 +1,7 @@
 -- Input of role_digest. Login, password and expiry of the agent role are left out,
 -- because start and fence change them.
 SELECT line FROM (
-  SELECT format('role %s %s %s %s %s %s %s', rolname, rolsuper, rolcreatedb, rolcreaterole,
+  SELECT format('role %s %s %s %s %s %s %s %s', rolname, rolsuper, rolcreatedb, rolcreaterole,
                 rolreplication, rolbypassrls, rolconnlimit,
                 CASE WHEN rolname <> 'tyn_agent' THEN rolcanlogin END) AS line
     FROM pg_roles WHERE rolname NOT LIKE 'pg\_%'
