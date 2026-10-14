@@ -8,3 +8,5 @@ WHERE c.relkind IN ('r', 'm') AND n.nspname NOT IN ('pg_catalog', 'information_s
   AND part.rel IS NOT NULL
   AND v.all_frozen < pg_relation_size(part.rel) / current_setting('block_size')::int;
 DROP EXTENSION pg_visibility;
+-- Creating and dropping it wrote to the catalogs.
+VACUUM (FREEZE);

@@ -246,6 +246,14 @@ impl Build {
                 .env("PATH", path_with(&self.pg_bin)),
         )?;
 
+        // ALTER SYSTEM would override the seed settings where config_digest does not look.
+        let auto = read(&data.join("postgresql.auto.conf"))?;
+        if String::from_utf8_lossy(&auto)
+            .lines()
+            .any(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+        {
+            return Err("the load left settings in postgresql.auto.conf".into());
+        }
         let sql = |text: &str| self.sql(&scratch.0, text);
         sql(include_str!("../../../sql/seed/setup.sql"))?;
         if self.fault == Some(Fault::UnfrozenPage) {
@@ -417,6 +425,7 @@ fn tables(json: &str) -> Result<Vec<Table>> {
                 .flatten()
                 .filter_map(text)
                 .collect();
+            let keys_missing = keys.is_empty();
             Ok(Table {
                 schema: text(&row["schema"]).ok_or("table without schema")?,
                 name: text(&row["name"]).ok_or("table without name")?,
@@ -427,7 +436,11 @@ fn tables(json: &str) -> Result<Vec<Table>> {
                 eligible: !keys.is_empty(),
                 reason: keys.is_empty().then(|| "no primary key".into()),
                 key_columns: keys,
-                identity: Identity::Full,
+                identity: if keys_missing {
+                    Identity::FullNoKey
+                } else {
+                    Identity::Full
+                },
                 partition_root: text(&row["partition_root"]),
                 widest_row_bytes: row["widest_row_bytes"]
                     .as_u64()
@@ -483,11 +496,12 @@ fn append(path: &Path, text: &str) -> Result<()> {
 
 /// Writes the whole file or nothing, and never replaces one.
 fn publish_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    // A name of its own, or two builds could mix their bytes.
     let mut partial = path.as_os_str().to_owned();
-    partial.push(".partial");
+    partial.push(format!(".{}.partial", hex(&random::<8>()?)));
     let partial = PathBuf::from(partial);
     let fail = |e: std::io::Error| format!("{}: {e}", path.display());
-    let written = std::fs::File::create(&partial)
+    let written = std::fs::File::create_new(&partial)
         .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
         // A hard link fails when the target exists. A rename would replace it.
         .and_then(|()| std::fs::hard_link(&partial, path));

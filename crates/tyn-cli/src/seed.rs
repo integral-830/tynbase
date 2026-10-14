@@ -1,7 +1,7 @@
 //! `tynbase seed build`. Exit 2 is a wrong call, exit 4 a build that did not finish
 //! (docs/testing.md).
 
-use tyn_cell::seed::{Build, Storage, Zfs};
+use tyn_cell::seed::{Build, Zfs};
 
 pub const USAGE: &str = "usage: tynbase seed build --pg-bin <folder> --dataset <pool/name> \
 --database <name> --tenant <uuid> --project <uuid> --manifest <file> [--sudo] -- <load command>...";
@@ -12,7 +12,7 @@ pub fn build(args: &[&str]) -> Result<String, (u8, String)> {
     Ok(format!(
         "seed {} snapshot {} start {}",
         manifest.seed_id,
-        storage.dataset(),
+        manifest.snapshot,
         manifest.start_position.unwrap_or_default()
     ))
 }

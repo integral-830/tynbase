@@ -4,7 +4,7 @@ SELECT json_agg(t ORDER BY t.schema, t.name) FROM (
          ARRAY(SELECT a.attname FROM pg_index i
                CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(num, ord)
                JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.num
-               WHERE i.indrelid = c.oid AND i.indisprimary ORDER BY k.ord) AS key_columns,
+               WHERE i.indrelid = c.oid AND i.indisprimary AND k.ord <= i.indnkeyatts ORDER BY k.ord) AS key_columns,
          (SELECT p.oid::regclass::text FROM pg_class p
           WHERE c.relispartition AND p.oid = pg_partition_root(c.oid)) AS partition_root,
          coalesce((xpath('/row/w/text()', query_to_xml(format(

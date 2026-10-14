@@ -19,6 +19,11 @@ Digests in the manifest are SHA-256 of:
 | `config_digest` | bytes of `postgresql.conf`, `pg_hba.conf`, `pg_ident.conf`, in that order |
 | `pg_build_digest` | the `postgres` program file |
 
+The build refuses what would let the agent act as someone else or change settings unseen: a
+`SECURITY DEFINER` function with a superuser owner or no fixed `search_path`, an untrusted language,
+`dblink`, `pg_cron`, a foreign data wrapper, and settings left in `postgresql.auto.conf`. Objects in
+`tyn_scratch` are not part of the digests.
+
 The only login in the seed is `tyn_control`, over the local socket with peer authentication.
 `tyn_agent` gets `LOGIN` when a branch starts.
 

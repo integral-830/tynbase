@@ -12,6 +12,19 @@ BEGIN
   IF EXISTS (SELECT 1 FROM pg_class WHERE relpersistence = 'u') THEN
     RAISE EXCEPTION 'unlogged relations are not supported: their changes are not in the log';
   END IF;
+  -- A definer function runs with its owner's rights, and PUBLIC may execute it by default.
+  IF EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+             JOIN pg_roles o ON o.oid = p.proowner
+             WHERE p.prosecdef AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+               AND (o.rolsuper OR NOT EXISTS (
+                    SELECT 1 FROM unnest(p.proconfig) AS s WHERE s LIKE 'search_path=%'))) THEN
+    RAISE EXCEPTION 'a SECURITY DEFINER function has a superuser owner or no fixed search_path';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_extension WHERE extname IN ('dblink', 'pg_cron'))
+     OR EXISTS (SELECT 1 FROM pg_foreign_data_wrapper)
+     OR EXISTS (SELECT 1 FROM pg_language WHERE NOT lanpltrusted AND lanname NOT IN ('internal', 'c')) THEN
+    RAISE EXCEPTION 'untrusted languages, dblink, foreign data wrappers and pg_cron are not allowed';
+  END IF;
   FOR t IN SELECT c.oid::regclass AS rel, c.relkind, n.nspname
            FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
            WHERE c.relkind IN ('r', 'p')
