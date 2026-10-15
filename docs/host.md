@@ -1,9 +1,9 @@
-# Measurement hosts for S000
+# Measurement hosts for S000–S002
 
 Two hosts in one zone, both Ubuntu 24.04 amd64 with a private network between them:
 
 - the **measured host** (H1) runs PostgreSQL on a ZFS pool on its data disk;
-- the **load host** runs every client: `ci/run accept`, the checker and the timing harness.
+- the **load host** has at least four vCPUs for S001 and runs `ci/run accept`, the checker and the timing harness.
 
 Load therefore always comes from the other host. `ci/run accept` refuses to start unless the server sees the client on a network address other than its own, so a socket or a loopback connection is refused.
 
@@ -37,6 +37,8 @@ If the server setup fails after the pool was made, or the measured host is reboo
 
 The server listens on the private address only. Every login needs a password, with one exception: the two case roles `tyn_writer` and `tyn_other`, which may only read and write the test table, from the load host, into databases named `tyn_oracle_*`.
 
+Allow inbound private TCP 5432 from the load host security group. For S001 also allow private TCP 5433 from the same group. Keep both database ports closed to public traffic.
+
 The password is made during setup and kept in `/etc/tyn/pgpassword`, readable by root only. Pass it to the load host without showing it, from the operator's machine:
 
 ```sh
@@ -56,13 +58,23 @@ export PGHOST=<measured address> PGPORT=5432 PGUSER=postgres PGDATABASE=postgres
 export PGPASSWORD="$(cat ~/.tyn-pgpassword)"
 export PATH="$PWD/target/pins/python/bin:$PATH"
 nohup python3 ci/run accept S000 --host H1 --host-facts ../host-facts.txt > ../accept.log 2>&1 &
+echo "$!" > ../accept.pid
 ```
 
 Keep the facts file and the log outside the tree, or the tree is not clean. The run refuses another kernel or ZFS version, any other login without a password, and a case role with rights on the server.
 
+To stop an active run, send `kill -TERM "$(cat ../accept.pid)"`. The recorded PID runs the acceptance script and its handler publishes the unfinished result.
+
 It runs, in this order: 30 loads of 1 GiB, the write audit of every case script, K01 to K20 through the checker, the damaged K02, a server killed during a case, a truncated export, BM-00.a, BM-00.b and the removal of the fixture database. BM-01.c is counted from the case runs. It stops at the first wrong verdict. An open result (`inconclusive`) does not stop it. The killed server and the truncated export use a throwaway server on the load host.
 
 Results are in `tests/results/S000/<attempt>/`, `bench/results/S000/<run id>/` and, for the paired runs with their run records, `bench/results/S001/<run id>/`, each folder with `SHA256SUMS`. Copy them off the host and check them with `sha256sum -c SHA256SUMS`. Keep failed attempts. Undo ends by deleting both checkouts, after the copy is checked.
+
+### S000 checks outside the runner
+
+1. **Noisy host.** In a separate run during observed contention, load a fresh full fixture into a separate scratch database and run full BM-00.a with profile P0 and 10 A/A pairs from the load host. Record host load during each pair and keep the harness `run.json` and raw samples at the returned run path. Save the host observations, run ID and verdict in `tests/results/S000/<attempt>/noisy-host/`. Verify `inconclusive` when the noise leaves the result unresolved. Keep this run separate from acceptance calibration and record the check as pending if you cannot observe the losing case.
+2. **End-to-end K01.** On the isolated H1 pair use a fresh scratch database. Start a monotonic timer before `python3 fixtures/orders/generate.py --full --database tyn_s000_e2e`. Check the loaded row count and checksum, then execute `psql -X -v ON_ERROR_STOP=1 -d tyn_s000_e2e -f fixtures/kcases/k01.sql` and record its successful single-row update. From a new session verify order 7 is 1 and that the full table still has the original count and checksum when you read order 7 with its original status 0 in the fixture's `CHECKSUM` query. Compare those facts with `fixtures/kcases/k01.json`, print the verdict, then stop the timer. Use the same database throughout. Save the commands, fixture parameters, observations, observed verdict and elapsed time in `tests/results/S000/<attempt>/end-to-end/`, then drop the scratch database.
+
+Use a fresh attempt directory for these manual checks and include the build SHA, host facts, configuration, run references and `SHA256SUMS` in the exported evidence.
 
 ## Reduced host, correctness only
 
@@ -100,7 +112,15 @@ Same hosts, setup, `export` lines and clean tree as the acceptance run above, af
 # measured host
 sudo python3 ci/host_setup.py beside --listen <measured address> --load <load address>
 # load host
+pg_isready -q -t 5 -h "$PGHOST" -p 5432
+pg_isready -q -t 5 -h "$PGHOST" -p 5433
+```
+
+Start acceptance only after both probes succeed from the load host on the measured host's private address.
+
+```sh
 nohup python3 ci/run accept S001 --host H1 --host-facts ../host-facts.txt > ../accept-s001.log 2>&1 &
+echo "$!" > ../accept-s001.pid
 ```
 
 It runs, in this order: one load of 1 GiB, K01 to K20 through the checker (BM-01.c), three groups of 10 A/A pairs, 30 side-by-side pairs, BM-00.b, one paired run that is killed on purpose, the check of the record writing time and the removal of the fixture databases.
@@ -111,11 +131,22 @@ It runs, in this order: one load of 1 GiB, K01 to K20 through the checker (BM-01
 - Writing the run record must add under 1 ms per run. The digest of the raw samples is timed apart and not counted.
 - The killed run is one run beyond those judged. It is never replaced and is listed under `runs`.
 
-The run does not freeze `RB-0`.
+After S001 passes on H1, freeze `RB-0` once under `bench/baselines/rb-0/` with two reviewer approvals. Record the exact build, stock PostgreSQL 18.7 settings and filesystem, host facts and noise limits, fixture and configuration digests, run IDs, `accept.json`, `calibration.json` and checksummed references to the raw samples. Keep the accepted evidence available and retain the frozen record as the reference for later comparisons.
 
 Results are in `tests/results/S001/<attempt>/` and `bench/results/S001/<run id>/`; the wrong-row runs stay in `bench/results/S000/`. `accept.json` lists every timed run under `runs`, and `calibration.json` holds the intervals. Never delete a run folder.
 
 `--dry-run` in place of `--host H1` works as for S000. S001 has no reduced mode: `--host H1-reduced` is refused.
+
+## S002: seed datasets
+
+The pool root has `mountpoint=none`. On the measured host create a dedicated mounted parent once, then pass a fresh child such as `tyn/seeds/s002-run1` to the [seed builder](seed.md) as `--dataset`.
+
+```sh
+sudo zfs create -o mountpoint=/mnt/tyn-seeds tyn/seeds
+sudo zfs list -H -o mountpoint,mounted tyn/seeds
+```
+
+Confirm `/mnt/tyn-seeds` and `yes` before building. The builder checks the child has an absolute mounted directory before changing ownership or running `initdb`.
 
 ## Not yet tried on real hosts
 

@@ -9,6 +9,7 @@ import tempfile
 import time
 import tomllib
 import unittest
+from unittest import mock
 
 CI = pathlib.Path(__file__).resolve().parent
 loader = importlib.machinery.SourceFileLoader("ci_run", str(CI / "run"))
@@ -44,6 +45,17 @@ class Runner(unittest.TestCase):
     def test_empty_suite_cannot_pass(self):
         with self.assertRaises(ci_run.Failed):
             self.suite().tests("no_such_test_*.py")
+
+    def test_accept_replaces_the_runner_process(self):
+        for step, script in (("S000", "accept.py"), ("S001", "accept_s001.py")):
+            with self.subTest(step=step):
+                args = [step, "--host", "H1", "--host-facts", "facts.txt"]
+                with (mock.patch.object(sys, "argv", ["ci/run", "accept", *args]),
+                      mock.patch.object(ci_run.os, "execv", side_effect=SystemExit(4)) as replace,
+                      mock.patch.object(ci_run.subprocess, "call", return_value=4)):
+                    with self.assertRaisesRegex(SystemExit, "4"):
+                        ci_run.main()
+                replace.assert_called_once_with(sys.executable, [*ci_run.PY, str(CI / script), *args])
 
     def unit(self, body, name="test_x.py"):
         with tempfile.TemporaryDirectory() as tmp:
