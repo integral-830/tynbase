@@ -100,9 +100,11 @@ class Setup(Fake):
     ARGS = ["server", "--disk", NAME, "--listen", "10.0.0.1", "--load", "10.0.0.2"]
     PINS = tomllib.loads((host_setup.ROOT / "versions.toml").read_text())
 
-    def setup_with(self, arguments=ARGS, user=None, release=None, module=None, check=None):
+    def setup_with(self, arguments=ARGS, user=None, release=None, module=None, check=None, unified=True):
         self.ran, self.inputs, self.fetched = [], [], []
         (self.tmp / "zfs-version").write_text((module or self.PINS["zfs"]["version"] + "-1") + "\n")
+        if unified:
+            (self.tmp / "cgroup.controllers").touch()
 
         def run(cmd, **options):
             self.ran.append(cmd)
@@ -118,7 +120,7 @@ class Setup(Fake):
             host_setup.setup(host_setup.parse(arguments), run=run, check=check or self.check, fetch=fetch,
                              mount=self.tmp / "mnt", facts=self.tmp / "facts.txt", etc=self.tmp / "etc",
                              cache=self.tmp / "cache", release=release or self.PINS["kernel"]["release"],
-                             loaded=self.tmp / "zfs-version", user=user)
+                             loaded=self.tmp / "zfs-version", user=user, cgroups=self.tmp)
         return said.getvalue()
 
     def destructive(self):
@@ -157,9 +159,44 @@ class Setup(Fake):
         self.setup_with(arguments)
         data = self.tmp / "mnt" / "pg2"
         self.assertEqual(self.destructive(), [])
+        self.assertEqual(self.ran[0], ["systemctl", "is-active", "--quiet", "tyn-pg-5432.service"])
         self.assertIn("port = 5433\n", (data / "postgresql.conf").read_text())
         self.assertEqual((data / "pg_hba.conf").read_text(), (self.tmp / "mnt" / "pg" / "pg_hba.conf").read_text())
         self.assertIn(f"ALTER ROLE postgres PASSWORD '{secret}';\n", self.inputs)
+
+    def test_clusters_start_in_separate_cpu_accounted_services(self):
+        beside = ["beside", "--listen", "10.0.0.1", "--load", "10.0.0.2"]
+        for arguments, port, folder in ((self.ARGS, 5432, "pg"), (beside, 5433, "pg2")):
+            with self.subTest(port=port):
+                self.setup_with(arguments)
+                unit = f"tyn-pg-{port}.service"
+                path = self.tmp / "etc" / "systemd" / "system" / unit
+                self.assertTrue(path.is_file(), unit)
+                config = path.read_text().splitlines()
+                data = self.tmp / "mnt" / folder
+                control = f"{host_setup.BIN}/pg_ctl -D {data}"
+                for line in (f"AssertPathIsMountPoint={data.parent}", "Type=forking", "User=postgres",
+                             "Group=postgres", "CPUAccounting=yes", "Restart=no",
+                             f"PIDFile={data / 'postmaster.pid'}",
+                             f"ExecStart={control} -l {data / 'server.log'} -w start",
+                             f"ExecStop={control} -w -m fast stop", f"ExecReload={control} reload"):
+                    self.assertIn(line, config)
+                self.assertLess(self.ran.index(["systemctl", "daemon-reload"]),
+                                self.ran.index(["systemctl", "start", unit]))
+                login = ["runuser", "-u", "postgres", "--", f"{host_setup.BIN}/psql", "-XqAt", "-v",
+                         "ON_ERROR_STOP=1", "-p", str(port), "-d", "postgres"]
+                self.assertLess(self.ran.index(["systemctl", "start", unit]), self.ran.index(login))
+                self.assertLess(self.ran.index(login), self.ran.index(["systemctl", "reload", unit]))
+                self.assertFalse(any(cmd[:3] == ["runuser", "-u", "postgres"] and
+                                     f"{host_setup.BIN}/pg_ctl" in cmd for cmd in self.ran))
+                self.assertNotIn("[Install]", config)
+
+    def test_missing_cgroup_v2_is_refused_before_setup(self):
+        beside = ["beside", "--listen", "10.0.0.1", "--load", "10.0.0.2"]
+        for arguments in (self.ARGS, beside):
+            with self.subTest(role=arguments[0]), self.assertRaisesRegex(device.Refused, "cgroup v2"):
+                self.setup_with(arguments, unified=False)
+            self.assertEqual(self.ran, [])
 
     def test_a_reduced_disk_needs_the_reduced_option_and_is_marked(self):
         self.disks[1]["size"] = 937_000_000_000

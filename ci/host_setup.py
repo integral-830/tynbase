@@ -31,6 +31,7 @@ POOL = "tyn"
 DATASET = f"{POOL}/stock"
 BIN = "/usr/lib/postgresql/18/bin"
 ARC_BYTES = 64 * 2**30
+PRIMARY_PORT = 5432
 SECOND_PORT = 5433
 # What building OpenZFS from source needs.
 BUILD = ["build-essential", "autoconf", "automake", "libtool", "gawk", "uuid-dev", "libblkid-dev", "libudev-dev",
@@ -86,9 +87,12 @@ def login_rules(load):
 
 def setup(options, run=system, check=device.check, fetch=install_pins.fetch, mount=MOUNT,
           facts=ROOT / "target" / "host-facts.txt", etc=Path("/etc"), cache=install_pins.CACHE,
-          release=None, loaded=Path("/sys/module/zfs/version"), user=os.environ.get("SUDO_USER")):
+          release=None, loaded=Path("/sys/module/zfs/version"), user=os.environ.get("SUDO_USER"),
+          cgroups=Path("/sys/fs/cgroup")):
     pins = tomllib.loads((ROOT / "versions.toml").read_text())
     release = release or platform.release()
+    if options.role in ("server", "beside") and not (cgroups / "cgroup.controllers").is_file():
+        raise device.Refused("the measured host needs cgroup v2")
 
     def apt(*packages):
         run(["apt-get", "install", "-y", "-q", "--no-install-recommends", *packages])
@@ -97,7 +101,7 @@ def setup(options, run=system, check=device.check, fetch=install_pins.fetch, mou
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
 
-    def cluster(data, secret, port=None):
+    def cluster(data, secret, port):
         """A new PostgreSQL cluster on the dataset, started, with the login rules."""
         run(["install", "-d", "-o", "postgres", "-g", "postgres", "-m", "700", str(data)])
         postgres = ["runuser", "-u", "postgres", "--"]
@@ -105,19 +109,27 @@ def setup(options, run=system, check=device.check, fetch=install_pins.fetch, mou
         rules = data / "pg_hba.conf"
         rules.write_text("local all postgres peer\n")  # only until the password is set
         with open(data / "postgresql.conf", "a", encoding="utf-8") as config:
-            config.write(f"\nlisten_addresses = '{options.listen}'\nmax_prepared_transactions = 4\n")
-            if port:
-                config.write(f"port = {port}\n")
-        control = [*postgres, f"{BIN}/pg_ctl", "-D", str(data)]
-        run([*control, "-l", str(data / "server.log"), "-w", "start"])
-        run([*postgres, f"{BIN}/psql", "-XqAt", "-v", "ON_ERROR_STOP=1", *(["-p", str(port)] if port else []),
+            config.write(f"\nlisten_addresses = '{options.listen}'\nmax_prepared_transactions = 4\nport = {port}\n")
+        unit = f"tyn-pg-{port}.service"
+        control = f"{BIN}/pg_ctl -D {data}"
+        write(etc / "systemd" / "system" / unit,
+              f"[Unit]\nDescription=TynBase measured PostgreSQL on port {port}\n"
+              f"AssertPathIsMountPoint={mount}\n\n"
+              "[Service]\nType=forking\nUser=postgres\nGroup=postgres\nCPUAccounting=yes\nRestart=no\n"
+              f"PIDFile={data / 'postmaster.pid'}\n"
+              f"ExecStart={control} -l {data / 'server.log'} -w start\n"
+              f"ExecStop={control} -w -m fast stop\nExecReload={control} reload\n")
+        run(["systemctl", "daemon-reload"])
+        run(["systemctl", "start", unit])
+        run([*postgres, f"{BIN}/psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-p", str(port),
              "-d", "postgres"], input=f"ALTER ROLE postgres PASSWORD '{secret}';\n".encode())
         rules.write_text(login_rules(options.load))
-        run([*control, "reload"])
+        run(["systemctl", "reload", unit])
 
     if options.role == "beside":
         if not (mount / "pg").is_dir():
             raise device.Refused("run `server` first")
+        run(["systemctl", "is-active", "--quiet", f"tyn-pg-{PRIMARY_PORT}.service"])
         # The same password, so the load host needs one.
         cluster(mount / "pg2", (etc / "tyn" / "pgpassword").read_text().strip(), SECOND_PORT)
         return
@@ -180,7 +192,7 @@ def setup(options, run=system, check=device.check, fetch=install_pins.fetch, mou
     keep = os.open(etc / "tyn" / "pgpassword", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(keep, "w") as out:
         out.write(secret + "\n")
-    cluster(mount / "pg", secret)
+    cluster(mount / "pg", secret, PRIMARY_PORT)
 
     facts.parent.mkdir(parents=True, exist_ok=True)
     with open(facts, "w", encoding="utf-8") as out:
