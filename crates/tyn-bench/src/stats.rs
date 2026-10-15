@@ -49,13 +49,23 @@ pub struct Metric {
 }
 
 impl Metric {
-    /// The whole interval shows one side slower than the other by more than the limit.
-    fn differs(&self) -> bool {
-        self.ratio_low > 1.0 + self.limit || self.ratio_high < 1.0 / (1.0 + self.limit)
+    fn verdict(&self) -> Status {
+        aa_verdict(self.ratio_low, self.ratio_high, self.limit)
     }
 
     fn slower_b(&self) -> bool {
         self.ratio_low > 1.0 + self.limit
+    }
+}
+
+/// A/A comparisons need both equivalence within the limit and an interval containing no change.
+pub fn aa_verdict(low: f64, high: f64, limit: f64) -> Status {
+    if low > 1.0 + limit || high < 1.0 - limit {
+        Status::Mismatch
+    } else if (1.0 - limit..=1.0).contains(&low) && (1.0..=1.0 + limit).contains(&high) {
+        Status::Match
+    } else {
+        Status::Inconclusive
     }
 }
 
@@ -96,27 +106,8 @@ fn mean(values: &[f64]) -> f64 {
     values.iter().sum::<f64>() / values.len() as f64
 }
 
-/// Interval of the mean log ratio. Below 10 pairs a t interval for the degrees of
-/// freedom at hand. From 10 to 29 pairs the value the protocol states for the
-/// first look, 2.93 standard errors. From 30 pairs on a paired bootstrap, 10,000
-/// resamples, at the level that matches 2.54 (30 pairs) or 2.43 (120 pairs).
-pub fn interval(logs: &[f64], seed: u64) -> Option<(f64, f64)> {
-    let n = logs.len();
-    if n < 2 {
-        return None;
-    }
-    if n < 30 {
-        let m = mean(logs);
-        let variance = logs.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (n - 1) as f64;
-        let critical = SMALL_T.get(n - 2).copied().unwrap_or(2.93);
-        let half = critical * (variance / n as f64).sqrt();
-        return Some((m - half, m + half));
-    }
-    let mut means = resampled_means(logs, seed);
-    means.sort_unstable_by(f64::total_cmp);
-    // One-sided tail of the normal distribution at 2.54 and 2.43, times 10,000.
-    let tail = if n < 120 { 55 } else { 75 };
-    Some((means[tail], means[means.len() - 1 - tail]))
+fn interval(logs: &[f64], seed: u64) -> Option<(f64, f64)> {
+    estimate(logs, seed).map(|(_, low, high)| (low, high))
 }
 
 /// Means of 10,000 resamples of the pairs.
@@ -136,10 +127,15 @@ fn resampled_means(values: &[f64], seed: u64) -> Vec<f64> {
 /// error of a paired bootstrap times 2.54, or 2.43 from 120 pairs.
 pub fn estimate(values: &[f64], seed: u64) -> Option<(f64, f64, f64)> {
     let n = values.len();
+    if n < 2 {
+        return None;
+    }
     let centre = mean(values);
     if n < 30 {
-        let (low, high) = interval(values, seed)?;
-        return Some((centre, low, high));
+        let squares = values.iter().map(|x| (x - centre).powi(2)).sum::<f64>();
+        let critical = SMALL_T.get(n - 2).copied().unwrap_or(2.93);
+        let half = critical * (squares / (n - 1) as f64 / n as f64).sqrt();
+        return Some((centre, centre - half, centre + half));
     }
     let means = resampled_means(values, seed);
     let middle = mean(&means);
@@ -224,8 +220,10 @@ pub fn judge(
 ) -> Judgement {
     let (watched, measured): (&[&str], &[&str]) = if beside {
         (&BESIDE_DECIDES, &BESIDE_DECIDES)
-    } else {
+    } else if injected {
         (&LATENCY, &ALL)
+    } else {
+        (&ALL, &ALL)
     };
     let result = |status, detected, note: String| Judgement {
         status,
@@ -248,7 +246,7 @@ pub fn judge(
         latency().any(Metric::slower_b)
     } else {
         // A shortened A/A run is too thin to call a difference a delay.
-        !short && latency().any(Metric::differs)
+        !short && latency().any(|m| m.verdict() == Status::Mismatch)
     };
     if found {
         let note = if short {
@@ -275,14 +273,27 @@ pub fn judge(
         .filter(|name| {
             !metrics
                 .iter()
-                .any(|m| m.name == **name && m.half_width <= m.limit)
+                .any(|m| m.name == **name && m.verdict() == Status::Match)
         })
         .copied()
         .collect();
     if open.is_empty() {
         result(Status::Match, vec![], String::new())
     } else {
-        let note = format!("half-width over the limit or not measured: {open:?}");
+        let width_only = open.iter().all(|name| {
+            metrics.iter().any(|m| {
+                m.name == *name
+                    && m.half_width > m.limit
+                    && m.ratio_low <= 1.0
+                    && m.ratio_high >= 1.0
+            })
+        });
+        let why = if width_only {
+            "half-width over the limit"
+        } else {
+            "interval does not establish equivalence"
+        };
+        let note = format!("{why}: {open:?}");
         result(Status::Inconclusive, vec![], note)
     }
 }
@@ -339,7 +350,8 @@ mod tests {
         let logs: Vec<f64> = (0..30).map(|i| f64::from(i % 3) - 1.0).collect();
         let (low, high) = interval(&logs, 1).ok_or("no interval")?;
         assert!(low < 0.0 && high > 0.0 && high - low < 1.0);
-        assert_eq!(interval(&logs, 1), Some((low, high)));
+        let (_, comparison_low, comparison_high) = estimate(&logs, 1).ok_or("no comparison")?;
+        assert_eq!((low, high), (comparison_low, comparison_high));
         Ok(())
     }
 
@@ -375,6 +387,8 @@ mod tests {
     #[test]
     fn outcomes() {
         assert_eq!(judged(&sides(|_| 1000.0), false).status, Status::Match);
+        let biased = sides(|_| 1005.0);
+        assert_eq!(judged(&biased, false).status, Status::Inconclusive);
         // Noise wider than the limit, centred on no difference.
         let noisy = sides(|p| if p % 2 == 0 { 1100.0 } else { 909.0 });
         let j = judged(&noisy, false);

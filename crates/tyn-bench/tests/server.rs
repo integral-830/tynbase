@@ -79,9 +79,9 @@ fn smoke() -> Result<(), Box<dyn Error>> {
             || (code == Some(3) && *detected == serde_json::json!([])),
         "{line}"
     );
-    // The test server is on this machine. Only Linux has the files to read.
+    // The throwaway test server shares the runner's cgroup, so CPU time is unavailable.
     let why = record["not_evidence"].to_string();
-    assert_eq!(why.contains("CPU"), !cfg!(target_os = "linux"), "{record}");
+    assert!(why.contains("CPU"), "{record}");
     assert_eq!(
         record["server_kernel"].is_string(),
         cfg!(target_os = "linux"),
@@ -106,12 +106,10 @@ fn smoke() -> Result<(), Box<dyn Error>> {
     let compared = &record["compare"];
     assert_eq!(compared["code"], 3, "{compared}");
     assert_eq!(compared["line"]["verdict"], "inconclusive", "{compared}");
-    if cfg!(target_os = "linux") {
-        assert!(
-            sides.iter().all(|s| s["cpu_ns_per_commit"].is_number()),
-            "{record}"
-        );
-    }
+    assert!(
+        sides.iter().all(|s| s["cpu_ns_per_commit"].is_null()),
+        "{record}"
+    );
 
     let (code, line, record) = bench(&format!("run BM-00 {DB} --pairs 2 --seconds 1"))?;
     assert_eq!(code, Some(3), "{line}");

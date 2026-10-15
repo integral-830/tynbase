@@ -36,6 +36,7 @@ P99 = "commit_p99_us"
 LIMITS = {P99: 0.03, "commit_mean_us": 0.01, "commit_p50_us": 0.01, "cpu_us_per_commit": 0.01}
 # The record must show each of these with its spread.
 SHOWN = {*LIMITS, "commit_p95_us", "log_bytes_per_commit"}
+BESIDE_METRICS = {"commit_mean_us", "cpu_us_per_commit"}
 
 
 def kill_mid_run(cmd, env, cwd):
@@ -115,10 +116,16 @@ class S001(Accept):
         return None
 
     def load(self, extra=None):
-        size = ["--rows", "10000"] if self.dry else ["--full"]
+        rows = 10000 if self.dry else accept.FULL_ROWS
+        size = ["--rows", str(rows)] if self.dry else ["--full"]
         line = self.tool("load", [self.py, "-B", "fixtures/orders/generate.py", "--database", DATABASE, *size], extra)
         if line["status"] != "match":
             raise Stop(line["status"], "the fixture could not be loaded")
+        checksum = line.get("checksum")
+        if (line.get("rows") != rows or not isinstance(checksum, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", checksum)):
+            raise Stop("unfinished", "the fixture load did not report its row count and checksum")
+        return checksum
 
     def aa_groups(self):
         """Instruction 5: 30 A/A pairs, judged as three groups of 10, and p99 also over all 30."""
@@ -179,7 +186,8 @@ class S001(Accept):
         if not self.beside:  # only a dry run starts without the second server
             self.open.append("the side-by-side pairs were not run: no second server")
             return
-        self.load(SECOND)
+        if self.load() != self.load(SECOND):
+            raise Stop("mismatch", "the side-by-side fixtures have different checksums")
         cores = sorted(set(filter(None, json.loads(self.sql("cores", CORES)))),
                        key=lambda threads: int(re.split("[,-]", threads)[0]))
         if len(cores) < 2:
@@ -190,19 +198,31 @@ class S001(Accept):
             self.pin(cores[len(cores) // 2:], SECOND)
             line, record = self.harness("side-by-side", "BM-00", "--beside", PORT, *self.short())
         finally:
-            self.pin(cores, None)
-            self.pin(cores, SECOND)
+            run_error = sys.exception()
+            restore_error = None
+            for server in (None, SECOND):
+                try:
+                    self.pin(cores, server)
+                except BaseException as error:
+                    self.summary["notes"].append(f"restoring server affinity: {error}")
+                    if restore_error is None:
+                        restore_error = error
+            if run_error is None and restore_error is not None:
+                raise restore_error
         compared = self.compare("side-by-side-compare", self.folders["side-by-side"])
         calibration = json.loads((self.stage / "calibration.json").read_text(encoding="utf-8"))
         got, sequential = compared.get("metrics") or {}, calibration["all_pairs"]["metrics"] or {}
+        usable = line["status"] == compared["status"] == "match" and set(got) == BESIDE_METRICS
         calibration["side_by_side"] = {
             "run_id": record.get("run_id"), "verdict": compared.get("verdict"), "metrics": got,
             # Narrower than the same 30 pairs in turn. Only then may mean time and CPU use this form.
-            "steadier": {m: compared["status"] == "match" and m in sequential
+            "steadier": {m: usable and m in sequential
                          and got[m]["half_width"] < sequential[m]["half_width"] for m in got}}
         self.write("calibration.json", calibration)
         if "mismatch" in (line["status"], compared["status"]):
             raise Stop("mismatch", "side by side, the A/A runs show a difference")
+        if not usable:
+            self.open.append("side by side: no usable comparison of mean commit time and CPU per commit")
 
     def bm00b(self):
         super().bm00b()

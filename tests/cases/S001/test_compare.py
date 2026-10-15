@@ -1,8 +1,11 @@
 """Runs the compare command on every case and checks its last line."""
 
+import hashlib
 import json
 import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 
 from make_cases import HERE
 
@@ -12,9 +15,25 @@ BOUNDS_30 = {"identical_30": (-1e-9, 1e-9), "slower_30": (0.09, 0.11)}
 
 
 def compare(name):
-    command = ["cargo", "run", "-q", "--locked", "-p", "tyn-bench", "--", "compare",
-               str(HERE / name / "record-a.json"), str(HERE / name / "record-b.json")]
-    return subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=600)
+    with tempfile.TemporaryDirectory() as folder:
+        run = Path(folder)
+        (run / "raw").mkdir()
+        paths = []
+        for side in "ab":
+            path = run / f"record-{side}.json"
+            record = json.loads((HERE / name / path.name).read_text())
+            # The numerical fixtures keep placeholder raw files. Materialize them for the CLI.
+            record["raw_samples"] = []
+            for pair in record["pairs"]:
+                number = pair["pair"]
+                sample = f"raw/pair-{number:03}-{side.upper()}.csv"
+                data = f"pair,side\n{number},{side}\n".encode()
+                (run / sample).write_bytes(data)
+                record["raw_samples"].append({"file": sample, "sha256": hashlib.sha256(data).hexdigest()})
+            path.write_text(json.dumps(record))
+            paths.append(str(path))
+        command = ["cargo", "run", "-q", "--locked", "-p", "tyn-bench", "--", "compare", *paths]
+        return subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=600)
 
 
 def find(value, key):

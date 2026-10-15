@@ -296,6 +296,43 @@ fn numbers(record: &Record) -> BTreeSet<usize> {
     record.pairs.iter().map(|t| t.pair).collect()
 }
 
+fn read_for_comparison(path: &Path) -> Result<Record, Fail> {
+    let record = read(path)?;
+    if record.state == State::Failed {
+        return Ok(record);
+    }
+    let refuse = |why: &str| Fail::Usage(format!("{}: {why}", path.display()));
+    if record.raw_samples.len() != record.pairs.len() {
+        return Err(refuse(
+            "a finished record needs one raw sample file per pair",
+        ));
+    }
+    let files: BTreeMap<_, _> = record
+        .raw_samples
+        .iter()
+        .map(|sample| (sample.file.as_str(), &sample.sha256))
+        .collect();
+    let dir = path.with_file_name("raw");
+    if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Err(refuse(
+            "the raw sample directory is missing or is not a directory",
+        ));
+    }
+    let side = if record.side == Name::A { 'A' } else { 'B' };
+    for trial in &record.pairs {
+        let name = format!("pair-{:03}-{side}.csv", trial.pair);
+        let relative = format!("raw/{name}");
+        let Some(want) = files.get(relative.as_str()) else {
+            return Err(refuse(&format!("no recorded digest for {relative}")));
+        };
+        let sample = dir.join(name);
+        if !sample.symlink_metadata().is_ok_and(|m| m.is_file()) || sha256(&sample)? != **want {
+            return Err(refuse(&format!("missing or changed raw sample {relative}")));
+        }
+    }
+    Ok(record)
+}
+
 pub struct Comparison {
     pub status: Status,
     pub metrics: Map<String, Value>,
@@ -335,7 +372,7 @@ fn schedule(record: &Record, pairs: usize) -> Result<(), Fail> {
 pub fn compare(sessions: &[(&Path, &Path)]) -> Result<Comparison, Fail> {
     let records = sessions
         .iter()
-        .map(|(a, b)| Ok((read(a)?, read(b)?)))
+        .map(|(a, b)| Ok((read_for_comparison(a)?, read_for_comparison(b)?)))
         .collect::<Result<Vec<_>, Fail>>()?;
     judge(&records)
 }
@@ -430,13 +467,17 @@ fn judge(sessions: &[(Record, Record)]) -> Result<Comparison, Fail> {
             missing |= limit.is_some();
             continue;
         };
+        if let Some(limit) = limit {
+            let verdict = stats::aa_verdict(low.exp(), high.exp(), limit);
+            same &= verdict == Status::Match;
+            different |= if detection {
+                name != "cpu_us_per_commit" && low.exp() > 1.0 + limit
+            } else {
+                verdict == Status::Mismatch
+            };
+        }
         let (estimate, low, high) = (estimate.exp_m1(), low.exp_m1(), high.exp_m1());
         let half_width = (high - low) / 2.0;
-        if let Some(limit) = limit {
-            // The interval holds zero and does not reach past the limit.
-            same &= (-limit..=0.0).contains(&low) && (0.0..=limit).contains(&high);
-            different |= low > limit || high < -limit;
-        }
         done.metrics.insert(
             name.into(),
             json!({"estimate": estimate, "low": low, "high": high, "half_width": half_width}),
@@ -736,6 +777,35 @@ mod tests {
             done.metrics.keys().collect::<Vec<_>>(),
             ["commit_mean_us", "cpu_us_per_commit"]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn compare_refuses_missing_or_changed_finished_samples() -> Result<(), Fail> {
+        let dir = std::env::temp_dir().join(format!("tyn-compare-samples-{}", std::process::id()));
+        fs::create_dir_all(dir.join("raw"))?;
+        let paths = [dir.join("record-a.json"), dir.join("record-b.json")];
+        let mut records = sides(|_| 1000.0, 2);
+        for (index, side) in ['A', 'B'].into_iter().enumerate() {
+            let mut raw = Vec::new();
+            for pair in 1..=2 {
+                let name = format!("raw/pair-{pair:03}-{side}.csv");
+                fs::write(dir.join(&name), "abc")?;
+                raw.push(json!({"file": name, "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}));
+            }
+            records[index]["raw_samples"] = raw.into();
+            fs::write(&paths[index], records[index].to_string())?;
+        }
+        let compare = || compare(&[(&paths[0], &paths[1])]);
+        assert!(compare().is_ok());
+        let first = dir.join("raw/pair-001-A.csv");
+        fs::remove_file(&first)?;
+        let rejects_missing = compare().is_err();
+        fs::write(first, "changed")?;
+        let rejects_changed = compare().is_err();
+        fs::remove_dir_all(dir)?;
+        assert!(rejects_missing);
+        assert!(rejects_changed);
         Ok(())
     }
 

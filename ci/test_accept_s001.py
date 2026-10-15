@@ -22,6 +22,7 @@ class Hosts(test_accept.Hosts):
         self.kinds, self.compared = {}, {}  # the replies of `compare`, by kind of run
         self.killed_state = "failed"
         self.second, self.pins, self.pooled = True, [], None
+        self.loads, self.second_checksum, self.pin_errors = [], "1" * 64, {}
 
     def __call__(self, cmd, env, cwd):
         port = env.get("PGPORT")
@@ -29,12 +30,17 @@ class Hosts(test_accept.Hosts):
             if cmd[-1] == accept_s001.CORES:
                 return 0, json.dumps(["0,2", "1,3", "0,2", "1,3"]), ""
             if cmd[-1].startswith("COPY"):
-                self.pins.append((port == accept_s001.PORT, cmd[-1].split("-c ")[1].split(" $p")[0]))
+                pin = (port == accept_s001.PORT, cmd[-1].split("-c ")[1].split(" $p")[0])
+                self.pins.append(pin)
+                if pin in self.pin_errors:
+                    return 1, "", self.pin_errors[pin]
             if port == accept_s001.PORT and not self.second:
                 return 2, "", "connection refused"
         if "fixtures/orders/generate.py" in cmd:
             self.commands.append(" ".join(cmd))
-            return self.reply("match")
+            self.loads.append(port == accept_s001.PORT)
+            return self.reply("match", rows=accept.FULL_ROWS if "--full" in cmd else 10000,
+                              checksum=self.second_checksum if self.loads[-1] else "1" * 64)
         return super().__call__(cmd, env, cwd)
 
     def harness(self, cmd):
@@ -70,7 +76,7 @@ class Rehearsal(unittest.TestCase):
         (root / "facts.txt").write_text("cpu\n" + "".join(f"{line}local\n" for line in accept.DATASET))
         hosts = Hosts(root)
         change(hosts)
-        for kind in ("aa", "delay"):
+        for kind in ("aa", "beside", "delay"):
             hosts.records.setdefault(kind, {}).setdefault("record_write_ms", 0.1)
         run = accept_s001.S001(root, dry=dry, run=hosts, interrupt=hosts.interrupt,
                                python_version=test_accept.PINS["python"]["version"])
@@ -119,6 +125,27 @@ class Rehearsal(unittest.TestCase):
             lambda h: setattr(h, "pooled", ("inconclusive", {**GOOD, "commit_p99_us": WIDE})))
         self.assertEqual((status, len(run.open)), ("inconclusive", 1), run.open)
         self.assertIn("all 30 pairs: p99", run.open[0])
+
+    def test_beside_needs_a_deciding_comparison_with_both_metrics(self):
+        for verdict in (("inconclusive", BESIDE), ("match", {})):
+            status, run, _, _ = self.run_accept(lambda h: h.compared.update(beside=verdict))
+            self.assertEqual(status, "inconclusive", run.summary)
+
+    def test_beside_reloads_both_fixtures_and_refuses_a_mismatch(self):
+        status, run, hosts, _ = self.run_accept(lambda h: setattr(h, "second_checksum", "2" * 64))
+        self.assertEqual(hosts.loads, [False, False, True])
+        self.assertEqual(status, "mismatch", run.summary)
+        self.assertFalse(hosts.pins)
+
+    def test_both_affinities_are_restored_and_original_error_survives(self):
+        def change(hosts):
+            hosts.pin_errors[(True, "1,3")] = "second pin failed"
+            hosts.pin_errors[(False, "0,2,1,3")] = "first restore failed"
+
+        status, run, hosts, _ = self.run_accept(change)
+        self.assertEqual(status, "unfinished", run.summary)
+        self.assertIn("second pin failed", run.summary["problem"])
+        self.assertEqual(hosts.pins[-2:], [(False, "0,2,1,3"), (True, "0,2,1,3")])
 
     def test_a_slow_record_write_stays_open(self):
         status, run, _, _ = self.run_accept(lambda h: h.records.update(delay={"record_write_ms": 1.0}))

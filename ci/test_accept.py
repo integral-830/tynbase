@@ -67,11 +67,12 @@ class Hosts:
             kind, record = "delay", {"status": "mismatch", "detected": ["delay"]}
         else:
             metrics = [{"name": n, "limit": 0.01, "half_width": 0.001} for n in accept.METRICS]
-            kind, record = "aa", {"status": "match", "metrics": metrics, "note": ""}
+            kind = "beside" if "--beside" in cmd else "aa"
+            record = {"status": "match", "metrics": metrics, "note": ""}
         record = {"run_id": f"run-{self.runs}", "shortened": False, "detected": [],
                   "versions": {"git_sha": "abc"}, "not_evidence": [], **record}
         record.update(self.records.get(kind, {}))
-        step = self.steps.get(kind, "S001" if kind in ("aa", "delay") else "S000")
+        step = self.steps.get(kind, "S001" if kind in ("aa", "beside", "delay") else "S000")
         folder = pathlib.Path("bench", "results", step, record["run_id"])
         (self.root / folder / "raw").mkdir(parents=True)
         (self.root / folder / "run.json").write_text(json.dumps(record))
@@ -181,14 +182,18 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual(self.run_accept(change)[0], "unfinished")
 
     def test_only_the_one_percent_part_may_be_missed(self):
-        def missed(*names, note="half-width over the limit or not measured: [..]", drop=()):
-            metrics = [{"name": n, "limit": 0.01, "half_width": 0.02 if n in names else 0.001}
+        def missed(*names, note="half-width over the limit or not measured: [..]", drop=(), biased=False):
+            metrics = [{"name": n, "limit": 0.03 if n == "commit_p99" else 0.01,
+                        "half_width": 0.04 if n in names else 0.001,
+                        "ratio_low": 1.001 if biased and n in names else 0.999,
+                        "ratio_high": 1.08 if n in names else 1.001}
                        for n in accept.METRICS if n not in drop]
             return lambda h: h.records.update(aa={"status": "inconclusive", "metrics": metrics, "note": note})
 
         status, run, _, _ = self.run_accept(missed("commit_mean"))
         self.assertEqual((status, len(run.summary["notes"])), ("match", 1))
-        for change in (missed("commit_p99"), missed(drop=["cpu_per_commit"]), missed(note="too few commits")):
+        for change in (missed("commit_p99"), missed("commit_mean", biased=True),
+                       missed(drop=["cpu_per_commit"]), missed(note="too few commits")):
             status, run, hosts, _ = self.run_accept(change)
             self.assertEqual(status, "inconclusive", run.summary)
             self.assertEqual(self.ran(hosts, "delay:0.10"), 10, "an open result does not end the window")

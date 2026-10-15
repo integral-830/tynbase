@@ -313,9 +313,14 @@ class Accept:
         if line["status"] == "match" or self.dry:
             return
         metrics = {m["name"]: m for m in record.get("metrics", [])}
-        p99 = metrics.get("commit_p99", {})
         only_small = (str(record.get("note")).startswith("half-width over the limit")
-                      and set(metrics) == METRICS and p99["half_width"] <= p99["limit"])
+                      and set(metrics) == METRICS
+                      and all(m["ratio_low"] <= 1 <= m["ratio_high"] for m in metrics.values())
+                      and any(m["half_width"] > m["limit"] for n, m in metrics.items() if n != "commit_p99")
+                      and all(
+                          1 - m["limit"] <= m["ratio_low"] <= m["ratio_high"] <= 1 + m["limit"]
+                          or n != "commit_p99" and m["half_width"] > m["limit"]
+                          for n, m in metrics.items()))
         if only_small:
             self.summary["notes"].append("only the 1% part of BM-00.a is missed: later tests start with 30 pairs")
         else:

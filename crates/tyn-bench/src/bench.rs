@@ -207,23 +207,20 @@ async fn one(
     ))
 }
 
-/// CPU nanoseconds of the postmaster and its children, read on the database
-/// host, because the harness may run on another one. Needs Linux and a role that
-/// may read server files.
-// shortcut: a process that ends inside a window, such as an autovacuum worker,
-// loses its time. Read the cgroup counter if the host runs PostgreSQL in one.
+/// Cumulative CPU microseconds of the dedicated cluster service, including exited workers.
 const CPU_TIME: &str = r"
-WITH server AS (
-    SELECT split_part(regexp_replace(pg_read_file('/proc/' || pg_backend_pid() || '/stat'),
-                                     '^.*\) ', ''), ' ', 2) AS postmaster
+WITH worker AS (
+    SELECT substring(pg_read_file('/proc/self/cgroup', true) FROM '^0::(/[^[:space:]]+)') AS scope,
+           split_part(regexp_replace(pg_read_file('/proc/self/stat'), '^.*\) ', ''), ' ', 2) AS postmaster
 )
-SELECT sum(split_part(pg_read_file('/proc/' || p.pid || '/schedstat', true), ' ', 1)::bigint)::bigint
-FROM server, pg_ls_dir('/proc') AS p(pid)
-WHERE CASE WHEN p.pid !~ '^[0-9]+$' THEN false
-           ELSE p.pid = server.postmaster
-                OR split_part(regexp_replace(pg_read_file('/proc/' || p.pid || '/stat', true),
-                                             '^.*\) ', ''), ' ', 2) = server.postmaster
-      END";
+SELECT CASE
+         WHEN scope LIKE '%/tyn-pg-' || current_setting('port') || '.service'
+          AND scope = substring(pg_read_file('/proc/' || postmaster || '/cgroup', true)
+                                FROM '^0::(/[^[:space:]]+)')
+         THEN substring(pg_read_file('/sys/fs/cgroup' || scope || '/cpu.stat', true)
+                        FROM 'usage_usec ([0-9]+)')::bigint
+       END
+FROM worker";
 
 const KERNEL: &str = r"
 SELECT btrim(pg_read_file('/proc/sys/kernel/ostype', true), E'\n') || ' ' ||
@@ -364,6 +361,7 @@ impl Server {
             .ok()
             .flatten()
             .and_then(|t| u64::try_from(t).ok())
+            .and_then(|us| us.checked_mul(1000))
             .filter(|&t| t > 0);
         self.cpu_missed |= time.is_none();
         time
@@ -472,6 +470,12 @@ impl Writer for Pg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_accounting_uses_a_cumulative_cluster_counter() {
+        assert!(CPU_TIME.contains("cpu.stat"));
+        assert!(!CPU_TIME.contains("schedstat"));
+    }
     use crate::stats::{judge, metrics};
     use crate::trial::Rng;
     use crate::trial::fake::{FakeClock, FakeWriter};
