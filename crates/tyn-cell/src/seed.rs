@@ -73,6 +73,20 @@ impl Zfs {
         }
         output(command.args(args))
     }
+
+    fn mount_path(&self, properties: &str) -> Result<PathBuf> {
+        if let Some((mountpoint, "yes")) = properties.trim_end_matches('\n').split_once('\t') {
+            let path = Path::new(mountpoint);
+            if path.is_absolute() && path.is_dir() {
+                return Ok(path.to_path_buf());
+            }
+        }
+        Err(format!(
+            "{} has no mounted directory (mountpoint,mounted: {:?})",
+            self.dataset,
+            properties.trim_end()
+        ))
+    }
 }
 
 impl Storage for Zfs {
@@ -83,11 +97,11 @@ impl Storage for Zfs {
     fn create(&self) -> Result<PathBuf> {
         let size = format!("recordsize={RECORD_SIZE}");
         self.run("zfs", &["create", "-o", &size, &self.dataset])?;
-        let folder = self.run(
+        let properties = self.run(
             "zfs",
-            &["get", "-H", "-o", "value", "mountpoint", &self.dataset],
+            &["list", "-H", "-o", "mountpoint,mounted", &self.dataset],
         )?;
-        let folder = PathBuf::from(folder.trim());
+        let folder = self.mount_path(&properties)?;
         if self.sudo {
             // The server runs as the current user, who must own the folder.
             let user = current_user()?;
@@ -571,6 +585,24 @@ mod tests {
         assert!(Zfs::new("tank/seed/a1", false).is_ok());
         for bad in ["tank", "-r/x", "tank/x@y", "tank//x", "tank/-x", "tank/x y"] {
             assert!(Zfs::new(bad, false).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_seed_requires_a_mounted_absolute_path() {
+        let storage = Zfs::new("tank/seeds/a1", false).unwrap();
+        assert_eq!(storage.mount_path("/\tyes\n").unwrap(), Path::new("/"));
+        for invalid in [
+            "none\tno\n",
+            "legacy\tyes\n",
+            "relative\tyes\n",
+            "/dev/null\tyes\n",
+            "/\tno\n",
+            "/\t-\n",
+            "/\n",
+            "/\tyes\n/\tyes\n",
+        ] {
+            assert!(storage.mount_path(invalid).is_err(), "{invalid:?}");
         }
     }
 
