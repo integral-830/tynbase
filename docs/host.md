@@ -22,6 +22,14 @@ sudo python3 ci/host_setup.py load
 
 The server setup builds the pinned OpenZFS from source, checks the disk with `ci/device.py` and only then creates the pool `tyn` on it. A disk with a signature is never touched, so the setup does not repair or repeat itself. `ci/device.py` only reads and can be run again by hand.
 
+### Measured PostgreSQL services
+
+The measured host needs cgroup v2. `server` installs and starts `tyn-pg-5432.service` for `/mnt/tyn/pg`. `beside` starts `tyn-pg-5433.service` for `/mnt/tyn/pg2` after the first service is active. Each service accounts for the postmaster and every worker in its own cgroup. The services start only on request and require `/mnt/tyn` to be mounted.
+
+For each configured port, check `systemctl show -p ActiveState -p MainPID -p ControlGroup tyn-pg-5432.service` (use `tyn-pg-5433.service` for 5433). Require an active service and a nonzero main PID. Confirm the main process's `/proc/<MainPID>/cgroup` and the backend's `SELECT pg_read_file('/proc/self/cgroup');` from the load host report the same cgroup v2 path. It must end in the matching unit name, and its directory under `/sys/fs/cgroup` must contain `cpu.stat` with `usage_usec`. Save the checks with the host facts before measuring.
+
+Manage an installed cluster with `sudo systemctl restart tyn-pg-5432.service` or the corresponding 5433 unit. Restart only between attempts and repeat the readiness and cgroup checks. Logs are in `/mnt/tyn/pg/server.log` and `/mnt/tyn/pg2/server.log`. On hosts set up with the older direct `pg_ctl` start, use a fresh host setup for the service-based runs.
+
 If the server setup fails after the pool was made, or the measured host is rebooted after it, end both runs, terminate the host and start a new one. Nothing imports the pool or starts the server again.
 
 | Setting | Value |
@@ -129,7 +137,7 @@ It runs, in this order: one load of 1 GiB, K01 to K20 through the checker (BM-01
 - Side by side, `tynbase-bench run BM-00 ... --beside 5433` loads both servers at once. In an `AB` pair side A runs on the first server, in a `BA` pair on the second. The script gives each server half of the physical cores with `taskset`, and frees them afterwards. A run without separate cores is no evidence. Only mean commit time and CPU per commit are read from it; `calibration.json` says for each whether it was steadier. The load host runs two spinning writers then, so give it at least four CPUs.
 - `tynbase-bench compare a1 b1 a2 b2 a3 b3` judges several sessions of one configuration as one set of pairs. A record of a detection run with under 100,000 commits can show a difference, never `no_difference`.
 - Writing the run record must add under 1 ms per run. The digest of the raw samples is timed apart and not counted.
-- The killed run is one run beyond those judged. It is never replaced and is listed under `runs`.
+- The killed run terminates the load-side harness process group. Both measured services stay up. This run is one beyond those judged. It is never replaced and is listed under `runs`.
 
 After S001 passes on H1, freeze `RB-0` once under `bench/baselines/rb-0/` with two reviewer approvals. Record the exact build, stock PostgreSQL 18.7 settings and filesystem, host facts and noise limits, fixture and configuration digests, run IDs, `accept.json`, `calibration.json` and checksummed references to the raw samples. Keep the accepted evidence available and retain the frozen record as the reference for later comparisons.
 
@@ -150,4 +158,4 @@ Confirm `/mnt/tyn-seeds` and `yes` before building. The builder checks the child
 
 ## Not yet tried on real hosts
 
-The setup has run on two small AWS hosts: the kernel install, the ZFS build, the pool, the logins and the S000 dry run. Nothing was measured. The large measurement hosts, `ci/host_setup.py beside`, the pinning of the servers, the check of their cores and the S001 run remain untried.
+The earlier setup ran on two small AWS hosts and exercised the kernel install, ZFS build, pool, logins and S000 dry run. The new service setup and restart, `ci/host_setup.py beside`, CPU pinning and full H1 acceptance still need a host run.
