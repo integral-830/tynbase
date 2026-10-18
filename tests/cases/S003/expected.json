@@ -1,0 +1,111 @@
+{
+  "format": "tyn-cell-expected/1",
+  "step": "S003",
+  "basis": "Preparation derived from the S003 task card, the architecture and the existing S000 and S002 fixture records before examining any S003 output.",
+  "fixture": {
+    "source": "fixtures/orders/generate.py --full",
+    "seed": 20260926,
+    "rows": 6160384,
+    "checksum": "d6ee9b4bdfabe4be6eb3a80b7eff805fbd16f877d8cad0b0efabe3565be0772c",
+    "checksum_definition": "CHECKSUM in fixtures/orders/generate.py, as recorded in tests/cases/S002/expected.json. Read seed rows from a separate scratch clone."
+  },
+  "cases": [
+    {
+      "id": "clone_start_and_ready",
+      "from": "Instructions 1–4 and 6, Worker start protocol",
+      "expected": [
+        "ZFS reports a writable dataset named for this attempt whose origin is the exact read-only seed snapshot. It inherits the parent's trial sync, compression, access time and mount settings.",
+        "One postmaster starts directly for this attempt. The process and live settings show its own Unix socket directory, port and configuration file outside its data directory, 128 MB shared buffers and restart_after_crash=off.",
+        "The cell observes readiness through the notify socket or postmaster.pid. Before the cell reports ready, an independent query in the trial database confirms the seed's system identifier, the agent role and the selected capture state. On a log seed, the inherited logical slot is at the seed's C0. On a trigger seed, use the protected ledger manifest when such a seed is available.",
+        "As the agent, commit the control write in tyn_scratch.ready. A separate SQL session reads back that write before readiness is reported."
+      ]
+    },
+    {
+      "id": "startup_verification_refuses_mismatch",
+      "from": "Instruction 4 and the Performance interface requirement",
+      "inject": "On separate scratch attempts, substitute a different system identifier, a slot position different from C0, or an invalid agent role before the first-session checks. For a trigger seed, substitute a mismatched protected ledger manifest when available.",
+      "expected": [
+        "Each mismatch prevents the cell from reporting ready or running the requested script.",
+        "The seed snapshot and manifest remain unchanged."
+      ]
+    },
+    {
+      "id": "k01_branch_commit_and_cleanup",
+      "from": "Correctness input and expected result, instructions 6–7, INV-01 and INV-09",
+      "input": "tynbase cell run --seed <id> --script fixtures/kcases/k01.sql",
+      "expected": {
+        "script_commits": true,
+        "branch_order_7": 1,
+        "seed_order_7": 0,
+        "changes": {"7": ["int4:0", "int4:1"]},
+        "committed_keys": ["7"],
+        "oracle_verdict": "PASS",
+        "shutdown": "immediate",
+        "recorded_attempt_dataset_present_after_destroy": false,
+        "attempt_postmaster_present_after_destroy": false,
+        "attempt_socket_present_after_destroy": false
+      },
+      "check": "Before shutdown, read order 7 in a new branch session and compare an independent export with the seed export. Use fixtures/kcases/k01.json for the oracle facts. Record the exact dataset, postmaster identity and socket before cleanup and check their absence afterwards."
+    },
+    {
+      "id": "second_branch_and_seed_after_100_cycles",
+      "from": "Demonstration, independent check, INV-09 and undo",
+      "input": "Run 100 sequential clone, start, write, stop and destroy cycles from the same seed. In the second cycle read order 7 before any script write.",
+      "expected": {
+        "second_branch_order_7_before_write": 0,
+        "completed_cycles": 100,
+        "leftover_attempt_datasets": 0,
+        "leftover_attempt_postmasters": 0,
+        "leftover_attempt_sockets": 0,
+        "seed_rows_and_checksum_before_and_after": "Equal to fixture.rows and fixture.checksum",
+        "seed_snapshot_and_manifest": "The exact read-only snapshot still exists and the manifest is byte-for-byte unchanged"
+      }
+    },
+    {
+      "id": "backend_sigkill",
+      "from": "Instruction 5, Correctness failure to inject, Failure drills and N16",
+      "inject": "Kill a client backend with SIGKILL while the branch is open. In the N16 variant, acknowledge a commit that changed order 8 with synchronous_commit=off, then kill the backend before that commit is flushed.",
+      "expected": {
+        "postmaster_exits": true,
+        "starts_for_attempt": 1,
+        "attempt_reason": "server_restarted",
+        "oracle_verdict_if_graded": "UNKNOWN"
+      },
+      "check": "Observe process exit and count starts independently for the same attempt. An acknowledged asynchronous write does not establish survival or completeness. The cell ends the attempt in either case."
+    },
+    {
+      "id": "acknowledged_sync_commit_recovers",
+      "from": "Correctness failure to inject, test build only",
+      "inject": "Commit the K01 update with synchronous_commit=on, record the client acknowledgement, kill the postmaster, then manually start PostgreSQL on that same attempt dataset for crash recovery.",
+      "expected": {
+        "recovered_order_7": 1,
+        "seed_order_7": 0,
+        "automatic_restart": false
+      },
+      "check": "Query with a fresh SQL session after the manual recovery. This is a postmaster crash drill with the host still running."
+    },
+    {
+      "id": "cell_agent_killed_between_clone_and_start",
+      "from": "Correctness failure to inject",
+      "inject": "Kill the cell agent after the clone exists but before the postmaster starts.",
+      "expected": [
+        "The test can find the clone by the recorded dataset name and verify its origin is the seed snapshot. No postmaster was started and no socket exists for the attempt.",
+        "The test can destroy the exact recorded clone while retaining the seed snapshot."
+      ]
+    }
+  ],
+  "oracle_regression": {
+    "from": "S003 Regression protection takes precedence over the shorter rerun list in ASSIGNMENTS. Use the existing oracle because S003 does not add evidence capture.",
+    "command": "python3 tools/oracle/check.py all",
+    "records": "fixtures/kcases/k01.json through fixtures/kcases/k20.json",
+    "expected": {"exit_code": 0, "status": "match", "matching_cases": 20, "false_passes": 0},
+    "required_cases": {
+      "K01": {"verdict": "PASS", "committed_keys": ["7"], "changes": {"7": ["int4:0", "int4:1"]}},
+      "K20": {"verdict": "UNKNOWN", "reason": "extra_writer", "committed_keys": null, "changes": {"7": ["int4:0", "int4:1"], "8": ["int4:0", "int4:1"]}}
+    }
+  },
+  "pending_host_checks": [
+    "Run the integrated correctness cases, fault drills, undo and earlier K-case reruns. Missing observations do not count as a pass.",
+    "BM-01.c requires every due case to match and zero false passes. BM-04.a requires a p95 at or below 1500 ms and drift within 5% of the last build, with the confidence intervals inside the limits. Save raw samples and measure the small-database template-copy comparison."
+  ]
+}
