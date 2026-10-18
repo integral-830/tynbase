@@ -1,12 +1,6 @@
 use std::process::ExitCode;
 
-mod cell {
-    pub const USAGE: &str = "usage: tynbase cell run --seed <id> --script <file>";
-
-    pub fn run(_args: &[&str]) -> Result<String, (u8, String)> {
-        Err((4, "cell run is not implemented yet".into()))
-    }
-}
+mod cell;
 mod seed;
 
 fn main() -> ExitCode {

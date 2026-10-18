@@ -3,15 +3,12 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use tyn_core::manifest::{Manifest, SeedMismatch};
+pub use tyn_core::manifest::Manifest;
+use tyn_core::manifest::SeedMismatch;
 
-pub mod postmaster {
-    //! Local PostgreSQL process lifecycle.
-}
+pub mod postmaster;
 pub mod seed;
-pub mod zfs {
-    //! Writable branch datasets.
-}
+pub mod zfs;
 
 /// The attempt identity and exact clone name, recorded before issuing a clone.
 #[derive(Clone, Debug)]
@@ -66,6 +63,8 @@ pub trait Cell {
     fn clone(&mut self, seed: &Manifest, attempt: &Attempt) -> Result<Branch>;
 
     /// Launch the branch once, keeping its configuration outside the data directory.
+    /// If a postmaster was spawned before an error, stop and reap it and remove its socket
+    /// before returning the error. The caller retains the recorded attempt for clone cleanup.
     fn start(&mut self, branch: &Branch, options: &StartOptions) -> Result<Self::Postmaster>;
 
     /// Wait through the startup deadline, verify the seed and agent role, and read
@@ -80,6 +79,7 @@ pub trait Cell {
     fn stop(&mut self, postmaster: &mut Self::Postmaster) -> Result<()>;
 
     /// Remove the exact recorded clone or confirm it is already absent.
-    /// Refuse any other dataset or a live branch.
+    /// Before destroying a present dataset, require both its exact name and its local
+    /// attempt ID to match the record. Refuse a live branch.
     fn destroy(&mut self, attempt: &Attempt) -> Result<()>;
 }
