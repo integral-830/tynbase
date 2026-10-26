@@ -1,7 +1,9 @@
 # Log seed
 
-`tynbase seed build --pg-bin <folder> --dataset <pool/name> --database <name> --tenant <uuid>
+`tynbase seed build --pg-bin <folder> --dataset <pool/parent/name> --database <name> --tenant <uuid>
 --project <uuid> --manifest <file> [--sudo] -- <load command>...`
+
+Use a fresh child of a mounted parent. H1 server setup mounts `tyn/seeds` at `/mnt/tyn-seeds`, so `--dataset tyn/seeds/s002-run1` will mount at `/mnt/tyn-seeds/s002-run1`.
 
 It makes the dataset with `recordsize=16K`, initialises PostgreSQL, runs the load command (which
 gets `PGHOST`, `PGPORT`, `PGUSER` and `PGDATABASE`), sets the roles and the publication `tyn_all`,
@@ -29,6 +31,6 @@ The only login in the seed is `tyn_control`, over the local socket with peer aut
 
 ## Not yet shown
 
-Never run on ZFS. The 1 GiB fixture, the stock regression suite, BM-12.b and BM-01.c need a host.
+The stock regression suite, BM-12.b and BM-01.c still need host acceptance runs.
 `--sudo` assumes passwordless `sudo` for `zfs` and `chown`. The manifest has a digest and no
 signature, while the step card says signed.

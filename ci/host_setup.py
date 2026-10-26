@@ -185,6 +185,7 @@ def setup(options, run=system, check=device.check, fetch=install_pins.fetch, mou
     run(["zpool", "create", "-o", "autotrim=off", "-O", "mountpoint=none", POOL, f"/dev/disk/by-id/{options.disk}"])
     run(["zfs", "create", "-o", f"mountpoint={mount}", "-o", "recordsize=16K", "-o", "compression=lz4",
          "-o", "direct=disabled", DATASET])
+    run(["zfs", "create", "-o", "mountpoint=/mnt/tyn-seeds", f"{POOL}/seeds"])
 
     # The password is made here, kept in a file only root can read, and never printed or passed as an argument.
     secret = secrets.token_urlsafe(32)

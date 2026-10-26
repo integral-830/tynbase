@@ -131,7 +131,8 @@ class Setup(Fake):
         self.assertEqual(self.destructive(), [
             ["zpool", "create", "-o", "autotrim=off", "-O", "mountpoint=none", "tyn", f"/dev/disk/by-id/{NAME}"],
             ["zfs", "create", "-o", f"mountpoint={self.tmp / 'mnt'}", "-o", "recordsize=16K", "-o",
-             "compression=lz4", "-o", "direct=disabled", "tyn/stock"]])
+             "compression=lz4", "-o", "direct=disabled", "tyn/stock"],
+            ["zfs", "create", "-o", "mountpoint=/mnt/tyn-seeds", "tyn/seeds"]])
         self.assertEqual((self.tmp / "etc" / "modprobe.d" / "tyn-zfs.conf").read_text(),
                          "options zfs zfs_arc_max=68719476736 zfs_bclone_enabled=0\n")
         self.assertEqual(self.fetched, [(self.PINS["zfs"]["url"], self.PINS["zfs"]["sha256"])])
@@ -216,7 +217,7 @@ class Setup(Fake):
         (self.tmp / "mnt" / "pg").rmdir()
         self.setup_with([*self.ARGS, "--rehearsal"])
         self.assertIn(device.REHEARSAL_MARK, (self.tmp / "facts.txt").read_text())
-        self.assertEqual([c[0] for c in self.destructive()], ["zpool", "zfs"])
+        self.assertEqual([c[0] for c in self.destructive()], ["zpool", "zfs", "zfs"])
 
     def test_a_disk_with_a_signature_is_never_touched(self):
         self.answers["blkid"] = (0, 'TYPE="ext4"', "")

@@ -147,10 +147,9 @@ Results are in `tests/results/S001/<attempt>/` and `bench/results/S001/<run id>/
 
 ## S002: seed datasets
 
-The pool root has `mountpoint=none`. On the measured host create a dedicated mounted parent once, then pass a fresh child such as `tyn/seeds/s002-run1` to the [seed builder](seed.md) as `--dataset`.
+The pool root has `mountpoint=none`. The `server` setup mounts `tyn/seeds` at `/mnt/tyn-seeds`. Pass a fresh child such as `tyn/seeds/s002-run1` to the [seed builder](seed.md) as `--dataset`.
 
 ```sh
-sudo zfs create -o mountpoint=/mnt/tyn-seeds tyn/seeds
 sudo zfs list -H -o mountpoint,mounted tyn/seeds
 ```
 
