@@ -197,6 +197,18 @@ class Rehearsal(unittest.TestCase):
             status, run, _, _ = self.run_accept(change)
             self.assertEqual(status, "mismatch", run.summary)
 
+    def test_a_saturated_delay_stays_inconclusive_before_compare(self):
+        reason = "more than 0.1% of the requests were skipped"
+
+        def saturated(hosts):
+            hosts.records.update(delay={"status": "inconclusive", "detected": [], "note": reason})
+            hosts.compared.update(delay=("match", GOOD))
+
+        status, run, hosts, _ = self.run_accept(saturated)
+        self.assertEqual(status, "inconclusive", run.summary)
+        self.assertIn(reason, run.summary["problem"])
+        self.assertEqual(self.ran(hosts, "DROP"), 2)
+
     def test_a_dry_run_cannot_pass(self):
         status, run, _, root = self.run_accept(dry=True)
         self.assertEqual(status, "inconclusive", run.summary)

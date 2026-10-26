@@ -161,6 +161,7 @@ class Rehearsal(unittest.TestCase):
                 ("inconclusive", records("loads", not_evidence=["fsync is not on"])),
                 ("mismatch", records("aa", status="mismatch", detected=["delay"])),
                 ("mismatch", records("delay", status="inconclusive", detected=[])),
+                ("mismatch", records("delay", status="mismatch", detected=[])),
                 ("inconclusive", records("delay", not_evidence=["debug build of the harness"])),
                 ("inconclusive", records("delay", shortened=True)),
                 ("mismatch", records("delay", versions={"git_sha": "other"})),
@@ -249,6 +250,7 @@ class Rehearsal(unittest.TestCase):
         for expected, kind, record in (
                 ("inconclusive", "aa", {"status": "mismatch", "detected": ["delay"]}),
                 ("inconclusive", "delay", {"status": "inconclusive", "detected": []}),
+                ("inconclusive", "delay", {"status": "mismatch", "detected": []}),
                 ("mismatch", "aa", {"status": "mismatch", "detected": ["checksum"]}),
                 ("mismatch", "wrong_row", {"detected": []})):
             def change(hosts, kind=kind, record=record):
@@ -257,6 +259,23 @@ class Rehearsal(unittest.TestCase):
 
             status, run, _, _ = self.run_accept(change, host="H1-S")
             self.assertEqual(status, expected, run.summary)
+
+    def test_a_saturated_delay_keeps_its_inconclusive_reason(self):
+        reason = "more than 0.1% of the requests were skipped"
+        for host in ("H1", "H1-S"):
+            def saturated(hosts):
+                if host == "H1-S":
+                    self.reduced(hosts)
+                hosts.records.update(delay={"status": "inconclusive", "detected": [], "note": reason})
+
+            with self.subTest(host=host):
+                status, run, hosts, _ = self.run_accept(saturated, host=host)
+                self.assertEqual(status, "inconclusive", run.summary)
+                self.assertIn(reason, run.summary["problem"])
+                self.assertNotIn("delay missed", run.summary["problem"])
+                self.assertEqual([self.ran(hosts, word) for word in ("delay:0.10", "DROP")], [1, 1])
+                delay, = json.loads((run.stage / "bm00b.json").read_text())["delay"]
+                self.assertEqual((delay["status"], delay["note"]), ("inconclusive", reason))
 
     def test_a_reduced_host_cannot_be_called_h1_and_h1_cannot_skip_timing_unmarked(self):
         for change, host in ((self.reduced, "H1"), (lambda hosts: None, "H1-reduced")):

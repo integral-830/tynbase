@@ -225,7 +225,8 @@ class S001(Accept):
             self.open.append("side by side: no usable comparison of mean commit time and CPU per commit")
 
     def bm00b(self):
-        super().bm00b()
+        if not super().bm00b():
+            return
         # The demonstration of the card: `compare` must fail the injected delay too.
         status = self.compare("bm00b-delay-compare", self.folders["bm00b-delay-01"])["status"]
         if self.dry or status == "mismatch":

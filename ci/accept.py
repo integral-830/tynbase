@@ -337,7 +337,7 @@ class Accept:
             self.open.append(f"BM-00.a: {record.get('note')}")
 
     def bm00b(self):
-        """Counted from run.json. The cheap injection goes first."""
+        """Count from run.json and return False if saturation prevents judging the delay."""
         counts = {"budget": "BM-00.b", "wrong_row": [], "delay": "not measured" if self.host == REDUCED else []}
         injections = (("wrong_row", "wrong-row"), ("delay", "delay:0.10"))
         # The wrong row is a correctness check. The delay is a timing check, which a reduced host leaves out.
@@ -347,14 +347,24 @@ class Accept:
             for number in range(1, INJECTIONS + 1):
                 line, record = self.harness(f"bm00b-{name}-{number:02}", "BM-00", "--inject", inject, *options)
                 found = line["status"] == "mismatch" and name in record.get("detected", [])
-                counts[name].append({"run_id": record.get("run_id"), "detected": found})
+                item = {"run_id": record.get("run_id"), "detected": found}
+                note = record.get("note")
+                saturated = (name == "delay" and not self.dry and line["status"] == "inconclusive"
+                             and note == "more than 0.1% of the requests were skipped")
+                if saturated:
+                    item.update(status="inconclusive", note=note)
+                counts[name].append(item)
                 self.write("bm00b.json", counts)
+                if saturated:
+                    self.open.append(f"BM-00.b: delay run {number} inconclusive: {note}")
+                    return False
                 # A run of one second is too thin to have to find the delay.
                 if not found and not (self.dry and name == "delay"):
                     if name == "wrong_row":
                         raise Stop("mismatch", f"BM-00.b: {name} missed in run {number}")
                     self.miss(f"BM-00.b: {name} missed in run {number}", record)
                     break
+        return True
 
     def undo(self):
         self.sql("drop-database", f'DROP DATABASE IF EXISTS "{DATABASE}" WITH (FORCE)')
