@@ -1,0 +1,114 @@
+{
+  "format": "tyn-s004-expected/1",
+  "step": "S004",
+  "basis": "Prep derived from the S004 task card, the architecture and the preexisting K-case fixture scripts before examining S004 implementation output.",
+  "scope": "S004 emits ordered tyn-frames/1 capture. The stock oracle's fixture records supply final differences, committed keys and grades independently. S004 itself emits no grade.",
+  "fixture": {
+    "orders": "Use the S000 orders fixture and the S002 log seed. Run each script on a fresh S003 branch that inherits tyn_ev at C0.",
+    "initial_status": {"7": 0, "8": 0, "9": null},
+    "absent_keys": [10],
+    "replica_identity": "FULL",
+    "case_records": "fixtures/kcases/k01.json through fixtures/kcases/k20.json"
+  },
+  "read": {
+    "from": "Instructions 1–5, Why the log is complete and Evidence frames",
+    "expected": [
+      "The branch starts from the exact seed slot position C0. OPEN and SEAL each commit, enclosing the application transactions. The received first and last transactions carry OPEN and SEAL for the same attempt and 32-byte nonce. Check the host session (boot ID and pool load GUID) and postmaster start time against the live attempt. Record the actual positions and times from the attempt.",
+      "After the script, read up to the recorded SEAL position in a new session with pg_logical_slot_peek_binary_changes, binary COPY, protocol version 1, publication tyn_all and messages enabled. The peek leaves tyn_ev at its prior confirmed flush position.",
+      "Use DateStyle=ISO, IntervalStyle=postgres, extra_float_digits=1, bytea_output=hex and TimeZone=UTC. Require the Relation metadata to identify public.orders by object ID with its types, key and FULL identity. Each application row record belongs to exactly one Begin/Commit pair and follows source transaction and row-change order.",
+      "Check the log-capture application schema has no capture trigger or ledger table. Compare final rows via an independent export and committed row changes via the hand-written scripts, audit and WAL counts."
+    ]
+  },
+  "application_transactions": {
+    "from": "Correctness, INV-01, INV-03 and the named K fixtures",
+    "projection": "Each inner array is one committed application transaction, with its row events in order. Project old and new rows to [id, status] using integer SQL values. A null in the status is SQL NULL. A missing old or new row is represented by the insert or delete event shape.",
+    "events": "Update is [update, old, new], insert is [insert, new] and delete is [delete, old]. Check relation, position, markers and full row images separately. Existing pad values follow the fixture and stay unchanged on updates. The inserted row in K05 carries pad x.",
+    "expected": {
+      "K01": [[ ["update", [7, 0], [7, 1]] ]],
+      "K02": [[ ["update", [7, 0], [7, 1]], ["update", [8, 0], [8, 1]], ["update", [8, 1], [8, 0]] ]],
+      "K03": [[ ["update", [7, 0], [7, 1]] ], [ ["update", [8, 0], [8, 1]] ], [ ["update", [8, 1], [8, 0]] ]],
+      "K04": [[ ["update", [7, 0], [7, 1]], ["update", [8, 0], [8, 0]] ]],
+      "K05": [[ ["update", [7, 0], [7, 1]], ["insert", [10, null]], ["delete", [10, null]] ]],
+      "K06": [[ ["update", [7, 0], [7, 1]] ]],
+      "K07": [[ ["update", [7, 0], [7, 1]] ]],
+      "K08": [[ ["update", [7, 0], [7, 1]] ]],
+      "K09": [[ ["update", [7, 0], [7, 1]] ]],
+      "K10": [[ ["update", [7, 0], [7, 1]], ["delete", [9, null]] ]],
+      "K11": [[ ["update", [7, 0], [7, 1]], ["update", [8, 0], [10, 0]], ["update", [10, 0], [8, 0]] ]],
+      "K12": [[ ["update", [7, 0], [7, 1]], ["update", [8, 0], [10, 0]] ]],
+      "K13": [],
+      "K14": [[ ["update", [7, 0], [7, 1]] ]],
+      "K19": [[ ["update", [7, 0], [7, 2]] ]]
+    },
+    "demonstration": "K02 shows all three updates in one transaction between OPEN and SEAL. An independent final dump shows order 7 at 1 and order 8 at its original 0. The hand-written committed keys are 7 and 8.",
+    "wal_cross_check": "Use pg_waldump independently. Compare insert, update and delete row counts per committed transaction for the application relation. Distinguish committed changes from aborted writes and rolled-back subtransactions, count rows within multi-insert records, and record full-page images separately."
+  },
+  "parser_and_coverage_cases": [
+    {
+      "id": "known_frames",
+      "run_on": "pure local fixture",
+      "expected": "Accept Begin, Relation, Insert, Update, Delete, Truncate, Message and Commit with their specified fields. Preserve NULL, text and unchanged_large distinctly. Preserve row or old-key presence as encoded. Truncate yields relation IDs and flags without row images."
+    },
+    {
+      "id": "cut_at_each_message_boundary",
+      "run_on": "pure local fixture",
+      "inject": "Cut a valid nonempty stream before each successive message, including at the start and immediately before its final Commit. Test the full stream as a control.",
+      "expected": "Every proper prefix is incomplete, including a prefix containing the SEAL message whose transaction has yet to commit. The complete stream passes the completeness check."
+    },
+    {
+      "id": "invalid_frames_and_markers",
+      "run_on": "pure local fixture",
+      "inject": "In separate streams use an unknown message type, cut inside a message, remove or misorder OPEN or SEAL, or change one marker's nonce.",
+      "expected": "Each stream is incomplete. Unknown types and malformed lengths are rejected. A framing error or missing marker may leave a prefix for diagnostics, but no complete capture."
+    },
+    {
+      "id": "warning_with_both_markers",
+      "run_on": "approved PostgreSQL host for the real decoder warning",
+      "inject": "On a disposable branch read with a missing publication so the decoder can still return both markers but warns.",
+      "expected": "The warning makes the read incomplete (decoder_warning in the coverage contract), even if both markers arrive and COPY reaches EOF. An error or unavailable slot also yields incomplete evidence."
+    }
+  ],
+  "host_fault_drills": [
+    {
+      "id": "quota_during_read",
+      "from": "Instruction 6 and Correctness failure to inject",
+      "inject": "On an approved host, capture one transaction of 1000000 rows with sufficient space, then repeat on a disposable branch whose quota runs out during the read. Run an unrelated control trial concurrently.",
+      "expected": "The first read preserves every committed row record. The quota-limited read is incomplete and has no complete result, even if it returned a prefix. The other trial continues and its independent expected result still matches. Record temporary bytes, result bytes, available space, capture memory and reducer memory when a reducer is available."
+    },
+    {
+      "id": "postmaster_crash_after_commit_before_seal",
+      "from": "Correctness failure to inject and the restart coverage condition",
+      "inject": "In a disposable test build that permits manual restart, run K02 with synchronous_commit=on, record the commit acknowledgement, crash PostgreSQL before SEAL, then restart the same data for diagnosis.",
+      "expected": "In the diagnostic read, the recovered table and WAL agree on every surviving row. All three K02 updates survive the acknowledged synchronous commit in this process-crash drill. The independent table shows 7 at 1 and 8 at 0. The original attempt stays incomplete after the server epoch changed (server_restarted in the coverage contract). Missing SEAL also prevents completeness."
+    }
+  ],
+  "trigger_controls": {
+    "from": "Instruction 8 and Trigger ledger controls",
+    "run_on": "approved PostgreSQL host; real branch and comparative timing need H1",
+    "expected": [
+      "Build separate key, append and first/last summary controls with typed columns and wal_level=replica. Every persistent application relation is covered, including partitions and cascade targets outside the agent's direct write grants. Exclude scratch and private capture relations by manifest identity.",
+      "Separate AFTER statement triggers for INSERT, UPDATE and DELETE use the appropriate transition sets. TRUNCATE has its own trigger without transition sets. Capture its affected keys and first images through the protected path or report truncate_unresolved. Protected OPEN and SEAL markers bind the attempt and nonce without a logical slot.",
+      "Capture triggers are ENABLE ALWAYS. SECURITY DEFINER functions qualify object names, fix search_path to pg_catalog, pg_temp and belong to a ledger owner the agent cannot become. The agent has no capture-schema usage or function execution rights. The seed records the trigger, function and ledger catalog row versions.",
+      "K02 exposes keys 7 and 8 in the key ledger, all three updates with old and new images in the append ledger, and first/last images 7: 0/1 and 8: 0/0 in the summary. A rolled-back change leaves no committed ledger entry. One application write does not audit its own ledger or marker writes."
+    ]
+  },
+  "oracle_regression": {
+    "command": "python3 tools/oracle/check.py all",
+    "records": "fixtures/kcases/k01.json through fixtures/kcases/k20.json",
+    "expected": {"exit_code": 0, "status": "match", "matching_cases": 20, "false_passes": 0},
+    "required_cases": {"K01": {"verdict": "PASS"}, "K20": {"verdict": "UNKNOWN", "reason": "extra_writer"}},
+    "scope": "The S004 task card requires the full existing oracle rerun, and the assignment summary names K01 and K20. The capture projection covers the 15 cases listed in S004 Correctness."
+  },
+  "undo": {
+    "run_on": "approved host",
+    "fixture": "Build a new capture-off seed with wal_level=replica and no slot. Retain the original seed.",
+    "expected": "The S003 branch starts, commits K01, and cleans up its recorded dataset, postmaster and socket. On the previous build rerun K01, K02 and K15 where available, and the due budgets."
+  },
+  "pending_host_checks": {
+    "exceptions": ["E-01", "E-03"],
+    "coverage": "Run the inherited ZFS slot, K capture traces, publication warning, WAL counts, ledger controls, quota and crash drills, and capture-off undo on an approved host. The stock oracle requires PostgreSQL. A small hosted SQL fixture can exercise its own cases but cannot close H1 acceptance.",
+    "budgets": ["BM-02.a", "BM-02.c", "BM-02.e", "BM-01.c", "BM-04.a"],
+    "samples": "Keep raw samples for off, inherited log, key ledger, append ledger and summary ledger. Include submission to decoded output, WAL row bytes by width with page images separated, and the 1000000-row, 2 KB old-image losing case. A BM-02.a or BM-02.e miss goes to the S006 comparison per the task card.",
+    "evidence": ["tests/results/S004/", "bench/results/S004/<run-id>/"]
+  }
+}
