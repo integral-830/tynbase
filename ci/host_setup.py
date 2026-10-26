@@ -43,6 +43,11 @@ FACTS = (["uname", "-srm"], ["cat", "/etc/os-release"], ["lscpu"], ["free", "-b"
          [f"{BIN}/postgres", "--version"], ["timedatectl"])
 
 
+def arc_bytes():
+    """The ZFS cache limit: 64 GiB, or half the memory of a smaller host."""
+    return min(ARC_BYTES, os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // 2)
+
+
 def system(cmd, **options):
     print("host_setup: " + " ".join(cmd), flush=True)
     if "input" not in options:
@@ -171,7 +176,7 @@ def setup(options, run=system, check=device.check, fetch=install_pins.fetch, mou
     run(["ldconfig"])
     # The Ubuntu kernel ships its own, older ZFS module. The built one must win.
     write(etc / "depmod.d" / "tyn-zfs.conf", "override zfs * extra\noverride spl * extra\n")
-    write(etc / "modprobe.d" / "tyn-zfs.conf", f"options zfs zfs_arc_max={ARC_BYTES} zfs_bclone_enabled=0\n")
+    write(etc / "modprobe.d" / "tyn-zfs.conf", f"options zfs zfs_arc_max={arc_bytes()} zfs_bclone_enabled=0\n")
     run(["depmod", "-a", release])
     run(["modprobe", "zfs"])
     have = loaded.read_text().strip()
@@ -185,7 +190,11 @@ def setup(options, run=system, check=device.check, fetch=install_pins.fetch, mou
     run(["zpool", "create", "-o", "autotrim=off", "-O", "mountpoint=none", POOL, f"/dev/disk/by-id/{options.disk}"])
     run(["zfs", "create", "-o", f"mountpoint={mount}", "-o", "recordsize=16K", "-o", "compression=lz4",
          "-o", "direct=disabled", DATASET])
-    run(["zfs", "create", "-o", "mountpoint=/mnt/tyn-seeds", f"{POOL}/seeds"])
+    # Seed builds and their clones live under their own parents. A clone takes its settings from its new parent.
+    run(["zfs", "create", "-o", "mountpoint=/mnt/tyn-seeds", "-o", "compression=lz4", "-o", "direct=disabled",
+         f"{POOL}/seeds"])
+    run(["zfs", "create", "-o", "mountpoint=/mnt/tyn-workers", "-o", "recordsize=16K", "-o", "compression=lz4",
+         "-o", "direct=disabled", "-o", "sync=disabled", "-o", "atime=off", f"{POOL}/workers"])
 
     # The password is made here, kept in a file only root can read, and never printed or passed as an argument.
     secret = secrets.token_urlsafe(32)
@@ -200,7 +209,7 @@ def setup(options, run=system, check=device.check, fetch=install_pins.fetch, mou
         if options.rehearsal:
             out.write(f"{device.REHEARSAL_MARK}: set up with a small disk, never evidence\n")
         if options.reduced:
-            out.write(f"{device.REDUCED_MARK}: smaller than H1, correctness checks only, no timing\n")
+            out.write(f"{device.REDUCED_MARK}: smaller than H1\n")
         for cmd in FACTS:
             out.write(f"$ {' '.join(cmd)}\n")
             out.flush()

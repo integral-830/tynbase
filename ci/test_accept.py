@@ -238,6 +238,26 @@ class Rehearsal(unittest.TestCase):
         results = root / "tests" / "results" / "S000" / run.attempt
         self.assertEqual(json.loads((results / "bm00b.json").read_text())["delay"], "not measured")
 
+    def test_a_small_host_runs_the_timing_checks_and_names_itself(self):
+        status, run, hosts, _ = self.run_accept(self.reduced, host="H1-S")
+        self.assertEqual(status, "match", run.summary)
+        self.assertEqual((self.ran(hosts, "delay:0.10"), self.ran(hosts, "--host H1 ")), (10, 0))
+        self.assertEqual((run.summary["host"], run.summary["scope"]), ("H1-S", "small-host"))
+        self.assertEqual(self.run_accept(host="H1-S")[0], "usage", "the facts must be of a reduced host")
+
+    def test_a_timing_miss_on_a_small_host_decides_nothing(self):
+        for expected, kind, record in (
+                ("inconclusive", "aa", {"status": "mismatch", "detected": ["delay"]}),
+                ("inconclusive", "delay", {"status": "inconclusive", "detected": []}),
+                ("mismatch", "aa", {"status": "mismatch", "detected": ["checksum"]}),
+                ("mismatch", "wrong_row", {"detected": []})):
+            def change(hosts, kind=kind, record=record):
+                self.reduced(hosts)
+                hosts.records.update({kind: record})
+
+            status, run, _, _ = self.run_accept(change, host="H1-S")
+            self.assertEqual(status, expected, run.summary)
+
     def test_a_reduced_host_cannot_be_called_h1_and_h1_cannot_skip_timing_unmarked(self):
         for change, host in ((self.reduced, "H1"), (lambda hosts: None, "H1-reduced")):
             status, run, hosts, _ = self.run_accept(change, host=host)

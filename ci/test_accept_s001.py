@@ -160,6 +160,20 @@ class Rehearsal(unittest.TestCase):
         status, run, hosts, _ = self.run_accept(lambda h: setattr(h, "second", False))
         self.assertEqual((status, self.ran(hosts, "cargo")), ("usage", 0), run.summary)
 
+    def test_a_small_host_runs_and_a_timing_miss_decides_nothing(self):
+        def reduced(hosts):
+            facts = hosts.root / "facts.txt"
+            facts.write_text(f"{accept.REDUCED_MARK}\n" + facts.read_text())
+
+        def missed(hosts):
+            reduced(hosts)
+            hosts.compared.update(aa=("mismatch", GOOD))
+
+        for change, expected in ((reduced, "match"), (missed, "inconclusive")):
+            status, run, hosts, _ = self.run_accept(change, host="H1-S")
+            self.assertEqual(status, expected, run.summary)
+            self.assertEqual(self.ran(hosts, "--host H1 "), 0)
+
     def test_a_reduced_host_is_refused(self):
         def reduced(hosts):
             facts = hosts.root / "facts.txt"

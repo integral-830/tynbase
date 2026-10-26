@@ -7,6 +7,7 @@ import pathlib
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 
 import device
 import host_setup
@@ -127,15 +128,25 @@ class Setup(Fake):
         return [c for c in self.ran if c[0] in ("mkfs.ext4", "zpool", "zfs", "wipefs") and "get" not in c]
 
     def test_the_pool_is_made_on_the_approved_disk_only(self):
-        self.setup_with()
+        with mock.patch.object(host_setup, "arc_bytes", lambda: host_setup.ARC_BYTES):
+            self.setup_with()
         self.assertEqual(self.destructive(), [
             ["zpool", "create", "-o", "autotrim=off", "-O", "mountpoint=none", "tyn", f"/dev/disk/by-id/{NAME}"],
             ["zfs", "create", "-o", f"mountpoint={self.tmp / 'mnt'}", "-o", "recordsize=16K", "-o",
              "compression=lz4", "-o", "direct=disabled", "tyn/stock"],
-            ["zfs", "create", "-o", "mountpoint=/mnt/tyn-seeds", "tyn/seeds"]])
+            ["zfs", "create", "-o", "mountpoint=/mnt/tyn-seeds", "-o", "compression=lz4", "-o", "direct=disabled",
+             "tyn/seeds"],
+            ["zfs", "create", "-o", "mountpoint=/mnt/tyn-workers", "-o", "recordsize=16K", "-o", "compression=lz4",
+             "-o", "direct=disabled", "-o", "sync=disabled", "-o", "atime=off", "tyn/workers"]])
         self.assertEqual((self.tmp / "etc" / "modprobe.d" / "tyn-zfs.conf").read_text(),
                          "options zfs zfs_arc_max=68719476736 zfs_bclone_enabled=0\n")
         self.assertEqual(self.fetched, [(self.PINS["zfs"]["url"], self.PINS["zfs"]["sha256"])])
+
+    def test_the_cache_is_half_the_memory_of_a_small_host_and_at_most_64_gib(self):
+        for memory, limit in ((32 * 2**30, 16 * 2**30), (256 * 2**30, host_setup.ARC_BYTES)):
+            with mock.patch.object(host_setup.os, "sysconf", {"SC_PHYS_PAGES": memory // 4096,
+                                                              "SC_PAGE_SIZE": 4096}.__getitem__):
+                self.assertEqual(host_setup.arc_bytes(), limit)
 
     def test_only_the_case_roles_log_in_without_the_password(self):
         said = self.setup_with()
@@ -217,7 +228,7 @@ class Setup(Fake):
         (self.tmp / "mnt" / "pg").rmdir()
         self.setup_with([*self.ARGS, "--rehearsal"])
         self.assertIn(device.REHEARSAL_MARK, (self.tmp / "facts.txt").read_text())
-        self.assertEqual([c[0] for c in self.destructive()], ["zpool", "zfs", "zfs"])
+        self.assertEqual([c[0] for c in self.destructive()], ["zpool", "zfs", "zfs", "zfs"])
 
     def test_a_disk_with_a_signature_is_never_touched(self):
         self.answers["blkid"] = (0, 'TYPE="ext4"', "")

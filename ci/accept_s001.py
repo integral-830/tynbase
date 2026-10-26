@@ -90,8 +90,8 @@ class S001(Accept):
         reason = self.second_server()
         self.beside = not reason
         reasons = [reason] if reason else []
-        if host != "H1":  # the shared preflight also lets a reduced host start, for S000 only
-            reasons.append("S001 has no reduced mode: --host must be H1")
+        if host not in ("H1", accept.SMALL):  # the shared preflight also lets a reduced host start, for S000 only
+            reasons.append("S001 has no reduced mode: --host must be H1 or H1-S")
         if self.dry:
             self.summary["would_refuse"] += reasons
             return against
@@ -129,7 +129,7 @@ class S001(Accept):
 
     def aa_groups(self):
         """Instruction 5: 30 A/A pairs, judged as three groups of 10, and p99 also over all 30."""
-        calibration, groups = {"host": "dry" if self.dry else "H1", "groups": []}, []
+        calibration, groups = {"host": "dry" if self.dry else self.host, "groups": []}, []
         for number in range(1, GROUPS + 1):
             name = f"aa-group-{number}"
             line, record = self.harness(name, "BM-00", *self.short())
@@ -140,12 +140,12 @@ class S001(Accept):
                                           "metrics": compared.get("metrics")})
             self.write("calibration.json", calibration)
             if "mismatch" in (line["status"], compared["status"]):
-                raise Stop("mismatch", f"BM-00.a {name}: A/A runs show a difference")
+                self.miss(f"BM-00.a {name}: A/A runs show a difference", record)
         every = self.compare("aa-all-compare", *(self.folders[name] for name, *_ in groups))
         calibration["all_pairs"] = {"verdict": every.get("verdict"), "metrics": every.get("metrics")}
         self.write("calibration.json", calibration)
         if every["status"] == "mismatch":
-            raise Stop("mismatch", "BM-00.a: the 30 A/A pairs show a difference")
+            self.miss("BM-00.a: the 30 A/A pairs show a difference", every)
         if self.dry:
             return
         over_all = (every.get("metrics") or {}).get(P99, {}).get("half_width")
@@ -220,7 +220,7 @@ class S001(Accept):
                          and got[m]["half_width"] < sequential[m]["half_width"] for m in got}}
         self.write("calibration.json", calibration)
         if "mismatch" in (line["status"], compared["status"]):
-            raise Stop("mismatch", "side by side, the A/A runs show a difference")
+            self.miss("side by side, the A/A runs show a difference", record)
         if not usable:
             self.open.append("side by side: no usable comparison of mean commit time and CPU per commit")
 
@@ -231,7 +231,8 @@ class S001(Accept):
         if self.dry or status == "mismatch":
             return
         if status == "match":
-            raise Stop("mismatch", "compare shows no difference for the injected delay")
+            self.miss("compare shows no difference for the injected delay", {})
+            return
         self.open.append("compare does not decide on the injected delay")
 
     def interrupted(self):
@@ -245,7 +246,7 @@ class S001(Accept):
         before = set(self.run_folders())
         try:
             out = self.interrupt(self.bench("run", "BM-00", "--profile", "P0", "--host",
-                                            "dry" if self.dry else "H1", "--database", DATABASE, *self.short()),
+                                            "dry" if self.dry else self.host, "--database", DATABASE, *self.short()),
                                  self.env, self.root)
             (self.stage / "logs" / "interrupted.log").write_text(self.scrub(out), encoding="utf-8")
             new = [f for f in self.run_folders() if f not in before]

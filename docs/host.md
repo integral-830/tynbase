@@ -36,7 +36,7 @@ If the server setup fails after the pool was made, or the measured host is reboo
 |---|---|
 | Pool | `autotrim=off`, `ashift` as detected |
 | Dataset `tyn/stock` | `recordsize=16K`, `compression=lz4`, `direct=disabled`, `sync=standard` |
-| ZFS module | `zfs_bclone_enabled=0`, cache limit 64 GiB |
+| ZFS module | `zfs_bclone_enabled=0`, cache limit 64 GiB, or half the memory of a smaller host |
 | PostgreSQL | stock settings, `max_prepared_transactions=4` |
 
 `recordsize` and `compression` follow the seed datasets, so that later comparisons differ in the method and not in the disk settings.
@@ -94,6 +94,16 @@ python3 ci/run accept S000 --host H1-reduced --host-facts ../host-facts.txt
 
 `accept.json` and the last line of the run name `H1-reduced`, `correctness-only` and what was not measured. A `match` there is about correctness only. The other result files do not repeat this, so keep them together with `accept.json`. A run that claims `H1` refuses a host set up this way.
 
+## Small measured host, H1-S
+
+The same `--reduced` setup, run with `--host H1-S` for S000 and S001. It runs everything, the timing checks included, and every result names `H1-S`. Use it where the workload fits 4 vCPU, 32 GiB and one disk of at least 900 GB, with a 4 vCPU load host.
+
+```sh
+python3 ci/run accept S000 --host H1-S --host-facts ../host-facts.txt
+```
+
+A correctness result is final, and so is a met limit. A missed timing limit is `inconclusive`, never `mismatch`, and is repeated on H1. Nothing measured here counts as measured on H1.
+
 ## Rehearsal on small hosts
 
 It tries the setup and the whole run on real machines and measures nothing. Any two small amd64 machines on a private network will do, and any spare disk of 10 GB or more. Set up as above, adding `--rehearsal` to the `server` command. A host set up that way is marked and a real run refuses it. Then on the load host, after the three `export` lines of the acceptance run:
@@ -147,7 +157,7 @@ Results are in `tests/results/S001/<attempt>/` and `bench/results/S001/<run id>/
 
 ## S002: seed datasets
 
-The pool root has `mountpoint=none`. The `server` setup mounts `tyn/seeds` at `/mnt/tyn-seeds`. Pass a fresh child such as `tyn/seeds/s002-run1` to the [seed builder](seed.md) as `--dataset`.
+The pool root has `mountpoint=none`. The `server` setup mounts `tyn/seeds` at `/mnt/tyn-seeds` (`compression=lz4`, `direct=disabled`). It also mounts `tyn/workers` at `/mnt/tyn-workers` for branch clones (`recordsize=16K`, `compression=lz4`, `direct=disabled`, `sync=disabled`, `atime=off`). Pass a fresh child such as `tyn/seeds/s002-run1` to the [seed builder](seed.md) as `--dataset`.
 
 ```sh
 sudo zfs list -H -o mountpoint,mounted tyn/seeds

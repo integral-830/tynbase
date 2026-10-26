@@ -35,6 +35,8 @@ DATASET = [f"tyn/stock\t{name}\t{value}\t" for name, value in
 DATABASE = "tyn_accept"
 LOADS, INJECTIONS = 30, 10
 REDUCED = "H1-reduced"
+# A small measured host that runs the timing checks too. A timing limit it misses decides nothing.
+SMALL = "H1-S"
 # What a reduced host leaves out. Each stays owed on H1.
 NOT_MEASURED = {"BM-00.a": "A/A noise", "BM-00.b delay": "detection of the injected 10% slowdown"}
 METRICS = {"commit_p99", "commit_mean", "commit_median", "cpu_per_commit"}
@@ -214,10 +216,11 @@ class Accept:
         rustc = self.ask("rustc", ["rustc", "-V"]).split()
         stated = facts.read_text(errors="replace") if facts and facts.is_file() else ""
         checks = {
-            "--host must be H1": host == "H1" or host == REDUCED,
+            "--host must be H1": host in ("H1", SMALL, REDUCED),
             "--host H1 names a full host, and these facts are of a reduced one":
                 not (host == "H1" and REDUCED_MARK in stated),
             "--host H1-reduced needs a host set up with --reduced": host != REDUCED or REDUCED_MARK in stated,
+            "--host H1-S needs a host set up with --reduced": host != SMALL or REDUCED_MARK in stated,
             "--host-facts must name the facts file of the measured host":
                 bool(facts) and facts.is_file() and facts.stat().st_size > 0,
             "the tree has changes": not dirty,
@@ -306,10 +309,17 @@ class Accept:
     def short(self):
         return ["--pairs", "2", "--seconds", "1"] if self.dry else []
 
+    def miss(self, what, record):
+        """A missed timing limit. Wrong rows or checksums are a mismatch on every host."""
+        if self.host != SMALL or {"wrong_row", "checksum"} & set(record.get("detected", [])):
+            raise Stop("mismatch", what)
+        self.open.append(f"{what}. Not decided on {SMALL}, repeat on H1")
+
     def bm00a(self):
         line, record = self.harness("bm00a", "BM-00", *self.short())
         if line["status"] == "mismatch":
-            raise Stop("mismatch", "BM-00.a: A/A runs show a difference")
+            self.miss("BM-00.a: A/A runs show a difference", record)
+            return
         if line["status"] == "match" or self.dry:
             return
         metrics = {m["name"]: m for m in record.get("metrics", [])}
@@ -341,7 +351,10 @@ class Accept:
                 self.write("bm00b.json", counts)
                 # A run of one second is too thin to have to find the delay.
                 if not found and not (self.dry and name == "delay"):
-                    raise Stop("mismatch", f"BM-00.b: {name} missed in run {number}")
+                    if name == "wrong_row":
+                        raise Stop("mismatch", f"BM-00.b: {name} missed in run {number}")
+                    self.miss(f"BM-00.b: {name} missed in run {number}", record)
+                    break
 
     def undo(self):
         self.sql("drop-database", f'DROP DATABASE IF EXISTS "{DATABASE}" WITH (FORCE)')
@@ -359,6 +372,9 @@ class Accept:
         if host == REDUCED:  # said in every result, so that it is never read as a pass on H1
             scope = {"host": REDUCED, "scope": "correctness-only", "not_measured": NOT_MEASURED}
             self.summary.update(scope)
+        elif host == SMALL:
+            scope = {"host": SMALL, "scope": "small-host"}
+            self.summary.update(scope)
         status, problem, started = "match", None, False
         try:
             against = self.preflight(host, facts)
@@ -368,7 +384,7 @@ class Accept:
             if facts:
                 shutil.copyfile(facts, self.stage / "host-facts.txt")
             for step in self.STEPS:
-                if scope and step is Accept.bm00a:
+                if host == REDUCED and step is Accept.bm00a:
                     continue
                 entry = {"step": step.__name__, "done": False}
                 self.summary["steps"].append(entry)
@@ -402,7 +418,7 @@ def main(arguments, kind=Accept):
     parser = argparse.ArgumentParser(prog="ci/run accept", allow_abbrev=False)
     parser.add_argument("step", choices=[kind.STEP])
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--host", help="H1, or H1-reduced for the correctness checks on a smaller host")
+    mode.add_argument("--host", help="H1, H1-S for a small measured host, or H1-reduced for correctness only")
     mode.add_argument("--dry-run", action="store_true")
     parser.add_argument("--host-facts", type=Path)
     options = parser.parse_args(arguments)
