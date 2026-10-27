@@ -28,7 +28,6 @@ pub(crate) fn output(command: &mut Command) -> Result<String> {
     let program = command.get_program().to_string_lossy().into_owned();
     let output = command
         .env("LC_ALL", "C")
-        .stdin(Stdio::null())
         .output()
         .map_err(|e| unfinished(format!("{program}: {e}")))?;
     if !output.status.success() {
@@ -43,6 +42,23 @@ pub(crate) fn output(command: &mut Command) -> Result<String> {
 
 fn zfs(args: &[&str]) -> Result<String> {
     output(Command::new("sudo").args(["-n", "zfs"]).args(args))
+}
+
+fn zfs_locked(args: &[&str], lock: &File) -> Result<String> {
+    output(&mut locked_zfs_command(args, lock)?)
+}
+
+fn locked_zfs_command(args: &[&str], lock: &File) -> Result<Command> {
+    let lock = lock
+        .try_clone()
+        .map_err(|e| unfinished(format!("cannot pass the trial parent lock: {e}")))?;
+    // The waiting shell keeps the descriptor even if sudo replaces the command's stdin.
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", "sudo -n zfs \"$@\"; exit $?", "zfs"])
+        .args(args)
+        .stdin(Stdio::from(lock));
+    Ok(command)
 }
 
 pub(crate) fn absent(path: &Path) -> Result<bool> {
@@ -71,7 +87,7 @@ pub(crate) fn shared(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-pub(crate) fn lock(data: &Path, socket: &Path) -> Result<(PathBuf, File)> {
+pub(crate) fn lock(data: &Path, socket: &Path) -> Result<File> {
     let lock = exclusive(data)?;
     let path = data.join(GUARD);
     let mut marker = OpenOptions::new()
@@ -80,13 +96,9 @@ pub(crate) fn lock(data: &Path, socket: &Path) -> Result<(PathBuf, File)> {
         .mode(0o600)
         .open(&path)
         .map_err(|e| unfinished(format!("cannot lock the attempt: {e}")))?;
-    if let Err(error) = writeln!(marker, "{}", socket.display()) {
-        let _ = fs::remove_file(&path);
-        return Err(unfinished(format!(
-            "cannot record the attempt socket: {error}"
-        )));
-    }
-    Ok((path, lock))
+    writeln!(marker, "{}", socket.display())
+        .map_err(|e| unfinished(format!("cannot record the attempt socket: {e}")))?;
+    Ok(lock)
 }
 
 fn dataset_name(name: &str) -> bool {
@@ -133,6 +145,13 @@ fn branch_policy(properties: &str) -> bool {
     properties.trim_end_matches('\n') == expected
 }
 
+fn split_guid(values: &str) -> Result<(u64, &str)> {
+    values
+        .split_once('\t')
+        .and_then(|(guid, values)| Some((guid.parse::<u64>().ok()?, values)))
+        .ok_or_else(|| unfinished("cannot read the clone GUID"))
+}
+
 fn independent_seed(dataset: &str, seed: &str) -> bool {
     dataset_name(seed)
         && seed.split('/').next() == dataset.split('/').next()
@@ -141,8 +160,10 @@ fn independent_seed(dataset: &str, seed: &str) -> bool {
         && !dataset.starts_with(&format!("{seed}/"))
 }
 
-pub(crate) fn clone(seed: &Manifest, attempt: &Attempt) -> Result<Branch> {
+pub(crate) fn clone(seed: &Manifest, attempt: &Attempt) -> Result<(Branch, u64)> {
     let parent = parent(attempt)?;
+    let parent_mount = mountpoint(&mount_properties(parent)?)?;
+    let parent_lock = shared(&parent_mount)?;
     if seed.snapshot != format!("{}@seed", seed.dataset)
         || !independent_seed(&attempt.dataset, &seed.dataset)
     {
@@ -170,8 +191,6 @@ pub(crate) fn clone(seed: &Manifest, attempt: &Attempt) -> Result<Branch> {
         return Err(unfinished("run the cell as the non-root seed owner"));
     }
 
-    let parent_mount = mountpoint(&mount_properties(parent)?)?;
-    let _parent_lock = shared(&parent_mount)?;
     let mount = parent_mount.join(&attempt.id);
     if !absent(&mount)? {
         return Err(unfinished("the attempt mountpoint already exists"));
@@ -180,23 +199,27 @@ pub(crate) fn clone(seed: &Manifest, attempt: &Attempt) -> Result<Branch> {
     let property = format!("{ATTEMPT_PROPERTY}={}", attempt.id);
     let origin_property = format!("{ORIGIN_PROPERTY}={}", seed.snapshot);
     let quota = format!("quota={QUOTA}");
-    zfs(&[
-        "clone",
-        "-o",
-        &mount_option,
-        "-o",
-        "readonly=off",
-        "-o",
-        &quota,
-        "-o",
-        &property,
-        "-o",
-        &origin_property,
-        &seed.snapshot,
-        &attempt.dataset,
-    ])?;
-    let properties = format!("mountpoint,mounted,origin,{TRIAL_PROPERTIES},quota,readonly");
+    zfs_locked(
+        &[
+            "clone",
+            "-o",
+            &mount_option,
+            "-o",
+            "readonly=off",
+            "-o",
+            &quota,
+            "-o",
+            &property,
+            "-o",
+            &origin_property,
+            &seed.snapshot,
+            &attempt.dataset,
+        ],
+        &parent_lock,
+    )?;
+    let properties = format!("guid,mountpoint,mounted,origin,{TRIAL_PROPERTIES},quota,readonly");
     let values = zfs(&["list", "-Hp", "-o", &properties, &attempt.dataset])?;
+    let (guid, values) = split_guid(&values)?;
     let expected = format!("{}\tyes\t{}\t", mount.display(), seed.snapshot);
     if !canonical_directory(&mount) || !values.strip_prefix(&expected).is_some_and(branch_policy) {
         return Err(unfinished(
@@ -218,10 +241,39 @@ pub(crate) fn clone(seed: &Manifest, attempt: &Attempt) -> Result<Branch> {
             .arg(&mount)
             .arg(&data_dir),
     )?;
-    Ok(Branch {
-        attempt: attempt.clone(),
-        data_dir,
-    })
+    Ok((
+        Branch {
+            attempt: attempt.clone(),
+            data_dir,
+        },
+        guid,
+    ))
+}
+
+fn mounted_clone(values: &str, mount: &Path, origin: &str, guid: u64) -> bool {
+    values.trim_end_matches('\n') == format!("{guid}\t{}\tyes\t{origin}", mount.display())
+}
+
+pub(crate) fn lock_branch(attempt: &Attempt, data: &Path, origin: &str, guid: u64) -> Result<File> {
+    let parent_mount = mountpoint(&mount_properties(parent(attempt)?)?)?;
+    let lock = shared(&parent_mount)?;
+    let mount = parent_mount.join(&attempt.id);
+    let values = zfs(&[
+        "list",
+        "-Hp",
+        "-o",
+        "guid,mountpoint,mounted,origin",
+        &attempt.dataset,
+    ])?;
+    if data != mount.join("data")
+        || !canonical_directory(data)
+        || !mounted_clone(&values, &mount, origin, guid)
+    {
+        return Err(unfinished(
+            "the mounted clone differs from the recorded branch",
+        ));
+    }
+    Ok(lock)
 }
 
 fn owned_clone(property: &str, origin: &str, recorded_origin: &str, attempt: &Attempt) -> bool {
@@ -229,11 +281,9 @@ fn owned_clone(property: &str, origin: &str, recorded_origin: &str, attempt: &At
     let Some(seed) = origin.strip_suffix("@seed") else {
         return false;
     };
-    let recorded_origin = recorded_origin.trim_end_matches('\n').split_once('\t');
     property.trim_end_matches('\n').split_once('\t') == Some((attempt.id.as_str(), "local"))
         && independent_seed(&attempt.dataset, seed)
-        // Older attempts recorded only the local attempt ID.
-        && (recorded_origin == Some((origin, "local")) || recorded_origin == Some(("-", "-")))
+        && recorded_origin.trim_end_matches('\n').split_once('\t') == Some((origin, "local"))
 }
 
 fn require_no_socket(socket: &Path) -> Result<()> {
@@ -243,28 +293,6 @@ fn require_no_socket(socket: &Path) -> Result<()> {
         return Err(unfinished(
             "the attempt's socket or socket lock may still be live",
         ));
-    }
-    Ok(())
-}
-
-fn require_no_cli_socket(attempt: &Attempt) -> Result<()> {
-    let path = PathBuf::from(format!("/tmp/tyn-cell-{}/socket", attempt.id));
-    let entries = match path.read_dir() {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(unfinished(format!("{}: {e}", path.display()))),
-    };
-    for entry in entries {
-        let entry = entry.map_err(|e| unfinished(format!("{}: {e}", path.display())))?;
-        if entry
-            .file_name()
-            .as_encoded_bytes()
-            .starts_with(b".s.PGSQL.")
-        {
-            return Err(unfinished(
-                "the recorded attempt still has a socket or socket lock",
-            ));
-        }
     }
     Ok(())
 }
@@ -283,13 +311,37 @@ fn read_marker(path: &Path) -> Result<Option<String>> {
     }
 }
 
-fn require_inactive(data: &Path, guard: Option<&str>, processes: &Path) -> Result<()> {
-    if let Some(socket) = guard.filter(|text| !text.is_empty()) {
-        let socket = socket
-            .strip_suffix('\n')
-            .ok_or_else(|| unfinished("invalid attempt guard"))?;
-        require_no_socket(Path::new(socket))?;
+fn recorded_socket(guard: Option<&str>) -> Result<&Path> {
+    let socket = guard
+        .and_then(|text| text.strip_suffix('\n'))
+        .filter(|text| !text.contains(['\r', '\n', '\0']))
+        .map(Path::new)
+        .filter(|path| {
+            path.is_absolute()
+                && !path
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+        })
+        .ok_or_else(|| {
+            unfinished("the attempt has no valid recorded socket; manual recovery required")
+        })?;
+    let port = socket
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(".s.PGSQL."));
+    if !port.is_some_and(|port| {
+        port.parse::<u16>()
+            .is_ok_and(|number| number > 0 && port == number.to_string())
+    }) {
+        return Err(unfinished(
+            "invalid attempt socket; manual recovery required",
+        ));
     }
+    Ok(socket)
+}
+
+fn require_inactive(data: &Path, socket: &Path, processes: &Path) -> Result<()> {
+    require_no_socket(socket)?;
     if let Some(pid_file) = read_marker(&data.join("postmaster.pid"))? {
         let mut lines = pid_file.lines();
         let pid = lines
@@ -305,45 +357,35 @@ fn require_inactive(data: &Path, guard: Option<&str>, processes: &Path) -> Resul
         if !absent(&processes.join(pid.to_string()))? {
             return Err(unfinished("the attempt's postmaster may still be live"));
         }
-        let port = lines.nth(1);
-        if let Some(socket_dir) = lines.next().filter(|dir| !dir.is_empty()) {
-            let port = port
-                .and_then(|port| port.parse::<u16>().ok())
-                .ok_or_else(|| {
-                    unfinished("invalid socket port in the attempt postmaster PID file")
-                })?;
-            require_no_socket(&Path::new(socket_dir).join(format!(".s.PGSQL.{port}")))?;
+        let port = lines.nth(1).and_then(|port| port.parse::<u16>().ok());
+        let pid_socket = port
+            .zip(lines.next())
+            .map(|(port, dir)| Path::new(dir).join(format!(".s.PGSQL.{port}")));
+        if pid_socket.as_deref() != Some(socket) {
+            return Err(unfinished(
+                "the attempt's PID file names a different socket; manual recovery required",
+            ));
         }
     }
     Ok(())
 }
 
-fn prepare_destroy(properties: &str, processes: &Path) -> Result<()> {
-    let data = match properties.trim_end_matches('\n').split_once('\t') {
-        Some((_, "no")) => return Ok(()),
-        Some((_, "yes")) => mountpoint(properties)?.join("data"),
-        _ => {
-            return Err(unfinished(
-                "cannot determine whether the attempt is mounted",
-            ));
-        }
-    };
-    match data.symlink_metadata() {
-        Ok(metadata) if metadata.is_dir() => (),
-        Ok(_) => return Ok(()), // Start refuses an invalid data directory.
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(unfinished(format!("{}: {e}", data.display()))),
+fn prepare_destroy(data: &Path, processes: &Path) -> Result<()> {
+    if !canonical_directory(data) {
+        return Err(unfinished(
+            "the attempt has no verified data directory; manual recovery required",
+        ));
     }
-    let _lock = exclusive(&data)?;
+    let _lock = exclusive(data)?;
     let guard = read_marker(&data.join(GUARD))?;
-    require_inactive(&data, guard.as_deref(), processes)
+    require_inactive(data, recorded_socket(guard.as_deref())?, processes)
 }
 
-pub(crate) fn destroy(attempt: &Attempt) -> Result<()> {
+pub(crate) fn destroy(attempt: &Attempt, expected_guid: Option<u64>) -> Result<()> {
     let parent = parent(attempt)?;
     let parent_mount = mountpoint(&mount_properties(parent)?)?;
     // Keep starts and clones out while the child is verified and unmounted.
-    let _parent_lock = exclusive(&parent_mount)?;
+    let parent_lock = exclusive(&parent_mount)?;
     let listed = zfs(&[
         "list",
         "-H",
@@ -380,15 +422,32 @@ pub(crate) fn destroy(attempt: &Attempt) -> Result<()> {
             "the dataset is not owned by the exact recorded attempt",
         ));
     }
-    require_no_cli_socket(attempt)?;
-    prepare_destroy(&mount_properties(&attempt.dataset)?, Path::new("/proc"))?;
-    zfs(&["destroy", &attempt.dataset])?;
+    let mount = parent_mount.join(&attempt.id);
+    let mounted = zfs(&[
+        "list",
+        "-Hp",
+        "-o",
+        "guid,mountpoint,mounted,origin",
+        &attempt.dataset,
+    ])?;
+    let (guid, _) = split_guid(&mounted)?;
+    if expected_guid.is_some_and(|expected| expected != guid)
+        || !mounted_clone(&mounted, &mount, origin.trim_end_matches('\n'), guid)
+    {
+        return Err(unfinished(
+            "the attempt has no verified mounted clone; manual recovery required",
+        ));
+    }
+    prepare_destroy(&mount.join("data"), Path::new("/proc"))?;
+    zfs_locked(&["destroy", &attempt.dataset], &parent_lock)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
     fn an_attempt_names_one_exact_clone() {
@@ -434,7 +493,29 @@ mod tests {
             "-\t-",
             &attempt
         ));
-        assert!(owned_clone("run-1\tlocal", origin, "-\t-", &attempt));
+        assert!(!owned_clone("run-1\tlocal", origin, "-\t-", &attempt));
+        assert!(!owned_clone(
+            "run-1\tlocal",
+            origin,
+            "tyn/seeds/one@seed\tinherited from tyn/workers",
+            &attempt
+        ));
+    }
+
+    #[test]
+    fn a_branch_handle_matches_only_its_original_mounted_clone() {
+        let values = "42\t/tyn/workers/one\tyes\ttyn/seeds/one@seed\n";
+        let mount = Path::new("/tyn/workers/one");
+        let origin = "tyn/seeds/one@seed";
+        assert!(mounted_clone(values, mount, origin, 42));
+        assert!(!mounted_clone(values, mount, origin, 43));
+        assert!(!mounted_clone(
+            &values.replace("\tyes\t", "\tno\t"),
+            mount,
+            origin,
+            42
+        ));
+        assert!(!mounted_clone(values, Path::new("/wrong"), origin, 42));
     }
 
     #[test]
@@ -449,8 +530,41 @@ mod tests {
     }
 
     #[test]
-    fn reclaim_refuses_a_live_launch_pid_or_socket_and_accepts_failed_clones() -> std::io::Result<()>
-    {
+    fn clone_command_retains_the_parent_lock_when_sudo_replaces_stdin() -> std::io::Result<()> {
+        let root = std::env::temp_dir().join(format!("tyn-clone-lock-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        let sudo = root.join("sudo");
+        fs::write(
+            &sudo,
+            b"#!/bin/sh\nexec </dev/null\nprintf '%s\\n' \"$*\"\ni=0\nwhile [ ! -e \"$RELEASE\" ] && [ \"$i\" -lt 400 ]; do\n\
+              /bin/sleep 0.05\n  i=$((i+1))\ndone\ntest -e \"$RELEASE\"\n",
+        )?;
+        fs::set_permissions(&sudo, fs::Permissions::from_mode(0o700))?;
+        let release = root.join("release");
+        let parent_lock = shared(&root).expect("trial parent lock");
+        let mut command = locked_zfs_command(&["clone", "seed@seed", "worker"], &parent_lock)
+            .expect("locked clone command");
+        let mut child = command
+            .env("PATH", &root)
+            .env("RELEASE", &release)
+            .stdout(Stdio::piped())
+            .spawn()?;
+        drop(command);
+        drop(parent_lock);
+        let mut ready = String::new();
+        BufReader::new(child.stdout.take().expect("clone readiness pipe")).read_line(&mut ready)?;
+        let locked = exclusive(&root);
+        fs::write(release, b"")?;
+        let exit = child.wait()?;
+        assert_eq!(ready, "-n zfs clone seed@seed worker\n");
+        assert!(locked.is_err(), "the command still owns the parent lock");
+        assert!(exit.success());
+        assert!(exclusive(&root).is_ok());
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn reclaim_refuses_live_workers_and_requires_the_exact_socket() -> std::io::Result<()> {
         let mount = std::env::temp_dir().join(format!("tyn-cell-lock-{}", std::process::id()));
         fs::create_dir(&mount)?;
         let mount = mount.canonicalize()?;
@@ -463,15 +577,14 @@ mod tests {
         let processes = mount.join("proc");
         fs::create_dir(&processes)?;
         fs::create_dir(processes.join("self"))?;
-        let properties = format!("{}\tyes\n", mount.display());
-        let prepare = || prepare_destroy(&properties, &processes);
-        assert!(prepare().is_ok(), "no data directory yet");
-        assert!(prepare_destroy("/not/mounted\tno\n", &processes).is_ok());
-        assert!(prepare_destroy("/not/mounted\tunknown\n", &processes).is_err());
         let data = mount.join("data");
+        let prepare = || prepare_destroy(&data, &processes);
+        assert!(prepare().is_err(), "no data directory yet");
         fs::create_dir(&data)?;
+        assert!(prepare().is_err(), "no guard");
         let socket = mount.join(".s.PGSQL.5433");
-        let (guard, lock_file) = lock(&data, &socket).expect("launch guard");
+        let guard = data.join(GUARD);
+        let lock_file = lock(&data, &socket).expect("launch guard");
         let mut child = Command::new("/bin/sleep")
             .arg("10")
             .stdin(Stdio::from(lock_file))
@@ -496,6 +609,12 @@ mod tests {
         fs::write(socket.with_extension("5433.lock"), b"socket lock")?;
         assert!(prepare().is_err(), "the socket lock is present");
         fs::remove_file(socket.with_extension("5433.lock"))?;
+        fs::write(&pid, contents(child.id()).replace("\n5433\n", "\n5434\n"))?;
+        assert!(
+            prepare().is_err(),
+            "the recorded socket and PID socket disagree"
+        );
+        fs::write(&pid, contents(child.id()))?;
         assert!(
             prepare().is_ok(),
             "the stale PID and guard can be reclaimed"
@@ -505,8 +624,21 @@ mod tests {
             "a stale attempt cannot be restarted"
         );
         fs::remove_file(pid)?;
-        fs::write(guard, b"")?;
-        assert!(prepare().is_ok(), "a legacy empty guard can be reclaimed");
+        fs::write(&guard, b"")?;
+        assert!(
+            prepare().is_err(),
+            "an empty guard requires manual recovery"
+        );
+        fs::write(&guard, b"/tmp/wrong-marker\n")?;
+        assert!(
+            prepare().is_err(),
+            "a malformed socket requires manual recovery"
+        );
+        fs::write(guard, format!("{}\n", socket.display()))?;
+        assert!(
+            prepare().is_ok(),
+            "a recorded socket needs no surviving PID file"
+        );
         fs::remove_dir_all(mount)
     }
 }

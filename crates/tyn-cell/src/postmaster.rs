@@ -53,6 +53,7 @@ struct OwnedBranch {
     attempt: Attempt,
     data_dir: PathBuf,
     seed: Manifest,
+    guid: u64,
 }
 
 /// The owned process of one attempt. Only the local backend creates this handle.
@@ -64,11 +65,39 @@ pub struct Postmaster {
     seed: Manifest,
     log: PathBuf,
     log_done: Receiver<io::Result<()>>,
-    guard: PathBuf,
     launched: Instant,
     launch_wall: Duration,
     ready: Option<StartupTimings>,
-    stopped: bool,
+    stopped: Option<bool>,
+}
+
+impl LocalCell {
+    fn start_with_lock(
+        &mut self,
+        branch: &Branch,
+        options: &StartOptions,
+        lock_branch: impl FnOnce(&Attempt, &Path, &str, u64) -> Result<File>,
+    ) -> Result<Postmaster> {
+        let owned = self
+            .branch
+            .as_ref()
+            .filter(|owned| {
+                owned.attempt.id == branch.attempt.id
+                    && owned.attempt.dataset == branch.attempt.dataset
+                    && owned.data_dir == branch.data_dir
+            })
+            .ok_or_else(|| unfinished("the branch does not match the cell's recorded clone"))?;
+        if !self.started.insert(branch.attempt.id.clone()) {
+            return Err(CellError::ServerRestarted);
+        }
+        let _parent_lock = lock_branch(
+            &owned.attempt,
+            &owned.data_dir,
+            &owned.seed.snapshot,
+            owned.guid,
+        )?;
+        launch(owned, options)
+    }
 }
 
 impl Cell for LocalCell {
@@ -83,29 +112,18 @@ impl Cell for LocalCell {
         if seed.capture != Capture::Log {
             return Err(mismatch("unsupported capture kind"));
         }
-        let branch = zfs::clone(seed, attempt)?;
+        let (branch, guid) = zfs::clone(seed, attempt)?;
         self.branch = Some(OwnedBranch {
             attempt: attempt.clone(),
             data_dir: branch.data_dir.clone(),
             seed: seed.clone(),
+            guid,
         });
         Ok(branch)
     }
 
     fn start(&mut self, branch: &Branch, options: &StartOptions) -> Result<Postmaster> {
-        let owned = self
-            .branch
-            .as_ref()
-            .filter(|owned| {
-                owned.attempt.id == branch.attempt.id
-                    && owned.attempt.dataset == branch.attempt.dataset
-                    && owned.data_dir == branch.data_dir
-            })
-            .ok_or_else(|| unfinished("the branch does not match the cell's recorded clone"))?;
-        if !self.started.insert(branch.attempt.id.clone()) {
-            return Err(CellError::ServerRestarted);
-        }
-        launch(owned, options)
+        self.start_with_lock(branch, options, zfs::lock_branch)
     }
 
     fn ready(&mut self, postmaster: &mut Postmaster, seed: &Manifest) -> Result<StartupTimings> {
@@ -129,7 +147,7 @@ impl Cell for LocalCell {
                 "the attempt does not match the cell's recorded clone",
             ));
         }
-        zfs::destroy(attempt)?;
+        zfs::destroy(attempt, self.branch.as_ref().map(|owned| owned.guid))?;
         self.branch = None;
         Ok(())
     }
@@ -197,30 +215,6 @@ fn launch(branch: &OwnedBranch, options: &StartOptions) -> Result<Postmaster> {
     if !absent(&data.join("postmaster.pid"))? {
         return Err(unfinished("the branch already has a postmaster PID file"));
     }
-    let postgres = options.pg_bin.join("postgres");
-    if hex(&Sha256::digest(read(&postgres)?)) != branch.seed.pg_build_digest {
-        return Err(mismatch("the postgres binary differs from the seed"));
-    }
-    let names = ["postgresql.conf", "pg_hba.conf", "pg_ident.conf"];
-    let mut config_digest = Sha256::new();
-    for name in names {
-        config_digest.update(read(&data.join(name))?);
-    }
-    if hex(&config_digest.finalize()) != branch.seed.config_digest {
-        return Err(mismatch("the seed configuration differs from the manifest"));
-    }
-    let auto = data.join("postgresql.auto.conf");
-    let auto =
-        String::from_utf8(read(&auto)?).map_err(|_| mismatch("invalid postgresql.auto.conf"))?;
-    if auto
-        .lines()
-        .any(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
-    {
-        return Err(mismatch(
-            "the seed has active postgresql.auto.conf settings",
-        ));
-    }
-
     let uid = fs::metadata(data).map_err(|e| io_error(data, e))?.uid();
     let config_parent = options
         .config_file
@@ -270,7 +264,7 @@ fn launch(branch: &OwnedBranch, options: &StartOptions) -> Result<Postmaster> {
     {
         return Err(unfinished("the private socket directory must be empty"));
     }
-    let socket_text = socket_dir
+    socket_dir
         .to_str()
         .filter(|s| !s.contains([',', '"', '\n', '\r']))
         .ok_or_else(|| {
@@ -278,6 +272,35 @@ fn launch(branch: &OwnedBranch, options: &StartOptions) -> Result<Postmaster> {
                 "the socket directory cannot be represented as a single PostgreSQL socket path",
             )
         })?;
+
+    let mut options = options.clone();
+    options.socket_dir = socket_dir;
+    options.config_file = config.clone();
+    let lock = zfs::lock(data, &socket_path(&options))?;
+
+    let postgres = options.pg_bin.join("postgres");
+    if hex(&Sha256::digest(read(&postgres)?)) != branch.seed.pg_build_digest {
+        return Err(mismatch("the postgres binary differs from the seed"));
+    }
+    let names = ["postgresql.conf", "pg_hba.conf", "pg_ident.conf"];
+    let mut config_digest = Sha256::new();
+    for name in names {
+        config_digest.update(read(&data.join(name))?);
+    }
+    if hex(&config_digest.finalize()) != branch.seed.config_digest {
+        return Err(mismatch("the seed configuration differs from the manifest"));
+    }
+    let auto = data.join("postgresql.auto.conf");
+    let auto =
+        String::from_utf8(read(&auto)?).map_err(|_| mismatch("invalid postgresql.auto.conf"))?;
+    if auto
+        .lines()
+        .any(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+    {
+        return Err(mismatch(
+            "the seed has active postgresql.auto.conf settings",
+        ));
+    }
 
     let user = output(Command::new("id").arg("-un"))?;
     let user = user.trim();
@@ -315,21 +338,11 @@ fn launch(branch: &OwnedBranch, options: &StartOptions) -> Result<Postmaster> {
             let _ = log_result.send(capture_log(reader, file));
         })
         .map_err(|e| io_error(&log, e))?;
-    let mut options = options.clone();
-    options.socket_dir = PathBuf::from(socket_text);
-    options.config_file = config;
-    let parent = data
-        .parent()
-        .and_then(Path::parent)
-        .ok_or_else(|| unfinished("the branch data has no trial parent"))?;
-    let _parent_lock = zfs::shared(parent)?;
-    let (guard, lock) = zfs::lock(data, &socket_path(&options))?;
     let launch_wall = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
-        .map_err(|_| unfinished("clock is before the Unix epoch"));
+        .map_err(|_| unfinished("clock is before the Unix epoch"))?;
     let launched = Instant::now();
-    let spawn = (|| {
-        let launch_wall = launch_wall?;
+    let child = {
         if launched >= options.deadline || !absent(&data.join("postmaster.pid"))? {
             return Err(unfinished(
                 "the start deadline expired or the branch already has a postmaster",
@@ -346,7 +359,7 @@ fn launch(branch: &OwnedBranch, options: &StartOptions) -> Result<Postmaster> {
         ] {
             command.arg("-c").arg(path_setting(name, path));
         }
-        let child = command
+        command
             .args([
                 "-p",
                 &options.port.to_string(),
@@ -371,15 +384,7 @@ fn launch(branch: &OwnedBranch, options: &StartOptions) -> Result<Postmaster> {
             .stdout(Stdio::null())
             .stderr(stderr)
             .spawn()
-            .map_err(|e| io_error(&postgres, e))?;
-        Ok((child, launch_wall))
-    })();
-    let (child, launch_wall) = match spawn {
-        Ok(started) => started,
-        Err(error) => {
-            let _ = fs::remove_file(&guard);
-            return Err(error);
-        }
+            .map_err(|e| io_error(&postgres, e))?
     };
     Ok(Postmaster {
         child,
@@ -388,11 +393,10 @@ fn launch(branch: &OwnedBranch, options: &StartOptions) -> Result<Postmaster> {
         seed: branch.seed.clone(),
         log,
         log_done,
-        guard,
         launched,
         launch_wall,
         ready: None,
-        stopped: false,
+        stopped: None,
     })
 }
 
@@ -685,8 +689,8 @@ impl Postmaster {
     }
 
     fn stop(&mut self) -> Result<()> {
-        if self.stopped {
-            return if absent(&self.guard)? {
+        if let Some(clean) = self.stopped {
+            return if clean {
                 Ok(())
             } else {
                 Err(unfinished(
@@ -714,22 +718,20 @@ impl Postmaster {
                 let _ = self.child.kill();
                 self.stopped = wait(&mut self.child, Instant::now() + SHUTDOWN)
                     .map_err(|e| unfinished(e.to_string()))?
-                    .is_some();
+                    .map(|_| false);
                 return Err(unfinished(
                     "immediate shutdown timed out; the clone remains guarded",
                 ));
             };
             (status, signaled)
         };
-        self.stopped = true;
+        self.stopped = Some(false);
         let crashed = self.ready.is_some() && (!signaled || !status.success());
         let socket = socket_path(&self.options);
         let clean = absent(&socket)?
             && absent(&socket.with_extension(format!("{}.lock", self.options.port)))?
             && absent(&self.data_dir.join("postmaster.pid"))?;
-        if clean {
-            fs::remove_file(&self.guard).map_err(|e| io_error(&self.guard, e))?;
-        }
+        self.stopped = Some(clean);
         let captured = self
             .log_done
             .recv_timeout(SHUTDOWN)
@@ -761,7 +763,7 @@ fn copy_timings(value: &StartupTimings) -> StartupTimings {
 
 impl Drop for Postmaster {
     fn drop(&mut self) {
-        if !self.stopped {
+        if self.stopped.is_none() {
             let _ = self.stop();
         }
     }
@@ -873,6 +875,7 @@ mod tests {
                 attempt: attempt.clone(),
                 data_dir: data.clone(),
                 seed: seed.clone(),
+                guid: 42,
             }),
             ..LocalCell::default()
         };
@@ -888,7 +891,15 @@ mod tests {
             config_file: root.join("worker.conf"),
             deadline: Instant::now() + Duration::from_secs(2),
         };
-        let mut postmaster = cell.start(&branch, &options).expect("spawn fake child");
+        let mut postmaster = cell
+            .start_with_lock(&branch, &options, |attempt, data, origin, guid| {
+                assert_eq!(
+                    (attempt.id.as_str(), data, origin, guid),
+                    ("run", branch.data_dir.as_path(), seed.snapshot.as_str(), 42)
+                );
+                zfs::shared(&root)
+            })
+            .expect("spawn fake child");
         assert!(matches!(
             cell.ready(&mut postmaster, &seed),
             Err(CellError::Unfinished(_))
@@ -901,7 +912,12 @@ mod tests {
                 .and_then(|status| status.code()),
             Some(17)
         );
-        assert!(absent(&postmaster.guard).expect("clean attempt guard"));
+        assert_eq!(
+            fs::read_to_string(branch.data_dir.join(".tynbase-worker.lock"))
+                .expect("retained attempt guard"),
+            format!("{}\n", socket_path(&postmaster.options).display())
+        );
+        assert!(cell.stop(&mut postmaster).is_ok());
         assert!(matches!(
             cell.start(&branch, &options),
             Err(CellError::ServerRestarted)
