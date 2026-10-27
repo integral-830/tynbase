@@ -4,6 +4,7 @@
 Usage: ci/run <local|check|prep|clean-build>
        ci/run accept S000 --host H1 --host-facts <file>    (see ci/accept.py)
        ci/run accept S001 --host H1 --host-facts <file>    (see ci/accept_s001.py)
+       ci/run accept S002|S003 --help                     (see docs/host.md)
 Writes target/ci/<suite>/log.txt and result.json. Exit codes are in docs/testing.md.
 """
 import datetime
@@ -151,7 +152,8 @@ def clean_build(suite, out):
 
 def main():
     if sys.argv[1:2] == ["accept"]:
-        script = "accept_s001.py" if sys.argv[2:3] == ["S001"] else "accept.py"
+        step = sys.argv[2] if len(sys.argv) > 2 else ""
+        script = f"accept_{step.lower()}.py" if step in {"S001", "S002", "S003"} else "accept.py"
         os.execv(sys.executable, [*PY, str(ROOT / "ci" / script), *sys.argv[2:]])
     name = sys.argv[1] if len(sys.argv) == 2 else ""
     if name in NEEDS_HOST:

@@ -96,7 +96,7 @@ python3 ci/run accept S000 --host H1-reduced --host-facts ../host-facts.txt
 
 ## Small measured host, H1-S
 
-The same `--reduced` setup, run with `--host H1-S` for S000 and S001. It runs everything, the timing checks included, and every result names `H1-S`. Use it where the workload fits 4 vCPU, 32 GiB and one disk of at least 900 GB, with a 4 vCPU load host.
+The same `--reduced` setup, run with `--host H1-S` for S000 and S001. It runs everything, the timing checks included, and every result names `H1-S`. Use it where the workload fits 4 vCPU, 32 GiB and one disk of at least 900 GB, with a 4 vCPU load host. The measured host facts must report at least 4 vCPU and 30 GiB of Linux-visible RAM to allow for reserved memory.
 
 ```sh
 python3 ci/run accept S000 --host H1-S --host-facts ../host-facts.txt
@@ -164,6 +164,29 @@ sudo zfs list -H -o mountpoint,mounted tyn/seeds
 ```
 
 Confirm `/mnt/tyn-seeds` and `yes` before building. The builder checks the child has an absolute mounted directory before changing ownership or running `initdb`.
+
+### BM-12.b seed preparation
+
+On the measured host, as the non-root operator with delegated ZFS access, build `tynbase` in release mode from the clean measurement checkout. Run with the pinned Python and host facts from setup.
+
+```sh
+target/pins/python/bin/python3 ci/run accept S002 --host H1-S \
+  --host-facts target/host-facts.txt --tynbase target/release/tynbase
+```
+
+The runner first interrupts a scratch build after slot creation and checks that it publishes no manifest or snapshot. It then builds five fresh seeds. It verifies the full fixture, time from completed load to confirmed fast shutdown, 16 KiB table blocks and the read-only snapshot, and records the whole-build time separately. It destroys only its exact scratch datasets after the server is down. The samples, fixture checksums, manifests and host facts go to `bench/results/S002/<run-id>/`. The report gives the observed fixed limit comparison and leaves acceptance open for the baseline and the remaining S002 checks.
+
+## S003 branch checks and BM-04.a
+
+Use the same clean revision on both hosts. On the measured host, place the verified S002 manifest at `seeds/<id>.json`, keep the mounted `tyn/workers` parent, and build the release `tynbase` binary. On the load host, keep the stock PostgreSQL connection settings used for S000 and an SSH alias for the measured operator with its host key already verified.
+
+```sh
+target/pins/python/bin/python3 ci/run accept S003 --host H1-S --host-facts ../host-facts.txt \
+  --measured <ssh-alias> --remote-root <absolute-checkout> \
+  --tynbase target/release/tynbase --seed <id> --database tyn_orders
+```
+
+The load host reruns the stock K01–K20 checker, verifies K01's final rows in a branch, checks the seed checksum across 100 cycles and runs an isolated backend-crash drill. Branch verdicts K01–K20 and the test-build restart and killed-cell drills remain pending. The start run makes 200 fresh submissions and times each one to the flushed ready event at the load host. The component timings come from the same attempt, and a sample needs both a successful exit and every phase. Correctness results and benchmarks go to `tests/results/S003/<run-id>/` and `bench/results/S003/<run-id>/`. Check both `SHA256SUMS` files on export. Private per-attempt diagnostics remain on the measured host.
 
 ## Not yet tried on real hosts
 

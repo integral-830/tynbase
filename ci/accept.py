@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -83,6 +84,13 @@ def seal(folder):
     files = sorted(p for p in folder.rglob("*") if p.is_file() and p != folder / "SHA256SUMS")
     (folder / "SHA256SUMS").write_text("".join(
         f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(folder).as_posix()}\n" for p in files))
+
+
+def small_host_size(facts):
+    """H1-S has 32 GiB installed. Linux may reserve some of it at boot."""
+    cpus = re.search(r"^CPU\(s\):[ \t]+([0-9]+)[ \t]*$", facts, re.MULTILINE)
+    memory = re.search(r"^Mem:[ \t]+([0-9]+)[ \t]", facts, re.MULTILINE)
+    return bool(cpus and memory and int(cpus[1]) >= 4 and int(memory[1]) >= 30 * 2**30)
 
 
 class Accept:
@@ -221,6 +229,8 @@ class Accept:
                 not (host == "H1" and REDUCED_MARK in stated),
             "--host H1-reduced needs a host set up with --reduced": host != REDUCED or REDUCED_MARK in stated,
             "--host H1-S needs a host set up with --reduced": host != SMALL or REDUCED_MARK in stated,
+            "H1-S requires at least 4 vCPU and 30 GiB visible RAM in the measured host facts":
+                host != SMALL or small_host_size(stated),
             "--host-facts must name the facts file of the measured host":
                 bool(facts) and facts.is_file() and facts.stat().st_size > 0,
             "the tree has changes": not dirty,
@@ -263,7 +273,8 @@ class Accept:
 
     def cases(self):
         """K01 to K20 through the checker only. BM-01.c is counted from the same runs."""
-        result = {"budget": "BM-01.c", "due": len(CASES), "correct": 0, "false_passes": 0, "cases": []}
+        result = {"budget": "BM-01.c", "host": self.host or "dry", "due": len(CASES),
+                  "correct": 0, "false_passes": 0, "cases": []}
         for case in CASES:
             line = self.tool(case, [self.py, "-B", "tools/oracle/check.py", case])
             record = json.loads((ROOT / "fixtures" / "kcases" / f"{case}.json").read_text(encoding="utf-8"))
@@ -339,6 +350,7 @@ class Accept:
     def bm00b(self):
         """Count from run.json and return False if saturation prevents judging the delay."""
         counts = {"budget": "BM-00.b", "wrong_row": [], "delay": "not measured" if self.host == REDUCED else []}
+        counts["host"] = self.host or "dry"
         injections = (("wrong_row", "wrong-row"), ("delay", "delay:0.10"))
         # The wrong row is a correctness check. The delay is a timing check, which a reduced host leaves out.
         for name, inject in injections[:1] if self.host == REDUCED else injections:

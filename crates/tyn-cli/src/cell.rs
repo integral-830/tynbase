@@ -10,13 +10,16 @@
 //! seeds whose database differs from `tyn_orders`, or `TYN_PG_BIN` to select
 //! another installation of the pinned PostgreSQL version.
 //!
-//! Each run prints one JSON line of timings in microseconds, `null` where a
-//! phase did not finish. The private `/tmp/tyn-cell-<attempt>` directory stays
-//! after the run: the attempt record, the server logs and `script.log` with the
-//! script's output, each cut to its last 64 KiB. The clone itself is destroyed.
+//! A flushed JSON ready event precedes the script. The final JSON line records
+//! timings in microseconds, `null` where a phase did not finish. The private
+//! `/tmp/tyn-cell-<attempt>` directory keeps the attempt record, server logs
+//! and the bounded beginning and end of the script's output. Optional
+//! `--verify` runs an operator SQL file in a read-only control session and
+//! writes `verify.log`.
 
+use std::collections::VecDeque;
 use std::fs::{self, DirBuilder, File};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -26,20 +29,33 @@ use tyn_cell::postmaster::LocalCell;
 use tyn_cell::{Attempt, Cell, CellError, Manifest, StartOptions, StartupTimings};
 
 const KEPT_BYTES: u64 = 64 * 1024;
-pub const USAGE: &str = "usage: tynbase cell run --seed <id> --script <file>";
+pub const USAGE: &str = "usage: tynbase cell run --seed <id> --script <file> [--verify <file>]";
 
 pub fn run(args: &[&str]) -> Result<String, (u8, String)> {
-    let (manifest, script) = parse(args).map_err(|why| (2, format!("{why}\n{USAGE}")))?;
-    execute(&manifest, script).map_err(|why| (4, why))
+    let submitted = Instant::now();
+    let (manifest, script, verify) = parse(args).map_err(|why| (2, format!("{why}\n{USAGE}")))?;
+    execute(&manifest, script, verify, submitted).map_err(|why| (4, why))
 }
 
-fn parse<'a>(args: &[&'a str]) -> Result<(PathBuf, &'a Path), &'static str> {
-    let (seed, script) = match args {
-        ["--seed", seed, "--script", script] | ["--script", script, "--seed", seed] => {
-            (*seed, *script)
+fn parse<'a>(args: &[&'a str]) -> Result<(PathBuf, &'a Path, Option<&'a Path>), &'static str> {
+    let (mut seed, mut script, mut verify) = (None, None, None);
+    let (pairs, remainder) = args.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err("each option needs a value");
+    }
+    for pair in pairs {
+        let field = match pair[0] {
+            "--seed" => &mut seed,
+            "--script" => &mut script,
+            "--verify" => &mut verify,
+            _ => return Err("unknown option"),
+        };
+        if pair[1].is_empty() || field.replace(pair[1]).is_some() {
+            return Err("each option needs one nonempty value");
         }
-        _ => return Err("expected one --seed and one --script"),
-    };
+    }
+    let seed = seed.ok_or("--seed is required")?;
+    let script = script.ok_or("--script is required")?;
     if !seed.starts_with(|c: char| c.is_ascii_alphanumeric())
         || !seed
             .bytes()
@@ -47,25 +63,34 @@ fn parse<'a>(args: &[&'a str]) -> Result<(PathBuf, &'a Path), &'static str> {
     {
         return Err("invalid local seed ID");
     }
-    if script.is_empty() {
-        return Err("--script needs a file");
-    }
     Ok((
         Path::new("seeds").join(format!("{seed}.json")),
         Path::new(script),
+        verify.map(Path::new),
     ))
 }
 
-fn execute(manifest: &Path, script: &Path) -> Result<String, String> {
-    let seed =
-        Manifest::read(&fs::read(manifest).map_err(|e| format!("{}: {e}", manifest.display()))?)
-            .map_err(|e| e.to_string())?;
-    let script = script
+fn sql_file(path: &Path) -> Result<PathBuf, String> {
+    let script = path
         .canonicalize()
-        .map_err(|e| format!("{}: {e}", script.display()))?;
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     if !script.is_file() {
         return Err(format!("{} is not a SQL file", script.display()));
     }
+    Ok(script)
+}
+
+fn execute(
+    manifest: &Path,
+    script: &Path,
+    verify: Option<&Path>,
+    submitted: Instant,
+) -> Result<String, String> {
+    let seed =
+        Manifest::read(&fs::read(manifest).map_err(|e| format!("{}: {e}", manifest.display()))?)
+            .map_err(|e| e.to_string())?;
+    let script = sql_file(script)?;
+    let verify = verify.map(sql_file).transpose()?;
     let pg_bin = std::env::var_os("TYN_PG_BIN").map_or_else(
         || PathBuf::from("/usr/lib/postgresql/18/bin"),
         PathBuf::from,
@@ -115,10 +140,10 @@ fn execute(manifest: &Path, script: &Path) -> Result<String, String> {
     let mut cell = LocalCell::default();
     let script_log = work_dir.join("script.log");
     let (mut clone, mut to_ready, mut phases, mut removal_from) = (None, None, None, None);
-    let submitted = Instant::now();
     let result = (|| {
+        let clone_from = Instant::now();
         let branch = Cell::clone(&mut cell, &seed, &attempt).map_err(|e| cell_error("clone", e))?;
-        clone = Some(submitted.elapsed());
+        clone = Some(clone_from.elapsed());
         let options = StartOptions {
             pg_bin,
             database,
@@ -135,7 +160,13 @@ fn execute(manifest: &Path, script: &Path) -> Result<String, String> {
             .map_err(|e| cell_error("ready", e))
             .and_then(|timings| {
                 (to_ready, phases) = (Some(submitted.elapsed()), Some(timings));
-                run_script(&options, &script, &script_log)
+                write_ready(io::stdout().lock(), &attempt.id, port)
+                    .map_err(|e| format!("write ready event: {e}"))?;
+                run_script(&options, &script, &script_log, false)?;
+                if let Some(verify) = &verify {
+                    run_script(&options, verify, &work_dir.join("verify.log"), true)?;
+                }
+                Ok(())
             });
         removal_from = Some(Instant::now());
         let stopped = cell
@@ -160,6 +191,14 @@ fn execute(manifest: &Path, script: &Path) -> Result<String, String> {
         seed.seed_id,
         script_log.display()
     ))
+}
+
+fn write_ready(mut out: impl Write, attempt: &str, port: u16) -> io::Result<()> {
+    writeln!(
+        out,
+        "{{\"event\":\"ready\",\"attempt\":\"{attempt}\",\"port\":{port}}}"
+    )?;
+    out.flush()
 }
 
 fn timing_line(
@@ -187,7 +226,7 @@ fn timing_line(
 }
 
 /// Cut every file in `dir` to its last `limit` bytes.
-// shortcut: cut after the run, so a noisy script can fill /tmp while it runs; cap while writing if that happens.
+// shortcut: server logs are trimmed after the run; cap them during startup if they grow too large.
 fn keep_tails(dir: &Path, limit: u64) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -207,14 +246,21 @@ fn valid_database(name: &str) -> bool {
     !name.trim().is_empty() && !name.contains('=') && !name.contains("://")
 }
 
-fn run_script(options: &StartOptions, script: &Path, log: &Path) -> Result<(), String> {
+fn run_script(
+    options: &StartOptions,
+    script: &Path,
+    log: &Path,
+    verify: bool,
+) -> Result<(), String> {
     // Keep client-side commands such as changing the connection out of SQL files.
     let key = hex(&random_bytes().map_err(|e| format!("SQL script restriction key: {e}"))?);
-    let out = File::create(log).map_err(|e| format!("{}: {e}", log.display()))?;
-    let err = out
+    let mut out = File::create(log).map_err(|e| format!("{}: {e}", log.display()))?;
+    let (reader, writer) = io::pipe().map_err(|e| format!("create psql output pipe: {e}"))?;
+    let err = writer
         .try_clone()
-        .map_err(|e| format!("{}: {e}", log.display()))?;
-    let status = Command::new(options.pg_bin.join("psql"))
+        .map_err(|e| format!("duplicate psql output pipe: {e}"))?;
+    let mut command = Command::new(options.pg_bin.join("psql"));
+    command
         .env_clear()
         .args(["-X", "-w", "-v", "ON_ERROR_STOP=1", "-h"])
         .arg(&options.socket_dir)
@@ -222,21 +268,64 @@ fn run_script(options: &StartOptions, script: &Path, log: &Path) -> Result<(), S
             "-p",
             &options.port.to_string(),
             "-U",
-            "tyn_agent",
+            if verify { "tyn_control" } else { "tyn_agent" },
             "-d",
             &options.database,
-        ])
+        ]);
+    if verify {
+        command
+            .env("PGOPTIONS", "-c default_transaction_read_only=on")
+            .args([
+                "-qAt",
+                "--single-transaction",
+                "-c",
+                "SET TRANSACTION READ ONLY",
+            ]);
+    }
+    let mut child = command
         .args(["-c", &format!("\\restrict {key}"), "-f"])
         .arg(script)
         .stdin(Stdio::null())
-        .stdout(out)
+        .stdout(writer)
         .stderr(err)
-        .status()
+        .spawn()
         .map_err(|e| format!("start psql: {e}"))?;
+    drop(command);
+    let copied = keep_head_and_tail(reader, &mut out, KEPT_BYTES as usize);
+    if copied.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(|e| format!("wait for psql: {e}"))?;
+    copied.map_err(|e| format!("capture {}: {e}", log.display()))?;
     if !status.success() {
         return Err(format!("SQL script did not finish successfully ({status})"));
     }
     Ok(())
+}
+
+fn keep_head_and_tail(
+    mut input: impl Read,
+    mut output: impl Write,
+    limit: usize,
+) -> io::Result<()> {
+    let mut head = limit / 2;
+    let tail_limit = limit - head;
+    let mut tail = VecDeque::with_capacity(tail_limit);
+    let mut buffer = [0; 8192];
+    loop {
+        let read = input.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        let first = read.min(head);
+        output.write_all(&buffer[..first])?;
+        head -= first;
+        tail.extend(&buffer[first..read]);
+        tail.drain(..tail.len().saturating_sub(tail_limit));
+    }
+    let (first, second) = tail.as_slices();
+    output.write_all(first)?;
+    output.write_all(second)
 }
 
 fn random_bytes() -> io::Result<[u8; 16]> {
@@ -267,12 +356,29 @@ fn with_cleanup<T>(work: Result<T, String>, cleanup: Result<(), String>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn seed_ids_select_one_local_manifest() {
         assert_eq!(
             parse(&["--script", "case.sql", "--seed", "dev-01_a"]),
-            Ok((PathBuf::from("seeds/dev-01_a.json"), Path::new("case.sql")))
+            Ok((
+                PathBuf::from("seeds/dev-01_a.json"),
+                Path::new("case.sql"),
+                None
+            ))
+        );
+        assert_eq!(
+            parse(&[
+                "--verify",
+                "check.sql",
+                "--seed",
+                "dev",
+                "--script",
+                "case.sql"
+            ])
+            .map(|(_, _, verify)| verify),
+            Ok(Some(Path::new("check.sql")))
         );
         for seed in ["", "..", "../dev", "/dev", "-x", "dev.json", "é"] {
             assert_eq!(
@@ -283,10 +389,25 @@ mod tests {
             );
         }
         assert!(parse(&["--seed", "dev", "--seed", "other"]).is_err());
+        assert!(
+            parse(&[
+                "--seed", "dev", "--script", "a", "--verify", "x", "--verify", "y"
+            ])
+            .is_err()
+        );
     }
 
     #[test]
     fn timings_are_one_json_line_and_diagnostics_keep_their_end() {
+        let mut ready = Vec::new();
+        write_ready(&mut ready, "a1", 5432).expect("ready event");
+        assert_eq!(
+            ready,
+            b"{\"event\":\"ready\",\"attempt\":\"a1\",\"port\":5432}\n"
+        );
+        let mut log = Vec::new();
+        keep_head_and_tail(&b"abcdefghij"[..], &mut log, 6).expect("bounded log");
+        assert_eq!(log, b"abchij");
         let ms = Duration::from_millis;
         let phases = StartupTimings {
             launch_to_first_log: ms(1),
@@ -329,5 +450,30 @@ mod tests {
             ),
             Err("script failed; stop: server_restarted".into())
         );
+    }
+
+    #[test]
+    fn verification_uses_a_separate_read_only_controller_command() {
+        let directory = std::env::temp_dir().join(format!("tyn-verify-{}", std::process::id()));
+        fs::create_dir(&directory).expect("test directory");
+        let psql = directory.join("psql");
+        fs::write(&psql, b"#!/bin/sh\nprintf '%s\\n' \"$PGOPTIONS\" \"$@\"\n")
+            .expect("fake client");
+        fs::set_permissions(&psql, fs::Permissions::from_mode(0o700)).expect("executable client");
+        let options = StartOptions {
+            pg_bin: directory.clone(),
+            database: "test".into(),
+            socket_dir: directory.join("socket"),
+            port: 5432,
+            config_file: directory.join("config"),
+            deadline: Instant::now(),
+        };
+        let log = directory.join("verify.log");
+        run_script(&options, Path::new("checks.sql"), &log, true).expect("verification client");
+        let output = fs::read_to_string(log).expect("client arguments");
+        assert!(output.starts_with("-c default_transaction_read_only=on\n"));
+        assert!(output.contains("-U\ntyn_control\n"));
+        assert!(output.contains("--single-transaction\n-c\nSET TRANSACTION READ ONLY\n"));
+        fs::remove_dir_all(directory).expect("test cleanup");
     }
 }

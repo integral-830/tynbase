@@ -47,7 +47,8 @@ class Runner(unittest.TestCase):
             self.suite().tests("no_such_test_*.py")
 
     def test_accept_replaces_the_runner_process(self):
-        for step, script in (("S000", "accept.py"), ("S001", "accept_s001.py")):
+        for step, script in (("S000", "accept.py"), ("S001", "accept_s001.py"),
+                             ("S002", "accept_s002.py"), ("S003", "accept_s003.py")):
             with self.subTest(step=step):
                 args = [step, "--host", "H1", "--host-facts", "facts.txt"]
                 with (mock.patch.object(sys, "argv", ["ci/run", "accept", *args]),

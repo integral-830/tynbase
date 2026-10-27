@@ -163,7 +163,7 @@ class Rehearsal(unittest.TestCase):
     def test_a_small_host_runs_and_a_timing_miss_decides_nothing(self):
         def reduced(hosts):
             facts = hosts.root / "facts.txt"
-            facts.write_text(f"{accept.REDUCED_MARK}\n" + facts.read_text())
+            facts.write_text(f"{accept.REDUCED_MARK}\nCPU(s): 4\nMem: {31 * 2**30} 0 0\n" + facts.read_text())
 
         def missed(hosts):
             reduced(hosts)

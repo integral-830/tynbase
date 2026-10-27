@@ -225,7 +225,7 @@ class Rehearsal(unittest.TestCase):
 
     def reduced(self, hosts):
         facts = hosts.root / "facts.txt"
-        facts.write_text(f"{accept.REDUCED_MARK}\n" + facts.read_text())
+        facts.write_text(f"{accept.REDUCED_MARK}\nCPU(s): 4\nMem: {31 * 2**30} 0 0\n" + facts.read_text())
 
     def test_a_reduced_host_runs_no_timing_check_and_says_so(self):
         status, run, hosts, root = self.run_accept(self.reduced, host="H1-reduced")
