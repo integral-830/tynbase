@@ -14,7 +14,7 @@
 //! timings in microseconds, `null` where a phase did not finish. The private
 //! `/tmp/tyn-cell-<attempt>` directory keeps the attempt record, server logs
 //! and the bounded beginning and end of the script's output. Optional
-//! `--verify` runs an operator SQL file in a read-only control session and
+//! `--verify` runs an operator SQL file in a fresh read-only agent session and
 //! writes `verify.log`.
 
 use std::collections::VecDeque;
@@ -268,7 +268,7 @@ fn run_script(
             "-p",
             &options.port.to_string(),
             "-U",
-            if verify { "tyn_control" } else { "tyn_agent" },
+            "tyn_agent",
             "-d",
             &options.database,
         ]);
@@ -453,7 +453,7 @@ mod tests {
     }
 
     #[test]
-    fn verification_uses_a_separate_read_only_controller_command() {
+    fn verification_uses_a_separate_read_only_agent_command() {
         let directory = std::env::temp_dir().join(format!("tyn-verify-{}", std::process::id()));
         fs::create_dir(&directory).expect("test directory");
         let psql = directory.join("psql");
@@ -469,10 +469,16 @@ mod tests {
             deadline: Instant::now(),
         };
         let log = directory.join("verify.log");
+        let script_log = directory.join("script.log");
+        run_script(&options, Path::new("script.sql"), &script_log, false).expect("agent client");
         run_script(&options, Path::new("checks.sql"), &log, true).expect("verification client");
+        let script = fs::read_to_string(script_log).expect("script arguments");
         let output = fs::read_to_string(log).expect("client arguments");
+        assert!(script.contains("-U\ntyn_agent\n"));
+        assert!(script.ends_with("-f\nscript.sql\n"));
         assert!(output.starts_with("-c default_transaction_read_only=on\n"));
-        assert!(output.contains("-U\ntyn_control\n"));
+        assert!(output.contains("-U\ntyn_agent\n"));
+        assert!(output.ends_with("-f\nchecks.sql\n"));
         assert!(output.contains("--single-transaction\n-c\nSET TRANSACTION READ ONLY\n"));
         fs::remove_dir_all(directory).expect("test cleanup");
     }

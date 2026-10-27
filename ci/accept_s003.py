@@ -2,6 +2,7 @@
 """Drive S003 correctness checks and BM-04.a from the load host."""
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -17,6 +18,7 @@ import uuid
 from pathlib import Path
 
 from accept import CASES, EXIT, REDUCED_MARK, REHEARSAL_MARK, ROOT, SMALL, Stop, seal, small_host_size
+from accept_s002 import clean_head, dataset_properties, measured_versions, release_build, stop_group
 from generate import CHECKSUM
 
 STARTS = 200
@@ -33,8 +35,9 @@ def write(path, value):
     path.write_text(json.dumps(value, indent=1) + "\n", encoding="utf-8")
 
 
-def response(*command, **kwargs):
-    return subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=FINISH_TIMEOUT, **kwargs)
+def response(*command, timeout=FINISH_TIMEOUT, **kwargs):
+    return subprocess.run(command, cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          timeout=timeout, **kwargs)
 
 
 def checked(*command, **kwargs):
@@ -47,18 +50,21 @@ def checked(*command, **kwargs):
 class Remote:
     def __init__(self, options):
         self.settings = options
+        self.attempts = []
+        self.seen = set()
 
     def command(self, *parts):
         remote = f"cd {shlex.quote(self.settings.remote_root)} && exec {shlex.join(map(str, parts))}"
-        return ["ssh", "-o", "BatchMode=yes", "--", self.settings.measured, remote]
+        return ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StdinNull=no",
+                "--", self.settings.measured, remote]
 
     def helper(self, *parts, **kwargs):
         return checked(*self.command("target/pins/python/bin/python3", "-B", "ci/accept_s003.py", *parts), **kwargs)
 
-    def cell(self, script, verify=None):
+    def cell(self, directory, script, verify=None):
         options = self.settings
-        command = self.command("env", f"PGDATABASE={options.database}", f"TYN_PG_BIN={options.pg_bin}",
-                               options.tynbase, "cell", "run", "--seed", options.seed, "--script", script,
+        command = self.command("target/pins/python/bin/python3", "-B", "ci/accept_s003.py", "_cell",
+                               directory, options.database, options.pg_bin, options.seed, script,
                                *(["--verify", verify] if verify else []))
         return CellRun(command)
 
@@ -69,14 +75,22 @@ class CellRun:
 
     def __enter__(self):
         self.submitted = time.monotonic_ns()
-        self.process = subprocess.Popen(self.command, stdin=subprocess.DEVNULL,
+        self.process = subprocess.Popen(self.command, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        # Keep the SSH input open when communicate() drains the output. EOF cancels the remote cell.
+        self.watch, self.process.stdin = self.process.stdin, None
+        self.drained = False
+        self.errors = b""
         return self
 
     def __exit__(self, *_):
-        if self.process.poll() is None:
-            self.process.kill()
-        self.process.communicate()
+        self.watch.close()
+        if not self.drained:
+            try:
+                _, self.errors = self.process.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                _, self.errors = self.process.communicate()
 
     def ready(self):
         deadline = self.submitted + READY_TIMEOUT * 10**9
@@ -102,6 +116,7 @@ class CellRun:
 
     def finish(self, attempt, crashed=False):
         output, errors = self.process.communicate(timeout=FINISH_TIMEOUT)
+        self.drained, self.errors = True, errors
         lines = (self.pending + output).splitlines()
         if not lines:
             raise ValueError("cell produced no final timings")
@@ -118,6 +133,24 @@ class CellRun:
         return {key: timings.get(key) for key in TIMINGS}
 
 
+def remote_cell(directory, database, pg_bin, seed, script, *verify):
+    binary = fixture_directory(directory) / "tynbase"
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, lambda *_: sys.exit(EXIT["unfinished"]))
+    process = subprocess.Popen([binary, "cell", "run", "--seed", seed, "--script", script, *verify],
+                               env={**os.environ, "PGDATABASE": database, "TYN_PG_BIN": pg_bin},
+                               stdin=subprocess.DEVNULL, start_new_session=True)
+    deadline = time.monotonic() + READY_TIMEOUT + FINISH_TIMEOUT
+    try:
+        while (status := process.poll()) is None:
+            if time.monotonic() >= deadline or select.select([sys.stdin], [], [], 0.1)[0]:
+                print("remote cell canceled or timed out", file=sys.stderr)
+                return EXIT["unfinished"]
+        return status if status >= 0 else EXIT["unfinished"]
+    finally:
+        stop_group(process)
+
+
 def attempt_path(attempt):
     if not re.fullmatch(r"[0-9a-f]{32}", attempt):
         raise ValueError("invalid attempt ID")
@@ -128,16 +161,21 @@ def attempt_path(attempt):
     return path
 
 
-def evidence(attempt, verify):
-    directory = attempt_path(attempt)
+def recorded_dataset(directory, attempt):
     recorded, dataset = (directory / "attempt").read_text().splitlines()
     if recorded != attempt or not re.fullmatch(rf"[a-zA-Z0-9_.-]+/workers/{attempt}", dataset):
         raise ValueError("invalid recorded dataset")
+    return dataset
+
+
+def evidence(attempt, verify):
+    directory = attempt_path(attempt)
+    dataset = recorded_dataset(directory, attempt)
     present = checked("sudo", "-n", "zfs", "list", "-H", "-r", "-o", "name", dataset.rsplit("/", 1)[0]).splitlines()
-    if dataset in present or any((directory / "socket").glob(".s.PGSQL.*")):
-        raise ValueError("attempt left a dataset or socket behind")
+    cleaned = {"dataset": dataset, "dataset_present": dataset in present,
+               "socket_entries": sum(1 for _ in (directory / "socket").glob(".s.PGSQL.*"))}
     rows = (directory / "verify.log").read_text().splitlines() if verify else []
-    print(json.dumps(rows))
+    print(json.dumps({"cleanup": cleaned, "rows": rows}))
 
 
 def crash(attempt, port, database, pg_bin):
@@ -163,10 +201,15 @@ def crash(attempt, port, database, pg_bin):
     raise RuntimeError("the private crash-test backend did not reach its wait")
 
 
-def fixture_scripts(directory):
+def fixture_directory(directory):
     path = Path(directory)
     if not re.fullmatch(r"/tmp/tyn-s003-[0-9a-f]{32}", directory):
         raise ValueError("invalid S003 fixture directory")
+    return path
+
+
+def fixture_scripts(directory):
+    path = fixture_directory(directory)
     path.mkdir(mode=0o700)
     (path / "noop.sql").write_text("SELECT 1;\n")
     (path / "seed.sql").write_text("SELECT count(*) FROM public.orders;\n" + CHECKSUM)
@@ -175,6 +218,32 @@ def fixture_scripts(directory):
                                     "WITH orders AS (SELECT id, CASE WHEN id = 7 THEN 0 ELSE status END AS status, "
                                     "pad FROM public.orders)\n" + CHECKSUM)
     (path / "crash.sql").write_text("SET application_name = 'tyn_accept_s003_crash';\nSELECT pg_sleep(60);\n")
+    (path / "properties.sql").write_text("SELECT pg_sleep(15);\n")
+
+
+def seed_path(seed):
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", seed):
+        raise ValueError("invalid local seed ID")
+    return Path("seeds") / f"{seed}.json"
+
+
+def seed_receipt(path):
+    data = (ROOT / path).read_bytes()
+    manifest = json.loads(data)
+    dataset = manifest["dataset"]
+    if not re.fullmatch(r"tyn/seeds/[a-zA-Z0-9_.-]+", dataset) or manifest["snapshot"] != f"{dataset}@seed":
+        raise ValueError("the manifest must refer to a measured seed snapshot")
+    keys = ("seed_id", "dataset", "snapshot", "manifest_digest", "system_identifier", "start_position", "pg_version")
+    return {**{k: manifest[k] for k in keys}, "file_sha256": hashlib.sha256(data).hexdigest(),
+            "properties": dataset_properties(dataset), "workers": dataset_properties("tyn/workers")}
+
+
+def prepare(directory, pg_bin, host, seed, sha):
+    path = seed_path(seed)
+    versions = measured_versions(pg_bin, host)
+    fixture_scripts(directory)
+    built = release_build(Path(directory), sha, path)
+    print(json.dumps({"versions": versions, "build": built, "seed": seed_receipt(path)}))
 
 
 def ranks(samples):
@@ -184,24 +253,87 @@ def ranks(samples):
     return {"p95_ns": ordered[189], "lower_ns": ordered[-18], "upper_ns": ordered[-4]}
 
 
-def run_once(remote, script, verify=None, inject_crash=False):
-    with remote.cell(script, verify) as cell:
-        event, elapsed = cell.ready()
-        attempt = event["attempt"]
-        if inject_crash:
-            remote.helper("_crash", attempt, event["port"], remote.settings.database, remote.settings.pg_bin)
-        timing = cell.finish(attempt, inject_crash)
-    rows = json.loads(remote.helper("_evidence", attempt, "verify" if verify else "none"))
-    return {"attempt": attempt, "client_ready_ns": elapsed, **timing}, rows
+def note_attempt(receipt, seen, attempt):
+    receipt["attempt"] = attempt
+    if attempt in seen:
+        receipt.update(duplicate_attempt=True, status="mismatch", error="duplicate attempt ID")
+        raise Stop("mismatch", "the runner received a duplicate attempt ID")
+    seen.add(attempt)
+
+
+def run_once(remote, directory, script, label, verify=None, inject_crash=False):
+    receipt = {"sequence": len(remote.attempts) + 1, "check": label, "status": "unfinished"}
+    remote.attempts.append(receipt)
+    try:
+        with remote.cell(directory, script, verify) as cell:
+            event, elapsed = cell.ready()
+            attempt = event["attempt"]
+            note_attempt(receipt, remote.seen, attempt)
+            receipt["client_ready_ns"] = elapsed
+            if inject_crash:
+                remote.helper("_crash", attempt, event["port"], remote.settings.database, remote.settings.pg_bin)
+            if label == "branch_properties":
+                receipt["dataset_properties"] = json.loads(remote.helper("_properties", attempt, timeout=12))
+            timing = cell.finish(attempt, inject_crash)
+            receipt.update(timing)
+        observed = json.loads(remote.helper("_evidence", attempt, "verify" if verify else "none"))
+        receipt["cleanup"] = observed["cleanup"]
+        if observed["cleanup"]["dataset_present"] or observed["cleanup"]["socket_entries"]:
+            raise Stop("mismatch", "attempt left a dataset or socket behind")
+        receipt["status"] = "match"
+        return {"attempt": attempt, "client_ready_ns": elapsed, **timing}, observed["rows"]
+    except (OSError, ValueError, RuntimeError, Stop, subprocess.SubprocessError, SystemExit, KeyboardInterrupt) as error:
+        receipt["error"] = failure_reason(error)
+        if isinstance(error, Stop):
+            receipt["status"] = error.status
+        if "attempt" not in receipt and "cell" in locals():
+            found = re.search(rb"^attempt ([0-9a-f]{32}) dataset ", cell.errors, re.M)
+            if found:
+                note_attempt(receipt, remote.seen, found[1].decode("ascii"))
+        if "attempt" in receipt and "cleanup" not in receipt and not receipt.get("duplicate_attempt"):
+            try:
+                checked_cleanup = remote.helper("_evidence", receipt["attempt"], "none", timeout=8)
+                receipt["cleanup"] = json.loads(checked_cleanup)["cleanup"]
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                receipt["cleanup"] = "unconfirmed"
+        raise
+    finally:
+        if "cell" in locals():
+            receipt["exit_code"] = cell.process.returncode
+        write(remote.attempts_path, remote.attempts)
+
+
+def failure_reason(error):
+    if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
+        return "the runner timed out"
+    if isinstance(error, (SystemExit, KeyboardInterrupt)):
+        return "the runner was interrupted"
+    return str(error)
+
+
+def timing_result(timing):
+    timing.update(ranks([sample["client_ready_ns"] for sample in timing["samples"]]))
+    outcome = ("match" if timing["upper_ns"] <= LIMIT_NS else
+               "mismatch" if timing["host"] == "H1" and timing["lower_ns"] > LIMIT_NS else "inconclusive")
+    timing.update(absolute_outcome=outcome, status="inconclusive")
+    return "mismatch" if outcome == "mismatch" else "inconclusive"
 
 
 def main(args):
     helper = args[:1]
-    if helper == ["_fixtures"]:
-        fixture_scripts(args[1])
+    if helper == ["_prepare"]:
+        prepare(*args[1:])
         return 0
+    if helper == ["_manifest"]:
+        print(seed_receipt(seed_path(args[1]))["file_sha256"])
+        return 0
+    if helper == ["_cell"]:
+        return remote_cell(*args[1:])
     if helper == ["_evidence"]:
         evidence(args[1], args[2] == "verify")
+        return 0
+    if helper == ["_properties"]:
+        print(json.dumps(dataset_properties(recorded_dataset(attempt_path(args[1]), args[1]))))
         return 0
     if helper == ["_crash"]:
         crash(*args[1:])
@@ -212,7 +344,6 @@ def main(args):
     parser.add_argument("--host-facts", type=Path, required=True)
     parser.add_argument("--measured", required=True, help="SSH alias of the measured host")
     parser.add_argument("--remote-root", required=True)
-    parser.add_argument("--tynbase", required=True, help="path to the built binary on the measured host")
     parser.add_argument("--pg-bin", default="/usr/lib/postgresql/18/bin")
     parser.add_argument("--seed", required=True)
     parser.add_argument("--database", default="tyn_orders")
@@ -228,24 +359,14 @@ def main(args):
             raise ValueError("host facts do not describe the selected measurement host")
         if options.host == SMALL and (REDUCED_MARK not in facts or not small_host_size(facts)):
             raise ValueError("H1-S requires reduced setup, at least 4 vCPU and 30 GiB visible RAM")
-        sha = checked("git", "rev-parse", "HEAD").strip()
-        if sha != checked(*remote.command("git", "rev-parse", "HEAD")).strip():
-            raise ValueError("load and measured hosts have different build revisions")
-        dirty = ("git", "status", "--porcelain", "--", ".", ":(exclude)bench/results", ":(exclude)tests/results")
-        if checked(*dirty).strip() or checked(*remote.command(*dirty)).strip():
-            raise ValueError("load and measured checkouts must be clean")
+        seed_path(options.seed)
+        sha = clean_head()
         boot_file = Path("/proc/sys/kernel/random/boot_id")
         if boot_file.read_text().strip() == checked(*remote.command("cat", boot_file)).strip():
             raise ValueError("BM-04.a needs a separate load host")
         pins = tomllib.loads((ROOT / "versions.toml").read_text())
-        kernel = checked(*remote.command("uname", "-r")).strip()
-        zfs = checked(*remote.command("cat", "/sys/module/zfs/version")).strip().split("-", 1)[0]
-        if (kernel != pins["kernel"]["release"] or zfs != pins["zfs"]["version"]
-                or platform.python_version() != pins["python"]["version"]):
-            raise ValueError("use the pinned kernel, ZFS and load-host Python")
-        binary_digest = checked(*remote.command("sha256sum", "--", options.tynbase)).split(maxsplit=1)[0]
-        if not re.fullmatch(r"[0-9a-f]{64}", binary_digest):
-            raise ValueError("invalid measured binary digest")
+        if platform.python_version() != pins["python"]["version"]:
+            raise ValueError("use the pinned load-host Python")
     except (OSError, RuntimeError, ValueError, IndexError, subprocess.SubprocessError) as error:
         print(f"accept S003: {error}", file=sys.stderr)
         return EXIT["usage"]
@@ -257,16 +378,23 @@ def main(args):
     cases.mkdir(parents=True)
     bench.mkdir(parents=True)
     (bench / "host-facts.txt").write_text(facts)
+    remote.attempts_path = cases / "attempts.json"
     correctness = {"host": options.host, "sha": sha, "run_id": run_id,
                    "branch_verdicts_pending": PENDING_CASES,
                    "faults_pending": ["manual postmaster restart after acknowledged commit", "cell killed before start"]}
     samples = []
     timing = {"benchmark": "BM-04.a", "profile": "P1", "host": options.host, "sha": sha,
-              "run_id": run_id, "binary_sha256": binary_digest, "limit_ns": LIMIT_NS, "samples": samples,
+              "run_id": run_id, "limit_ns": LIMIT_NS, "samples": samples, "status": "unfinished",
               "pending_checks": ["relative baseline", "small-template comparison"]}
     status = "unfinished"
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(EXIT["unfinished"]))
     try:
+        receipt = json.loads(remote.helper("_prepare", remote_dir, options.pg_bin, options.host, options.seed, sha, timeout=660))
+        if (receipt["build"]["sha"] != sha or receipt["build"]["profile"] != "release"
+                or not re.fullmatch(r"[0-9a-f]{64}", receipt["build"]["binary_sha256"])):
+            raise ValueError("invalid measured release build receipt")
+        timing.update(receipt, binary_sha256=receipt["build"]["binary_sha256"], load_python=platform.python_version())
+        correctness.update(receipt)
         checked_cases = response(sys.executable, "-B", "tools/oracle/check.py", "all")
         oracle = json.loads(checked_cases.stdout)
         if not isinstance(oracle, dict):
@@ -277,44 +405,45 @@ def main(args):
         if oracle.get("status") != "match" or oracle.get("cases") != dict.fromkeys(PENDING_CASES, "match"):
             raise Stop("mismatch", "the stock oracle did not match all 20 fixtures")
         correctness["stock_oracle"] = {"cases": oracle["cases"], "correct": len(PENDING_CASES), "false_passes": 0}
-        remote.helper("_fixtures", remote_dir)
-        _, before = run_once(remote, remote_dir / "noop.sql", remote_dir / "seed.sql")
-        _, branch = run_once(remote, "fixtures/kcases/k01.sql", remote_dir / "branch.sql")
+        _, before = run_once(remote, remote_dir, remote_dir / "noop.sql", "seed_before", remote_dir / "seed.sql")
+        _, branch = run_once(remote, remote_dir, "fixtures/kcases/k01.sql", "k01_final_rows", remote_dir / "branch.sql")
         fixture = json.loads((ROOT / "tests/cases/S002/expected.json").read_text())["fixture"]
         if before != [str(fixture["rows"]), fixture["checksum"]] or branch != ["1", *before]:
             raise Stop("mismatch", "K01 branch result or seed checksum differs from the expected fixture")
         correctness["k01_final_rows"] = "match"
         correctness["cycles_completed"] = 0
         for _ in range(CYCLES):
-            run_once(remote, "fixtures/kcases/k01.sql")
+            run_once(remote, remote_dir, "fixtures/kcases/k01.sql", "k01_cycle")
             correctness["cycles_completed"] += 1
             write(cases / "cases.json", correctness)
-        _, after = run_once(remote, remote_dir / "noop.sql", remote_dir / "seed.sql")
+        _, after = run_once(remote, remote_dir, remote_dir / "noop.sql", "seed_after", remote_dir / "seed.sql")
         if after != before:
             raise Stop("mismatch", "seed changed after 100 branch cycles")
         correctness["seed_checksum"] = "match"
-        run_once(remote, remote_dir / "crash.sql", inject_crash=True)
+        run_once(remote, remote_dir, remote_dir / "properties.sql", "branch_properties")
+        correctness["branch_dataset_properties"] = remote.attempts[-1]["dataset_properties"]
+        run_once(remote, remote_dir, remote_dir / "crash.sql", "backend_crash", inject_crash=True)
         correctness["backend_crash"] = "server_restarted"
         for sequence in range(1, STARTS + 1):
             sample = {"sequence": sequence, "status": "unfinished"}
             samples.append(sample)
             try:
-                observed, _ = run_once(remote, remote_dir / "noop.sql")
+                observed, _ = run_once(remote, remote_dir, remote_dir / "noop.sql", "bm04a")
                 sample.update(observed, status="match")
             finally:
+                sample["attempt_receipt"] = len(remote.attempts)
                 write(bench / "run.json", timing)
-        timing.update(ranks([sample["client_ready_ns"] for sample in samples]))
-        timing["absolute_outcome"] = ("match" if timing["upper_ns"] <= LIMIT_NS else
-                                      "mismatch" if options.host == "H1" and timing["lower_ns"] > LIMIT_NS else "inconclusive")
-        status = "mismatch" if timing["absolute_outcome"] == "mismatch" else "inconclusive"
+        if remote.helper("_manifest", options.seed).strip() != receipt["seed"]["file_sha256"]:
+            raise Stop("mismatch", "the seed manifest changed during the run")
+        status = timing_result(timing)
     except Stop as error:
         status = error.status
         correctness["reason"] = str(error)
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError, SystemExit) as error:
-        correctness["reason"] = str(error)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError, SystemExit, KeyboardInterrupt) as error:
+        correctness["reason"] = failure_reason(error)
     finally:
-        timing["status"] = "unfinished" if "absolute_outcome" not in timing else timing["absolute_outcome"]
         correctness["status"] = status
+        write(remote.attempts_path, remote.attempts)
         write(cases / "cases.json", correctness)
         write(bench / "run.json", timing)
         seal(cases)

@@ -167,26 +167,26 @@ Confirm `/mnt/tyn-seeds` and `yes` before building. The builder checks the child
 
 ### BM-12.b seed preparation
 
-On the measured host, as the non-root operator with delegated ZFS access, build `tynbase` in release mode from the clean measurement checkout. Run with the pinned Python and host facts from setup.
+On the measured host, use the non-root operator with delegated ZFS access. Prepare the Cargo cache with the pinned toolchain and `cargo fetch --locked`. The runner builds a fresh release binary offline from the clean measurement checkout and records its digest, toolchain and live host versions. Run with the pinned Python and host facts from setup.
 
 ```sh
 target/pins/python/bin/python3 ci/run accept S002 --host H1-S \
-  --host-facts target/host-facts.txt --tynbase target/release/tynbase
+  --host-facts target/host-facts.txt
 ```
 
-The runner first interrupts a scratch build after slot creation and checks that it publishes no manifest or snapshot. It then builds five fresh seeds. It verifies the full fixture, time from completed load to confirmed fast shutdown, 16 KiB table blocks and the read-only snapshot, and records the whole-build time separately. It destroys only its exact scratch datasets after the server is down. The samples, fixture checksums, manifests and host facts go to `bench/results/S002/<run-id>/`. The report gives the observed fixed limit comparison and leaves acceptance open for the baseline and the remaining S002 checks.
+The runner first interrupts a scratch build after slot creation and checks that it publishes no manifest or snapshot. It then builds five fresh seeds. It verifies the full fixture, time from completed load to confirmed fast shutdown, 16 KiB table blocks and the read-only snapshot, and records the whole-build time separately. It checks for dependent clones before destroying the snapshot and destroys only its exact scratch dataset after the server is down. The samples, fixture checksums, manifests and host facts go to `bench/results/S002/<run-id>/`. The report gives the observed fixed limit comparison and leaves acceptance open for the baseline and the remaining S002 checks.
 
 ## S003 branch checks and BM-04.a
 
-Use the same clean revision on both hosts. On the measured host, place the verified S002 manifest at `seeds/<id>.json`, keep the mounted `tyn/workers` parent, and build the release `tynbase` binary. On the load host, keep the stock PostgreSQL connection settings used for S000 and an SSH alias for the measured operator with its host key already verified.
+Use the same clean revision on both hosts. On the measured host, place the verified S002 manifest at `seeds/<id>.json`, keep the mounted `tyn/workers` parent, and prepare the Cargo cache as for S002. On the load host, keep the stock PostgreSQL connection settings used for S000 and an SSH alias for the measured operator with its host key already verified.
 
 ```sh
 target/pins/python/bin/python3 ci/run accept S003 --host H1-S --host-facts ../host-facts.txt \
   --measured <ssh-alias> --remote-root <absolute-checkout> \
-  --tynbase target/release/tynbase --seed <id> --database tyn_orders
+  --seed <id> --database tyn_orders
 ```
 
-The load host reruns the stock K01–K20 checker, verifies K01's final rows in a branch, checks the seed checksum across 100 cycles and runs an isolated backend-crash drill. Branch verdicts K01–K20 and the test-build restart and killed-cell drills remain pending. The start run makes 200 fresh submissions and times each one to the flushed ready event at the load host. The component timings come from the same attempt, and a sample needs both a successful exit and every phase. Correctness results and benchmarks go to `tests/results/S003/<run-id>/` and `bench/results/S003/<run-id>/`. Check both `SHA256SUMS` files on export. Private per-attempt diagnostics remain on the measured host.
+The load host reruns the stock K01–K20 checker, verifies K01's final rows in a fresh agent session, checks the seed checksum across 100 cycles and runs an isolated backend-crash drill. Branch verdicts K01–K20 and the test-build restart and killed-cell drills remain pending. The start run makes 200 fresh submissions and times each one to the flushed ready event at the load host. A sample needs a unique attempt ID, a successful exit and every timing phase. The absolute timing observation is recorded while the benchmark verdict remains inconclusive pending the relative comparison. Correctness results, including incomplete attempts and their cleanup observations, go to `tests/results/S003/<run-id>/`. Benchmark results go to `bench/results/S003/<run-id>/`. Check both `SHA256SUMS` files on export. Private per-attempt diagnostics remain on the measured host. A timed-out submission cancels the remote process group and retains any recovery records.
 
 ## Not yet tried on real hosts
 

@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shlex
 import signal
 import subprocess
@@ -18,6 +19,8 @@ import uuid
 from pathlib import Path
 
 from accept import EXIT, REDUCED_MARK, REHEARSAL_MARK, ROOT, SMALL, Stop, seal, small_host_size
+from device import MIN_BYTES, REDUCED_BYTES
+from host_setup import arc_bytes
 
 HERE = Path(__file__).resolve()
 PARENT = "tyn/seeds"
@@ -37,6 +40,91 @@ def invoke(*command):
 
 def write(path, data):
     path.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
+
+
+def clean_head(seed_path=None):
+    changes = invoke("git", "status", "--porcelain", "--untracked-files=all", "--", ".",
+                     ":(exclude)bench/results", ":(exclude)tests/results").splitlines()
+    if any(seed_path is None or change != f"?? {seed_path}" for change in changes):
+        raise ValueError("the measurement checkout must be clean")
+    return invoke("git", "rev-parse", "HEAD").strip()
+
+
+def measured_versions(pg_bin, host):
+    pins = tomllib.loads((ROOT / "versions.toml").read_text())
+    versions = {"kernel": platform.release(), "python": platform.python_version(),
+                "zfs": Path("/sys/module/zfs/version").read_text().strip().split("-", 1)[0],
+                "postgresql": invoke(Path(pg_bin) / "postgres", "--version").split()[2]}
+    expected = {name: pins[name]["version"] for name in ("python", "zfs", "postgresql")}
+    if versions != {**expected, "kernel": pins["kernel"]["release"]}:
+        raise ValueError("the measured host must use the pinned kernel, ZFS, Python and PostgreSQL")
+    if host == SMALL and not small_host_size(invoke("lscpu") + "\n" + invoke("free", "-b")):
+        raise ValueError("the live H1-S host needs at least 4 vCPU and 30 GiB visible RAM")
+    devices = re.findall(r"^\s+(/dev/\S+)\s+ONLINE\s", invoke("sudo", "-n", "zpool", "status", "-LP", "tyn"), re.M)
+    if len(devices) != 1:
+        raise ValueError("the tyn pool needs one online data disk")
+    disk_bytes = int(invoke("lsblk", "-bndo", "SIZE", "-s", devices[0]).splitlines()[-1])
+    arc = int(Path("/sys/module/zfs/parameters/zfs_arc_max").read_text())
+    if disk_bytes < (REDUCED_BYTES if host == SMALL else MIN_BYTES) or arc != arc_bytes():
+        raise ValueError("the measured disk or live ZFS cache limit disagrees with host setup")
+    return {**versions, "disk_bytes": disk_bytes, "arc_max_bytes": arc,
+            "versions_sha256": hashlib.sha256((ROOT / "versions.toml").read_bytes()).hexdigest()}
+
+
+def release_build(directory, sha, seed_path=None):
+    if clean_head(seed_path) != sha:
+        raise ValueError("the measured revision changed before build")
+    version = tomllib.loads((ROOT / "versions.toml").read_text())["rust"]["version"]
+    tool = ("rustup", "run", version)
+    rust = invoke(*tool, "rustc", "--version").strip()
+    if not rust.startswith(f"rustc {version} "):
+        raise ValueError("the measured build must use pinned Rust")
+    cargo = invoke(*tool, "cargo", "--version").strip()
+    binary = directory / "tynbase"
+    with tempfile.TemporaryDirectory(prefix="cargo-", dir=directory) as target:
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("RUSTC", "CARGO_BUILD_"))
+               and k not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")}
+        process = subprocess.Popen([*tool, "cargo", "build", "--release", "--locked", "--offline",
+                                   "--bin", "tynbase", "--target-dir", target], cwd=ROOT, env=env,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   start_new_session=True)
+        try:
+            process.wait(timeout=600)
+        finally:
+            stop_group(process)
+        if process.returncode:
+            raise RuntimeError("pinned release build failed; prepare the measured checkout's Cargo cache")
+        (Path(target) / "release" / "tynbase").replace(binary)
+    if clean_head(seed_path) != sha:
+        raise ValueError("the measured revision changed during build")
+    return {"sha": sha, "profile": "release", "rust": rust, "cargo": cargo,
+            "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+            "cargo_lock_sha256": hashlib.sha256((ROOT / "Cargo.lock").read_bytes()).hexdigest()}
+
+
+def stop_group(process):
+    if process.returncode is not None:
+        return
+    # Keep the child unreaped until after the final signal so its group ID cannot be reused.
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            break
+        except PermissionError:
+            if process.poll() is None:
+                raise
+            break
+        if sig == signal.SIGTERM:
+            time.sleep(1)
+    process.wait()
+
+
+def dataset_properties(dataset):
+    names = ("recordsize", "readonly", "mounted", "mountpoint", "compression", "direct", "sync", "atime",
+             "quota", "referenced", "origin")
+    values = invoke("sudo", "-n", "zfs", "list", "-Hp", "-o", ",".join(names), dataset).rstrip("\n").split("\t")
+    return dict(zip(names, values, strict=True))
 
 
 def load_fixture(receipt):
@@ -77,12 +165,11 @@ def datasets():
 
 
 def verify_seed(options, dataset, manifest, relation):
-    properties = invoke("sudo", "-n", "zfs", "list", "-Hp", "-o", "recordsize,readonly,mounted,mountpoint", dataset)
-    recordsize, readonly, mounted, mount = properties.rstrip("\n").split("\t")
+    properties = dataset_properties(dataset)
     snapshots = {name for name in datasets() if name.startswith(f"{dataset}@")}
-    if (recordsize, readonly, mounted) != ("16384", "on", "yes") or snapshots != {f"{dataset}@seed"}:
+    if (properties["recordsize"], properties["readonly"], properties["mounted"]) != ("16384", "on", "yes") or snapshots != {f"{dataset}@seed"}:
         raise Stop("mismatch", "the seed dataset differs from the expected 16 KiB read-only snapshot")
-    mount = Path(mount)
+    mount = Path(properties["mountpoint"])
     data = mount / "data"
     relation_path = (data / relation).resolve(strict=True)
     if mount != MOUNT / dataset.rsplit("/", 1)[1] or not relation_path.is_relative_to(data.resolve()):
@@ -102,7 +189,8 @@ def verify_seed(options, dataset, manifest, relation):
     system_id = int(fields["Database system identifier"].strip())
     if state != "shut down" or manifest["system_identifier"] != system_id or manifest["snapshot"] not in snapshots:
         raise Stop("mismatch", "the seed control file or snapshot disagrees with the manifest")
-    return {"block_size": block_size, "readonly": True, "control_state": state, "snapshot": manifest["snapshot"]}
+    return {"block_size": block_size, "control_state": state, "snapshot": manifest["snapshot"],
+            "properties": properties, "manifest_digest": manifest["manifest_digest"], "system_identifier": system_id}
 
 
 def build(options, directory, dataset, sample, interrupt=False):
@@ -126,17 +214,24 @@ def build(options, directory, dataset, sample, interrupt=False):
         command = [options.tynbase, "seed", "build", "--pg-bin", binaries, "--dataset", dataset,
                    "--database", DATABASE, "--tenant", str(uuid.uuid4()), "--project", str(uuid.uuid4()),
                    "--manifest", manifest_path, "--sudo", "--", sys.executable, "-B", HERE, "_load", loaded]
+        elapsed = time.monotonic_ns()
+        process = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   stdin=subprocess.DEVNULL, start_new_session=True)
+        try:
+            process.communicate(timeout=600)
+        finally:
+            stop_group(process)
+            sample["exit_code"] = process.returncode
         if interrupt:
-            done = subprocess.run(command, cwd=ROOT, capture_output=True, stdin=subprocess.DEVNULL)
             if not slot.exists():
                 raise RuntimeError("seed build stopped before the slot fault was injected")
-            if (done.returncode != 4 or manifest_path.exists() or stopped.exists()
+            if (process.returncode != 4 or manifest_path.exists() or stopped.exists()
                     or any(name.startswith(f"{dataset}@") for name in datasets())):
                 raise Stop("mismatch", "an interrupted seed build was not safely refused")
             sample.update(slot_created=True, manifest_published=False, snapshot_published=False)
             return
-        elapsed = time.monotonic_ns()
-        invoke(*command)
+        if process.returncode:
+            raise RuntimeError("seed build failed before publishing")
         sample["build_ns"] = time.monotonic_ns() - elapsed
         sample["prepare_ns"] = duration(loaded, stopped)
         sample["fixture"] = json.loads(loaded.with_suffix(".json").read_text())
@@ -147,7 +242,7 @@ def build(options, directory, dataset, sample, interrupt=False):
 def cleanup(dataset):
     present = datasets()
     if dataset not in present:
-        return
+        return "absent"
     properties = invoke("sudo", "-n", "zfs", "list", "-H", "-o", "mountpoint,mounted", dataset).strip()
     mount, mounted = properties.split("\t")
     if mounted != "yes" or Path(mount) != MOUNT / dataset.rsplit("/", 1)[1]:
@@ -160,8 +255,12 @@ def cleanup(dataset):
         raise RuntimeError(f"check {dataset} manually before cleanup")
     snapshot = f"{dataset}@seed"
     if snapshot in present:
+        clones = invoke("sudo", "-n", "zfs", "get", "-H", "-o", "value", "clones", snapshot).strip()
+        if clones != "-":
+            raise RuntimeError("the seed snapshot still has dependent clones")
         invoke("sudo", "-n", "zfs", "destroy", snapshot)
     invoke("sudo", "-n", "zfs", "destroy", dataset)
+    return "destroyed"
 
 
 def preflight(options):
@@ -172,16 +271,7 @@ def preflight(options):
         raise ValueError("H1-S requires reduced setup, at least 4 vCPU and 30 GiB visible RAM")
     if options.host == "H1" and REDUCED_MARK in facts:
         raise ValueError("these facts are for a reduced host")
-    pins = tomllib.loads((ROOT / "versions.toml").read_text())
-    if platform.release() != pins["kernel"]["release"] or platform.python_version() != pins["python"]["version"]:
-        raise ValueError("use the pinned kernel and Python on the measured host")
-    if Path("/sys/module/zfs/version").read_text().strip().split("-", 1)[0] != pins["zfs"]["version"]:
-        raise ValueError("use the pinned ZFS module on the measured host")
-    if invoke(options.pg_bin / "postgres", "--version").split()[2] != pins["postgresql"]["version"]:
-        raise ValueError("use the pinned PostgreSQL build")
-    if invoke("git", "status", "--porcelain", "--", ".", ":(exclude)bench/results", ":(exclude)tests/results").strip():
-        raise ValueError("the tree has changes")
-    return facts
+    return facts, measured_versions(options.pg_bin, options.host)
 
 
 def main(args):
@@ -197,13 +287,11 @@ def main(args):
     parser.add_argument("step", choices=["S002"])
     parser.add_argument("--host", choices=["H1", SMALL], required=True)
     parser.add_argument("--host-facts", type=Path, required=True)
-    parser.add_argument("--tynbase", type=lambda path: Path(path).resolve(), required=True)
     parser.add_argument("--pg-bin", type=lambda path: Path(path).resolve(), default=Path("/usr/lib/postgresql/18/bin"))
     options = parser.parse_args(args)
     try:
-        facts = preflight(options)
-        sha = invoke("git", "rev-parse", "HEAD").strip()
-        binary_digest = hashlib.sha256(options.tynbase.read_bytes()).hexdigest()
+        facts, versions = preflight(options)
+        sha = clean_head()
     except (OSError, RuntimeError, ValueError, IndexError) as error:
         print(f"accept S002: {error}", file=sys.stderr)
         return EXIT["usage"]
@@ -215,13 +303,17 @@ def main(args):
     samples = []
     fault = {}
     result = {"benchmark": "BM-12.b", "profile": "P1", "host": options.host, "sha": sha,
-              "binary_sha256": binary_digest, "run_id": run_id, "limit_ns": LIMIT_NS,
+              "versions": versions, "run_id": run_id, "limit_ns": LIMIT_NS,
               "interrupted_build": fault, "samples": samples,
               "pending_checks": ["relative baseline", "stock PostgreSQL regression suite",
                                  "scratch seed checks", "prior-step acceptance and undo"]}
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(EXIT["unfinished"]))
     status = "unfinished"
+    release = tempfile.TemporaryDirectory(prefix="tyn-bm12b-")
     try:
+        result["build"] = release_build(Path(release.name), sha)
+        result["binary_sha256"] = result["build"]["binary_sha256"]
+        options.tynbase = Path(release.name) / "tynbase"
         for number in range(BUILDS + 1):
             interrupt = number == 0
             dataset = f"{PARENT}/bm12b-{run_id}-{number}"
@@ -241,7 +333,7 @@ def main(args):
                 raise
             finally:
                 try:
-                    cleanup(dataset)
+                    sample["cleanup"] = cleanup(dataset)
                 except (OSError, RuntimeError, ValueError) as error:
                     sample["cleanup_error"] = str(error)
                 finally:
@@ -255,9 +347,10 @@ def main(args):
     except Stop as error:
         status = error.status
         result["reason"] = str(error)
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError, SystemExit) as error:
-        result["reason"] = str(error)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, SystemExit, KeyboardInterrupt, subprocess.TimeoutExpired) as error:
+        result["reason"] = "interrupted or timed out" if isinstance(error, (SystemExit, KeyboardInterrupt, subprocess.TimeoutExpired)) else str(error)
     finally:
+        release.cleanup()
         result["status"] = status
         write(folder / "run.json", result)
         seal(folder)
