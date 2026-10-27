@@ -831,6 +831,9 @@ mod tests {
 
     #[test]
     fn an_exited_start_is_reaped_and_cannot_be_retried() {
+        let _serial = crate::zfs::SPAWN_OR_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = std::env::temp_dir().join(format!("tyn-fake-start-{}", std::process::id()));
         DirBuilder::new()
             .mode(0o700)

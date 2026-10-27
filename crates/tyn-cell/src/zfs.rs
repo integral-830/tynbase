@@ -443,6 +443,11 @@ pub(crate) fn destroy(attempt: &Attempt, expected_guid: Option<u64>) -> Result<(
     Ok(())
 }
 
+/// A spawn briefly copies every open descriptor, so a parallel test can keep another's flock held
+/// until its child execs. Tests that spawn or lock hold this.
+#[cfg(test)]
+pub(crate) static SPAWN_OR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,6 +536,9 @@ mod tests {
 
     #[test]
     fn clone_command_retains_the_parent_lock_when_sudo_replaces_stdin() -> std::io::Result<()> {
+        let _serial = SPAWN_OR_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = std::env::temp_dir().join(format!("tyn-clone-lock-{}", std::process::id()));
         fs::create_dir(&root)?;
         let sudo = root.join("sudo");
@@ -565,6 +573,9 @@ mod tests {
 
     #[test]
     fn reclaim_refuses_live_workers_and_requires_the_exact_socket() -> std::io::Result<()> {
+        let _serial = SPAWN_OR_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mount = std::env::temp_dir().join(format!("tyn-cell-lock-{}", std::process::id()));
         fs::create_dir(&mount)?;
         let mount = mount.canonicalize()?;
