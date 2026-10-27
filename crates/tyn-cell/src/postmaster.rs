@@ -1,15 +1,16 @@
 //! Local PostgreSQL process lifecycle.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write as _};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{
     DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _,
 };
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -21,6 +22,8 @@ use crate::{Attempt, Branch, Cell, CellError, Manifest, Result, StartOptions, St
 
 const POLL: Duration = Duration::from_millis(3);
 const SHUTDOWN: Duration = Duration::from_secs(10);
+const LOG_HALF: usize = 32 * 1024;
+const LOG_TICK: Duration = Duration::from_millis(1);
 const ROLES: &str = include_str!("../../../sql/worker/roles.sql");
 const AGENT_CONNECT: &str = "\n\\connect -reuse-previous=on - tyn_agent\n";
 const SEED_QUERIES: [(&str, &str); 3] = [
@@ -60,6 +63,7 @@ pub struct Postmaster {
     options: StartOptions,
     seed: Manifest,
     log: PathBuf,
+    log_done: Receiver<io::Result<()>>,
     guard: PathBuf,
     launched: Instant,
     launch_wall: Duration,
@@ -304,10 +308,22 @@ fn launch(branch: &OwnedBranch, options: &StartOptions) -> Result<Postmaster> {
         format!("tyn {user} tyn_control\ntyn {user} tyn_agent\n").as_bytes(),
     )?;
     let file = new_file(&log)?;
+    let (reader, stderr) = io::pipe().map_err(|e| io_error(&log, e))?;
+    let (log_result, log_done) = mpsc::channel();
+    thread::Builder::new()
+        .spawn(move || {
+            let _ = log_result.send(capture_log(reader, file));
+        })
+        .map_err(|e| io_error(&log, e))?;
     let mut options = options.clone();
     options.socket_dir = PathBuf::from(socket_text);
     options.config_file = config;
-    let guard = zfs::lock(data)?;
+    let parent = data
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| unfinished("the branch data has no trial parent"))?;
+    let _parent_lock = zfs::shared(parent)?;
+    let (guard, lock) = zfs::lock(data, &socket_path(&options))?;
     let launch_wall = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_err(|_| unfinished("clock is before the Unix epoch"));
@@ -350,9 +366,10 @@ fn launch(branch: &OwnedBranch, options: &StartOptions) -> Result<Postmaster> {
                 "log_destination=stderr",
             ])
             .args(["-c", "log_line_prefix=%n ", "-c", "lc_messages=C"])
-            .stdin(Stdio::null())
+            // Keep the data lock in the postmaster even if this launcher is killed.
+            .stdin(Stdio::from(lock))
             .stdout(Stdio::null())
-            .stderr(file)
+            .stderr(stderr)
             .spawn()
             .map_err(|e| io_error(&postgres, e))?;
         Ok((child, launch_wall))
@@ -370,12 +387,38 @@ fn launch(branch: &OwnedBranch, options: &StartOptions) -> Result<Postmaster> {
         options,
         seed: branch.seed.clone(),
         log,
+        log_done,
         guard,
         launched,
         launch_wall,
         ready: None,
         stopped: false,
     })
+}
+
+fn capture_log(mut src: impl Read, mut dst: impl Write) -> io::Result<()> {
+    let mut prefix = LOG_HALF;
+    let mut tail = VecDeque::with_capacity(LOG_HALF);
+    let mut chunk = [0; 8192];
+    let mut written = Ok(());
+    loop {
+        let size = match src.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(size) => size,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let head = size.min(prefix);
+        if head > 0 && written.is_ok() {
+            // Keep draining the pipe even when the diagnostic file cannot be written.
+            written = dst.write_all(&chunk[..head]);
+        }
+        prefix -= head;
+        tail.drain(..(tail.len() + size - head).saturating_sub(LOG_HALF));
+        tail.extend(&chunk[head..size]);
+    }
+    written?;
+    dst.write_all(tail.make_contiguous())
 }
 
 fn pid_file_ready(text: &str, pid: u32, port: u16) -> bool {
@@ -399,9 +442,9 @@ fn log_stamp(line: &str) -> Option<Duration> {
 
 fn log_events(path: &Path) -> Result<Option<(Duration, Duration)>> {
     let mut bytes = Vec::new();
-    // shortcut: startup reads the first 64 KiB of the log, increase the cap if pinned workers exceed it before ready.
+    // shortcut: startup reads the log prefix, increase the cap if pinned workers exceed it before ready.
     File::open(path)
-        .and_then(|file| file.take(64 * 1024).read_to_end(&mut bytes))
+        .and_then(|file| file.take(LOG_HALF as u64).read_to_end(&mut bytes))
         .map_err(|e| io_error(path, e))?;
     let log = String::from_utf8_lossy(&bytes);
     let first = log.lines().find_map(log_stamp);
@@ -410,6 +453,25 @@ fn log_events(path: &Path) -> Result<Option<(Duration, Duration)>> {
         .find(|line| line.ends_with("database system is ready to accept connections"))
         .and_then(log_stamp);
     Ok(first.zip(ready))
+}
+
+fn startup_phases(
+    launch_wall: Duration,
+    first: Duration,
+    ready: Duration,
+    noticed: Duration,
+) -> Result<(Duration, Duration, Duration)> {
+    if launch_wall.saturating_sub(first) > LOG_TICK
+        || first > ready
+        || ready.saturating_sub(launch_wall) > noticed + LOG_TICK
+    {
+        return Err(unfinished(
+            "postmaster log timestamps disagree with the observed startup",
+        ));
+    }
+    let first = first.saturating_sub(launch_wall);
+    let ready = ready.saturating_sub(launch_wall);
+    Ok((first, ready - first, noticed.saturating_sub(ready)))
 }
 
 fn scoped_digest(name: &str, query: &str) -> String {
@@ -446,13 +508,13 @@ fn dbname(name: &str) -> String {
     )
 }
 
-impl Postmaster {
-    fn socket(&self) -> PathBuf {
-        self.options
-            .socket_dir
-            .join(format!(".s.PGSQL.{}", self.options.port))
-    }
+fn socket_path(options: &StartOptions) -> PathBuf {
+    options
+        .socket_dir
+        .join(format!(".s.PGSQL.{}", options.port))
+}
 
+impl Postmaster {
     fn observe(&mut self) -> Result<(Duration, Duration, Duration)> {
         let pid_path = self.data_dir.join("postmaster.pid");
         loop {
@@ -475,21 +537,12 @@ impl Postmaster {
                 Err(e) => return Err(io_error(&pid_path, e)),
             };
             if ready
-                && self
-                    .socket()
+                && socket_path(&self.options)
                     .symlink_metadata()
                     .is_ok_and(|m| m.file_type().is_socket())
                 && let Some((first, ready)) = log_events(&self.log)?
             {
-                let noticed = self.launched.elapsed();
-                let first = first.saturating_sub(self.launch_wall);
-                let ready = ready.saturating_sub(self.launch_wall);
-                if first > ready || ready > noticed + Duration::from_millis(1) {
-                    return Err(unfinished(
-                        "postmaster log timestamps disagree with the observed startup",
-                    ));
-                }
-                return Ok((first, ready - first, noticed.saturating_sub(ready)));
+                return startup_phases(self.launch_wall, first, ready, self.launched.elapsed());
             }
             thread::sleep(POLL);
         }
@@ -670,16 +723,22 @@ impl Postmaster {
         };
         self.stopped = true;
         let crashed = self.ready.is_some() && (!signaled || !status.success());
-        let socket = self.socket();
+        let socket = socket_path(&self.options);
         let clean = absent(&socket)?
             && absent(&socket.with_extension(format!("{}.lock", self.options.port)))?
             && absent(&self.data_dir.join("postmaster.pid"))?;
         if clean {
             fs::remove_file(&self.guard).map_err(|e| io_error(&self.guard, e))?;
         }
+        let captured = self
+            .log_done
+            .recv_timeout(SHUTDOWN)
+            .map_err(|e| io_error(&self.log, io::Error::other(e)))
+            .and_then(|result| result.map_err(|e| io_error(&self.log, e)));
         if crashed {
             return Err(CellError::ServerRestarted);
         }
+        captured?;
         if clean {
             Ok(())
         } else {
@@ -723,6 +782,36 @@ mod tests {
             log_stamp("1710000000.001 LOG:  startup"),
             Some(Duration::new(1710000000, 1_000_000))
         );
+    }
+
+    #[test]
+    fn startup_timestamps_allow_rounding_and_reject_clock_steps() {
+        let ms = Duration::from_millis;
+        let launch = ms(800) + Duration::from_micros(400);
+        assert_eq!(
+            startup_phases(launch, ms(800), ms(802), ms(3)).expect("millisecond rounding"),
+            (
+                Duration::ZERO,
+                Duration::from_micros(1600),
+                Duration::from_micros(1400)
+            )
+        );
+        assert!(startup_phases(launch, ms(799), ms(801), ms(3)).is_err());
+        assert!(startup_phases(launch, ms(801), ms(800), ms(3)).is_err());
+        assert!(startup_phases(launch, ms(802), ms(805), ms(3)).is_err());
+    }
+
+    #[test]
+    fn stderr_keeps_its_prefix_and_tail_at_a_fixed_size() -> io::Result<()> {
+        let mut input = vec![b'a'; LOG_HALF];
+        input.extend(vec![b'x'; 16 * LOG_HALF]);
+        input.extend(vec![b'z'; LOG_HALF]);
+        let mut kept = Vec::new();
+        capture_log(input.as_slice(), &mut kept)?;
+        assert_eq!(kept.len(), 2 * LOG_HALF);
+        assert_eq!(&kept[..LOG_HALF], &input[..LOG_HALF]);
+        assert_eq!(&kept[LOG_HALF..], &input[input.len() - LOG_HALF..]);
+        Ok(())
     }
 
     #[test]
