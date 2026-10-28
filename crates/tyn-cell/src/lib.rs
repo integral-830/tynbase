@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 pub use tyn_core::manifest::Manifest;
 use tyn_core::manifest::SeedMismatch;
 
+#[path = "evidence.rs"]
+mod evidence_reader;
 pub mod postmaster;
 pub mod seed;
 pub mod zfs;
@@ -16,6 +18,7 @@ pub mod evidence {
 
     use tyn_core::pgoutput::{DecodeLimits, Frame, FrameError, Lsn};
 
+    pub use crate::evidence_reader::{LocalEvidence, Opened, Sealed};
     use crate::{Branch, CellError, Manifest, StartOptions};
 
     /// An ordered capture with committed boundary markers. It contains no grading verdict.
