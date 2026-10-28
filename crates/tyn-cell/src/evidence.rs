@@ -32,6 +32,8 @@ COPY (
 ";
 const CHECK_TARGET: &str = r"
 SET client_min_messages = warning;
+-- A failed marker statement holds the private nonce; keep its text out of the server log.
+SET log_min_error_statement = panic;
 SET search_path = pg_catalog;
 SELECT session_user = 'tyn_control' AND current_user = 'tyn_control'
        AND coalesce(system_user LIKE 'peer:%', false)
@@ -180,13 +182,14 @@ impl Endpoint {
             .arg(&self.options.socket_dir)
             .args(["-d", &db, "-f", "-"]);
         let bytes = run_command(command, script, limit, deadline)?;
-        match bytes.as_slice() {
-            b"tyn_evidence_incomplete\n" => Err(EvidenceError::Incomplete),
-            b"tyn_evidence_server_restarted\n" => {
-                Err(EvidenceError::Cell(CellError::ServerRestarted))
-            }
-            _ => Ok(bytes),
+        // The check after the peek prints its status after the COPY bytes.
+        if bytes.ends_with(b"tyn_evidence_incomplete\n") {
+            return Err(EvidenceError::Incomplete);
         }
+        if bytes.ends_with(b"tyn_evidence_server_restarted\n") {
+            return Err(EvidenceError::Cell(CellError::ServerRestarted));
+        }
+        Ok(bytes)
     }
 
     fn start_sql(&self, epoch: i64) -> String {
@@ -746,6 +749,7 @@ mod tests {
         let commit = SEAL.find("COMMIT;").expect("SEAL commit");
         let upper = SEAL.find("pg_current_wal_flush_lsn").expect("peek bound");
         assert!(sync < message && message < commit && commit < upper);
+        assert!(CHECK_TARGET.contains("SET log_min_error_statement = panic;"));
         assert!(READ.contains("pg_logical_slot_peek_binary_changes"));
         assert!(READ.contains("TO STDOUT (FORMAT binary)"));
     }
@@ -771,6 +775,9 @@ mod tests {
 
     #[test]
     fn command_warning_and_overflow_withhold_output() {
+        let _serial = crate::zfs::SPAWN_OR_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut warning = Command::new("/bin/sh");
         warning.args(["-c", "printf data; printf warning >&2"]);
