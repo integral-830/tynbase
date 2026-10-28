@@ -1,9 +1,12 @@
 //! Pure logic shared by the other crates. No input or output.
 
 pub mod manifest;
+#[path = "pgoutput.rs"]
+mod pgoutput_decode;
 
 /// The ordered frames produced by PostgreSQL `pgoutput` protocol version 1.
 pub mod pgoutput {
+    pub use crate::pgoutput_decode::decode_copy;
     pub const FORMAT: &str = "tyn-frames/1";
 
     /// A PostgreSQL WAL position, ordered by its unsigned byte offset.
