@@ -115,3 +115,109 @@ pub mod pgoutput {
     /// Offsets in errors refer to the original COPY bytes. The caller checks OPEN and SEAL.
     pub type DecodeCopy = fn(copy: &[u8], limits: DecodeLimits) -> Result<Vec<Frame>, FrameError>;
 }
+
+/// Pure reduction of an ordered, committed evidence window to strict key facts.
+pub mod reduce {
+    use crate::{
+        manifest::Table,
+        pgoutput::{Column, Frame, Value},
+    };
+
+    /// The reducer's accounted state limit. The actual process peak is measured separately.
+    pub const MAX_STATE_BYTES: usize = 512 * 1024 * 1024;
+
+    /// A key under the manifest's primary-key column order, not pgoutput's replica identity flags.
+    /// Each component is its type OID (u32 big endian), UTF-8 byte length (u32 big endian),
+    /// and canonical text bytes, in that order. Primary-key values must be present and non-NULL.
+    /// The relation ID makes equal encodings in distinct tables distinct keys.
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    pub struct RowKey {
+        pub relation: u32,
+        pub encoded: Vec<u8>,
+    }
+
+    /// Relation metadata shared by all of its rows. Column types apply to both images.
+    #[derive(PartialEq, Eq)]
+    pub struct Relation<'a> {
+        pub oid: u32,
+        pub schema: &'a str,
+        pub name: &'a str,
+        pub columns: &'a [Column],
+    }
+
+    /// A present row in publication column order, borrowing its fully resolved values.
+    /// NULL is a value inside the row, while None in an image is an absent row.
+    /// UnchangedLarge is never present in a successful image.
+    pub type Row<'a> = Vec<&'a Value>;
+
+    #[derive(PartialEq, Eq)]
+    pub struct KeyState<'a> {
+        pub key: RowKey,
+        pub first: Option<Row<'a>>,
+        pub last: Option<Row<'a>>,
+    }
+
+    /// Stores each touched key and its images once. The views below do not copy rows or keys.
+    pub struct Reduction<'a> {
+        pub relations: Vec<Relation<'a>>,
+        /// Sorted by schema, table name, then encoded key bytes.
+        pub keys: Vec<KeyState<'a>>,
+    }
+
+    impl<'a> Reduction<'a> {
+        pub fn differences(&self) -> impl Iterator<Item = &KeyState<'a>> {
+            self.keys.iter().filter(|state| state.first != state.last)
+        }
+
+        pub fn touched(&self) -> impl Iterator<Item = &RowKey> {
+            self.keys.iter().map(|state| &state.key)
+        }
+
+        pub fn unchanged_touched(&self) -> impl Iterator<Item = &RowKey> {
+            self.keys
+                .iter()
+                .filter(|state| state.first == state.last)
+                .map(|state| &state.key)
+        }
+    }
+
+    /// The caller supplies already available seed rows, in publication column order.
+    /// None means the key was not found. A needed seed image must contain every value.
+    /// The reducer calls this only for a key that has not yet been touched.
+    /// The lookup is pure; obtaining seed rows from PostgreSQL is outside this step.
+    pub type SeedLookup<'a> = dyn Fn(&RowKey) -> Option<&'a [Value]> + 'a;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ReduceLimits {
+        /// Bound accountably allocated key, image and table state, including output construction.
+        /// Values are borrowed from frames and seed rows instead of copied.
+        pub max_state_bytes: usize,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ReduceError {
+        InvalidTransaction { frame: usize },
+        IncompleteTransaction,
+        CommitOrder { frame: usize },
+        UnknownRelation { relation: u32 },
+        SchemaChanged { relation: u32 },
+        NoKeyTable { relation: u32 },
+        MalformedTuple { relation: u32 },
+        UnresolvedImage { relation: u32 },
+        ImageConflict { relation: u32 },
+        TruncateUnresolved,
+        LimitExceeded,
+    }
+
+    /// Caller verifies OPEN/SEAL and the seed's catalog before calling. The reducer checks
+    /// transaction boundaries, strictly ordered commits, relation/tuple shape and manifest keys.
+    /// Resolve missing old images or unchanged large fields before splitting key moves.
+    /// A missing prior image of an already touched key cannot be replaced with a seed lookup.
+    /// Return all three facts together or an error with no partial result.
+    pub type ReduceFrames = for<'a> fn(
+        frames: &'a [Frame],
+        tables: &[Table],
+        seed: &SeedLookup<'a>,
+        limits: ReduceLimits,
+    ) -> Result<Reduction<'a>, ReduceError>;
+}
