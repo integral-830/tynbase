@@ -3,6 +3,8 @@
 pub mod manifest;
 #[path = "pgoutput.rs"]
 mod pgoutput_decode;
+#[path = "reduce.rs"]
+mod reduce_impl;
 
 /// The ordered frames produced by PostgreSQL `pgoutput` protocol version 1.
 pub mod pgoutput {
@@ -118,6 +120,7 @@ pub mod pgoutput {
 
 /// Pure reduction of an ordered, committed evidence window to strict key facts.
 pub mod reduce {
+    pub use crate::reduce_impl::reduce_frames as reduce;
     use crate::{
         manifest::Table,
         pgoutput::{Column, Frame, Value},
