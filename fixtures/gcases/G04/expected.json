@@ -1,0 +1,30 @@
+{
+  "format": "tyn-gcase/1",
+  "case": "G04",
+  "basis": "Hand-written from the named case and the stock orders fixture.",
+  "seed": {"7": "int4:0", "8": "int4:0", "9": "null", "10": "absent"},
+  "transaction": {
+    "script": "transaction.sql",
+    "expected": {
+      "final": {"7": "int4:1", "8": "int4:0", "9": "null", "10": "absent"},
+      "differences": {"7": ["int4:0", "int4:1"]},
+      "touched": ["7", "8", "10"],
+      "unchanged_touched": ["8", "10"],
+      "committed_row_changes": 5,
+      "verdict_under_k01_policy": "FAIL"
+    }
+  },
+  "negative_observations": [
+    {
+      "id": "replica_mode_capture",
+      "synthetic_observation": {"committed_key": "8", "naive_ledger_touched": []},
+      "expected": {"oracle_touched": ["8"], "naive_ledger_complete": false, "tuned_ledger_allows_missed_write": false}
+    },
+    {
+      "id": "private_ledger_integrity",
+      "synthetic_observation": {"committed_key": "8", "naive_ledger_touched": []},
+      "expected": {"oracle_touched": ["8"], "naive_ledger_complete": false, "tuned_ledger_allows_direct_edit": false}
+    }
+  ],
+  "live_checks": "Pending. Export the stock table independently, compare T with both capture methods, and verify the tuned protections with their ordinary role and capture coverage checks."
+}

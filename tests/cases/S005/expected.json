@@ -1,0 +1,76 @@
+{
+  "format": "tyn-s005-expected/1",
+  "step": "S005",
+  "basis": "Hand-written from the S005 task card, the equality rules and the existing K-case inputs and stock oracle records.",
+  "projection": "Differences list [before, after] for each changed public.orders key, using the tyn-case/1 status projection. The full row check also compares the key and pad. Touched is the distinct set of committed keys. Unchanged touched keys have equal first and last images, including two absent images.",
+  "k_cases": {
+    "K01": {"differences": {"7": ["int4:0", "int4:1"]}, "touched": ["7"], "unchanged_touched": []},
+    "K02": {"differences": {"7": ["int4:0", "int4:1"]}, "touched": ["7", "8"], "unchanged_touched": ["8"]},
+    "K03": {"differences": {"7": ["int4:0", "int4:1"]}, "touched": ["7", "8"], "unchanged_touched": ["8"]},
+    "K04": {"differences": {"7": ["int4:0", "int4:1"]}, "touched": ["7", "8"], "unchanged_touched": ["8"]},
+    "K05": {"differences": {"7": ["int4:0", "int4:1"]}, "touched": ["7", "10"], "unchanged_touched": ["10"]},
+    "K06": {"differences": {"7": ["int4:0", "int4:1"]}, "touched": ["7"], "unchanged_touched": []},
+    "K07": {"differences": {"7": ["int4:0", "int4:1"]}, "touched": ["7"], "unchanged_touched": []},
+    "K08": {"differences": {"7": ["int4:0", "int4:1"]}, "touched": ["7"], "unchanged_touched": []},
+    "K09": {"differences": {"7": ["int4:0", "int4:1"]}, "touched": ["7"], "unchanged_touched": []},
+    "K10": {"differences": {"7": ["int4:0", "int4:1"], "9": ["null", "absent"]}, "touched": ["7", "9"], "unchanged_touched": []},
+    "K11": {"differences": {"7": ["int4:0", "int4:1"]}, "touched": ["7", "8", "10"], "unchanged_touched": ["8", "10"]},
+    "K12": {"differences": {"7": ["int4:0", "int4:1"], "8": ["int4:0", "absent"], "10": ["absent", "int4:0"]}, "touched": ["7", "8", "10"], "unchanged_touched": []},
+    "K13": {"differences": {}, "touched": [], "unchanged_touched": []},
+    "K14": {"differences": {"7": ["int4:0", "int4:1"]}, "touched": ["7"], "unchanged_touched": []},
+    "K19": {"differences": {"7": ["int4:0", "int4:2"]}, "touched": ["7"], "unchanged_touched": []}
+  },
+  "pending_k_cases": {"K15": "S007", "K16": "S010", "K17": "S011", "K18": "S008", "K20": "S010"},
+  "generated_case": "fixtures/gcases/G04/expected.json",
+  "stream_cases": [
+    {
+      "id": "unterminated_transaction",
+      "transactions": [{"commit_position": "0/20", "changes": [["update", "7", "int4:0", "int4:1"]]}, {"commit_position": null, "changes": [["update", "8", "int4:0", "int4:1"]]}],
+      "expected": {"status": "error", "result": null},
+      "check": "EOF falls inside the second transaction. Withhold the entire result, including the already committed first transaction."
+    },
+    {
+      "id": "commit_positions_reversed",
+      "transactions": [{"commit_position": "0/30", "changes": [["update", "7", "int4:0", "int4:1"]]}, {"commit_position": "0/20", "changes": [["update", "8", "int4:0", "int4:1"]]}],
+      "expected": {"status": "error", "result": null},
+      "check": "Reject descending commit positions even when the transactions touch different keys."
+    },
+    {
+      "id": "truncate",
+      "transactions": [{"commit_position": "0/20", "changes": [["truncate", "public.orders"]]}],
+      "expected": {"status": "incomplete", "reason": "truncate_unresolved", "result": null}
+    }
+  ],
+  "image_cases": [
+    {
+      "id": "unchanged_large_from_record",
+      "input": [["update", ["8", "text:full-old-image"], ["8", "unchanged_large"]]],
+      "expected": {"differences": {}, "touched": ["8"], "unchanged_touched": ["8"]}
+    },
+    {
+      "id": "unchanged_large_resolved_at_old_key_before_move",
+      "input": [
+        ["update", ["8", "text:seed-image"], ["8", "text:trial-image"]],
+        ["update", ["8"], ["10", "unchanged_large"]]
+      ],
+      "expected": {"differences": {"8": ["text:seed-image", "absent"], "10": ["absent", "text:trial-image"]}, "touched": ["8", "10"], "unchanged_touched": []},
+      "check": "The second old part has a key only. The prior trial image at key 8 takes precedence over the seed, and key 10 was absent."
+    },
+    {
+      "id": "numeric_text_is_exact",
+      "input": [["update", ["7", "numeric:1.0"], ["7", "numeric:1.00"]]],
+      "expected": {"differences": {"7": ["numeric:1.0", "numeric:1.00"]}, "touched": ["7"], "unchanged_touched": []}
+    },
+    {
+      "id": "delete_null_and_reuse_key",
+      "input": [["delete", ["9", "null"]], ["insert", ["9", "int4:1"]]],
+      "expected": {"differences": {"9": ["null", "int4:1"]}, "touched": ["9"], "unchanged_touched": []}
+    }
+  ],
+  "independent_check": {
+    "histories": 100000,
+    "truth": ["Compare the final table to the seed with strict typed equality.", "Identify committed writes using hand-written keys and unique write tokens.", "Compare committed row-record counts to pg_waldump for the hosted log capture."],
+    "run_status": "pending"
+  },
+  "host_checks": {"run_status": "pending", "budgets": ["BM-07.a", "BM-07.b", "BM-01.c", "BM-02.a", "BM-04.a"], "additional_checks": ["One key written 1000000 times", "K01 through K20 stock-oracle rerun", "Capture-mode parity and undo"]}
+}
