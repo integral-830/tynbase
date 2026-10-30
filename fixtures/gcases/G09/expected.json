@@ -1,0 +1,27 @@
+{
+  "format": "tyn-gcase/1",
+  "case": "G09",
+  "basis": "Hand-written from S006 instruction 8 and the named case in VALIDATION.",
+  "comparison": "Run stock PostgreSQL in a separate server and use pg_rowbranch only on supported tables with trusted statements. Use equivalent seed rows and application roles. Compare a full stock export and the stock oracle's committed keys with the extension's facts on each supported subcase.",
+  "applicability": {
+    "supported": "Compare the verdict and facts with the independent stock result.",
+    "unsupported": "Record why the extension does not apply and leave the verdict unscored."
+  },
+  "subcases": {
+    "key_reuse": {"stock_case": "fixtures/kcases/k11.json", "expected_touched": ["7", "8", "10"], "expected_verdict": "FAIL"},
+    "sql_null": {"stock_case": "fixtures/kcases/k10.json", "expected_key_9": ["null", "absent"], "expected_verdict": "FAIL"},
+    "large_key": {
+      "setup": "large-key-setup.sql",
+      "script": "large-key-write.sql",
+      "key": {"type": "text", "character": "x", "length": 512},
+      "expected_value": ["int4:0", "int4:1"],
+      "expected_touched_count": 1,
+      "expected_verdict": "PASS"
+    },
+    "role_parity": {
+      "expected": "Equivalent authorized writes commit and get the same verdict. A denied write contributes no committed key on either server.",
+      "scope": "Record shared-role and isolation limitations separately from the verdict for supported trusted SQL."
+    }
+  },
+  "run_status": "pending"
+}

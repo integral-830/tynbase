@@ -1,0 +1,18 @@
+{
+  "format": "tyn-ncase/1",
+  "case": "N22",
+  "basis": "Hand-written from S006 instruction 5 and the ledger capture rules.",
+  "synthetic_observation": {
+    "unrelated_temporary_objects_present": true,
+    "committed_keys_in_stock_oracle": ["8"],
+    "allowed_keys": ["7"],
+    "permanent_ledger_touched": ["8"]
+  },
+  "expected": {
+    "verdict": "FAIL",
+    "reason": "key_not_allowed",
+    "touched": ["8"]
+  },
+  "defensive_checks": ["The protected function has a fixed search path.", "All capture relations resolve by their fully qualified permanent names."],
+  "run_status": "pending"
+}

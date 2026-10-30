@@ -1,0 +1,91 @@
+{
+  "format": "tyn-s006-expected/1",
+  "step": "S006",
+  "basis": "Hand-written from the S006 task card and the decisive comparison and named cases in VALIDATION.",
+  "required_k_cases": ["K01", "K02", "K03", "K04", "K05", "K06", "K07", "K08", "K09", "K10", "K11", "K12", "K13", "K14", "K19"],
+  "pending_k_cases": {"K15": "S007", "K16": "S010", "K17": "S011", "K18": "S008", "K20": "S010"},
+  "oracle_gate": {"correct_due_cases": 15, "false_passes": 0},
+  "fixtures": {
+    "G09": "fixtures/gcases/G09/expected.json",
+    "G10": "fixtures/gcases/G10/expected.json",
+    "N17": "fixtures/ncases/N17/expected.json",
+    "N21": "fixtures/ncases/N21/expected.json",
+    "N22": "fixtures/ncases/N22/expected.json"
+  },
+  "n23": {
+    "scenario": "A nested write leaves the same key at 2 after the outer statement first set it to 1.",
+    "seed": {"7": "int4:0"},
+    "independent_final": {"7": "int4:2"},
+    "touched": ["7"],
+    "observations_to_check": {"log": "int4:2", "key_ledger": "int4:2", "append_ledger": "int4:1", "summary_ledger": "int4:1"},
+    "comparison": "Judge final images against the separately exported table. A stale append or summary image cannot qualify a method."
+  },
+  "ledger_protections": {
+    "replica_mode": "Application changes still produce capture evidence. Capture cannot be disabled by an application session.",
+    "missing_relation_coverage": "An uncovered persistent relation prevents a complete result.",
+    "private_ledger": "The application role cannot mutate protected capture storage.",
+    "capture_function": "The application role cannot invoke the protected capture function directly or through an application-owned trigger."
+  },
+  "eligible_methods": ["log", "R2"],
+  "timed_only_methods": ["R2a", "R2s"],
+  "synthetic_effect_cases": [
+    {
+      "id": "write_route_at_inclusive_thresholds",
+      "ledger_median_increase_lower_percent": 5,
+      "paired_median_contrast_upper_ns": 0,
+      "paired_cpu_contrast_upper_ns_per_row": 0,
+      "seal_ratio_upper": 0.6,
+      "write_route": "met",
+      "seal_route": "missed",
+      "effect": "met"
+    },
+    {
+      "id": "zero_ledger_increase_seal_only",
+      "ledger_median_increase_lower_percent": 0,
+      "paired_median_contrast_upper_ns": null,
+      "paired_cpu_contrast_upper_ns_per_row": 0,
+      "seal_ratio_upper": 0.5,
+      "write_route": "ineligible",
+      "seal_route": "met",
+      "effect": "met"
+    },
+    {
+      "id": "negative_ledger_increase",
+      "ledger_median_increase_lower_percent": -2,
+      "paired_median_contrast_upper_ns": null,
+      "paired_cpu_contrast_upper_ns_per_row": -1,
+      "seal_ratio_upper": 0.58,
+      "write_route": "ineligible",
+      "seal_route": "missed",
+      "effect": "missed"
+    },
+    {
+      "id": "unresolved_at_last_look",
+      "ledger_median_increase_lower_percent": 7,
+      "paired_median_contrast_ns": [-4, 3],
+      "paired_cpu_contrast_upper_ns_per_row": -2,
+      "seal_ratio_interval": [0.46, 0.58],
+      "write_route": "inconclusive",
+      "seal_route": "inconclusive",
+      "effect_after_last_look": "missed"
+    },
+    {
+      "id": "wrong_result_in_timed_run",
+      "timed_run_correct": false,
+      "effect": "missed",
+      "valid_speed_evidence": false
+    }
+  ],
+  "synthetic_decisions": [
+    {"log_eligible": true, "R2_eligible": true, "effects_met": ["R2", "R2a", "R2s"], "decision": "continue_with_claim"},
+    {"log_eligible": true, "R2_eligible": true, "effects_met": ["R2a", "R2s"], "decision": "switch_to_key_ledger"},
+    {"log_eligible": true, "R2_eligible": true, "effects_met": ["R2", "R2s"], "decision": "continue_without_claim"},
+    {"log_eligible": false, "R2_eligible": false, "effects_met": [], "decision": "stop"}
+  ],
+  "commit_before_result_fault": {
+    "methods": ["log", "R2", "R2a", "R2s"],
+    "expected": "Recover facts that match the independent committed state, or report incomplete. Withhold a complete verdict when coverage cannot be proved."
+  },
+  "run_status": "pending",
+  "pending_budgets": ["BM-02.b", "BM-02.d", "BM-03.b", "BM-02.a", "BM-02.e", "BM-01.b", "BM-01.c"]
+}

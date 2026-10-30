@@ -1,0 +1,26 @@
+{
+  "format": "tyn-gcase/1",
+  "case": "G10",
+  "basis": "Hand-written from S006 instruction 7 and the named case in VALIDATION.",
+  "setup": "setup.sql",
+  "schedule": [
+    {"session": "A", "sql": ["BEGIN", "UPDATE public.g10_orders SET value = 1 WHERE id = 7"]},
+    {"session": "B", "sql": ["BEGIN", "UPDATE public.g10_orders SET value = 2 WHERE id = 8"]},
+    {"barrier": "Both first UPDATEs have finished before either second UPDATE is submitted."},
+    {"session": "A", "sql": ["UPDATE public.g10_orders SET value = 1 WHERE id = 8"], "wait_for": "B's first row lock"},
+    {"session": "B", "sql": ["UPDATE public.g10_orders SET value = 2 WHERE id = 7"], "wait_for": "A's first row lock"},
+    {"finish": "Record each SQL result. Commit the surviving transaction and roll back the aborted transaction."}
+  ],
+  "capture_off": {
+    "victims": 1,
+    "deadlock_sqlstate": "40P01",
+    "possible_final_rows": [{"7": 1, "8": 1}, {"7": 2, "8": 2}],
+    "touched": ["7", "8"]
+  },
+  "expected": {
+    "log_adds_deadlocks": false,
+    "aborted_row_events_in_capture": false,
+    "ledger_observations": ["Count deadlocks by SQLSTATE for each mode.", "Record spill separately for the key and append ledgers."],
+    "run_status": "pending"
+  }
+}

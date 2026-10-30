@@ -1,0 +1,31 @@
+{
+  "format": "tyn-ncase/1",
+  "case": "N21",
+  "basis": "Hand-written from S006 instruction 5 and the named case in VALIDATION.",
+  "setup": "setup.sql",
+  "policy": "In each subcase allow only the specified parent delete. The agent has no direct write grants on the child table. Independently check transaction success and the final data with capture off, then compare the log and each ledger mode.",
+  "subcases": {
+    "cascade": {
+      "script": "cascade.sql",
+      "expected": {
+        "commits": true,
+        "verdict": "FAIL",
+        "reason": "key_not_allowed",
+        "touched": {"n21.items": ["71"], "n21.orders": ["7"]},
+        "final": {"n21.items": {"71": "absent"}, "n21.orders": {"7": "absent"}}
+      }
+    },
+    "double_set_null": {
+      "script": "double-set-null.sql",
+      "expected": {
+        "commits": true,
+        "verdict": "FAIL",
+        "reason": "key_not_allowed",
+        "touched": {"n21.customer_orders": ["7"], "n21.customers": ["9"]},
+        "final": {"n21.customer_orders": {"7": {"billing_id": null, "shipping_id": null}}, "n21.customers": {"9": "absent"}}
+      }
+    }
+  },
+  "control_induced_abort": {"method_valid": false, "policy_verdict": null},
+  "run_status": "pending"
+}

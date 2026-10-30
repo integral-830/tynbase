@@ -1,0 +1,21 @@
+{
+  "format": "tyn-ncase/1",
+  "case": "N17",
+  "basis": "Hand-written from S006 instruction 6 and the trigger coverage contract.",
+  "synthetic_observation": {
+    "trigger_definition_matches_seed": true,
+    "trigger_row_version_matches_seed": false,
+    "function_row_version_matches_seed": true,
+    "ledger_row_version_matches_seed": true,
+    "stock_committed_keys": ["8"],
+    "trigger_ledger_keys": []
+  },
+  "expected": {
+    "verdict": "UNKNOWN",
+    "reason": "trigger_gap",
+    "covered_touched": null,
+    "eligible_with_undetected_gap": false
+  },
+  "independent_check": "Compare the protected catalog row versions with the seed and verify the changed row with a stock export. Definition equality alone cannot establish coverage.",
+  "run_status": "pending"
+}
