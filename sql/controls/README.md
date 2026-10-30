@@ -2,7 +2,8 @@
 
 Install one mode on a separate, loaded seed for the comparison. The seed must use
 `wal_level=replica`, have the restricted `tyn_agent` role and have no decoding slot
-or publication. Run as the trusted controller, before granting the agent LOGIN.
+or publication. The installer refuses seeds containing foreign tables. Run as
+the trusted controller before granting the agent LOGIN.
 Pass the scratch namespace OID recorded by the seed build, obtained from
 `pg_namespace` when the scratch schema is created.
 
@@ -14,8 +15,11 @@ Choose `append.sql` for R2a or `summary.sql` for R2s in a different seed.
 All three scripts use the same installer. The generated tables and functions
 are owned by the private NOLOGIN `tyn_ledger_owner` role. The controller runs
 `catalog.sql` after final seed preparation and stores its result in the seed
-evidence. Repeat that exact query before seal and check the stored catalog row
-versions, trigger coverage and application catalog. Write protected markers to
+evidence. After fencing writers, run `catalog.sql` again from a fresh snapshot
+and compare the catalog row versions with the seed. Run `coverage.sql` for both
+persisted gaps and the current table and trigger inventory. A missing receipt
+or `coverage_ok: false` withholds a complete result. Compare the application
+catalog separately. Write protected markers to
 `tyn_capture.markers` in controller transactions with the correct attempt,
 nonce, generation, host session, server epoch and lineage. The schema includes
 the marker and gap tables for all modes.

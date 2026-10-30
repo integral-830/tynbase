@@ -11,7 +11,8 @@ BEGIN
   SELECT ledger_oid::regclass INTO STRICT ledger FROM tyn_capture.relations
     WHERE relation_oid = 'public.orders'::regclass AND usable_key;
   EXECUTE format('SELECT count(*) FROM %s', ledger) INTO row_count;
-  IF row_count <> 0 OR EXISTS (SELECT FROM tyn_capture.gaps) THEN
+  IF row_count <> 0 OR EXISTS (SELECT FROM tyn_capture.gaps)
+     OR EXISTS (SELECT FROM tyn_capture.coverage_gaps) THEN
     RAISE EXCEPTION 'start with an empty ledger and no coverage gaps';
   END IF;
   PERFORM set_config('tyn_check.markers', (SELECT count(*)::text FROM tyn_capture.markers), true);
@@ -62,6 +63,7 @@ BEGIN
   END IF;
   IF row_count <> expected OR valid_count <> expected
      OR EXISTS (SELECT FROM tyn_capture.gaps)
+     OR EXISTS (SELECT FROM tyn_capture.coverage_gaps)
      OR (SELECT count(*) FROM tyn_capture.markers) <> current_setting('tyn_check.markers')::bigint THEN
     RAISE EXCEPTION 'one updated row did not produce exactly its expected capture';
   END IF;

@@ -25,6 +25,9 @@ BEGIN
      OR EXISTS (SELECT FROM pg_publication) THEN
     RAISE EXCEPTION 'a trigger seed needs wal_level=replica, without a decoding slot or publication';
   END IF;
+  IF EXISTS (SELECT FROM pg_catalog.pg_foreign_table) THEN
+    RAISE EXCEPTION 'foreign tables are not eligible for trigger capture';
+  END IF;
   IF EXISTS (
     SELECT FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace
     WHERE c.relkind IN ('r', 'p') AND c.relpersistence = 'u'
@@ -313,6 +316,46 @@ BEGIN
 END
 $install$;
 
+-- Recheck live tables rather than taking the install-time inventory as proof of coverage.
+CREATE VIEW tyn_capture.coverage_gaps AS
+WITH live AS (
+  SELECT c.oid AS relation_oid,
+         coalesce(pg_partition_root(c.oid)::oid, c.oid) AS logical_oid,
+         c.relkind IN ('r', 'p') AND c.relpersistence = 'p' AS supported
+  FROM pg_class AS c JOIN pg_namespace AS n ON n.oid = c.relnamespace
+  WHERE c.relkind IN ('r', 'p', 'f') AND c.relpersistence <> 't'
+    AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+    AND n.oid <> (SELECT scratch_namespace FROM tyn_capture.installation)
+    AND n.oid <> 'tyn_capture'::regnamespace
+), events(name, trigger_type, old_table, new_table) AS (
+  VALUES ('insert', 4, NULL::name, 'new_rows'::name),
+         ('update', 16, 'old_rows'::name, 'new_rows'::name),
+         ('delete', 8, 'old_rows'::name, NULL::name),
+         ('truncate', 32, NULL::name, NULL::name)
+)
+SELECT coalesce(l.relation_oid, r.relation_oid) AS relation_oid,
+       'uncovered_table'::text AS reason, NULL::text AS event
+FROM live AS l FULL JOIN tyn_capture.relations AS r USING (relation_oid)
+WHERE l.relation_oid IS NULL OR r.relation_oid IS NULL OR NOT l.supported
+   OR l.logical_oid IS DISTINCT FROM r.logical_oid
+UNION ALL
+SELECT l.relation_oid, 'uncovered_table', e.name
+FROM live AS l JOIN tyn_capture.relations AS r USING (relation_oid)
+CROSS JOIN events AS e
+WHERE l.supported AND NOT EXISTS (
+  SELECT FROM pg_trigger AS t JOIN pg_proc AS p ON p.oid = t.tgfoid
+  WHERE t.tgrelid = l.relation_oid AND NOT t.tgisinternal AND t.tgenabled = 'A'
+    AND p.pronamespace = 'tyn_capture'::regnamespace
+    AND p.proname = 'capture_' || l.relation_oid || '_' || e.name
+    AND p.proowner = 'tyn_ledger_owner'::regrole AND p.prosecdef
+    AND p.proconfig = ARRAY['search_path=pg_catalog, pg_temp']
+    AND NOT has_function_privilege('tyn_agent', p.oid, 'EXECUTE')
+    AND t.tgname = 'tyn_capture_' || e.name AND t.tgtype = e.trigger_type
+    AND t.tgoldtable IS NOT DISTINCT FROM e.old_table
+    AND t.tgnewtable IS NOT DISTINCT FROM e.new_table
+);
+ALTER VIEW tyn_capture.coverage_gaps OWNER TO tyn_ledger_owner;
+
 REVOKE ALL ON ALL TABLES IN SCHEMA tyn_capture FROM PUBLIC, tyn_agent;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA tyn_capture FROM PUBLIC, tyn_agent;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA tyn_capture FROM PUBLIC, tyn_agent;
@@ -325,7 +368,7 @@ BEGIN
      OR EXISTS (
        SELECT FROM pg_class AS c WHERE c.relnamespace = 'tyn_capture'::regnamespace
          AND (c.relowner <> 'tyn_ledger_owner'::regrole
-          OR CASE WHEN c.relkind = 'r' THEN
+          OR CASE WHEN c.relkind IN ('r', 'v') THEN
                has_table_privilege('tyn_agent', c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER, MAINTAIN')
              WHEN c.relkind = 'S' THEN
                has_sequence_privilege('tyn_agent', c.oid, 'USAGE, SELECT, UPDATE')
@@ -336,24 +379,8 @@ BEGIN
          AND (p.proowner <> 'tyn_ledger_owner'::regrole OR NOT p.prosecdef
               OR p.proconfig IS DISTINCT FROM ARRAY['search_path=pg_catalog, pg_temp']
               OR has_function_privilege('tyn_agent', p.oid, 'EXECUTE'))
-     ) OR EXISTS (
-       SELECT FROM tyn_capture.relations AS r
-       CROSS JOIN (VALUES
-         ('insert', 4, NULL::name, 'new_rows'::name),
-         ('update', 16, 'old_rows'::name, 'new_rows'::name),
-         ('delete', 8, 'old_rows'::name, NULL::name),
-         ('truncate', 32, NULL::name, NULL::name)
-       ) AS e(event, trigger_type, old_table, new_table)
-       WHERE NOT EXISTS (
-         SELECT FROM pg_trigger AS t JOIN pg_proc AS p ON p.oid = t.tgfoid
-         WHERE t.tgrelid = r.relation_oid AND NOT t.tgisinternal AND t.tgenabled = 'A'
-           AND p.pronamespace = 'tyn_capture'::regnamespace
-           AND p.proname = 'capture_' || r.relation_oid || '_' || e.event
-           AND t.tgname = 'tyn_capture_' || e.event AND t.tgtype = e.trigger_type
-           AND t.tgoldtable IS NOT DISTINCT FROM e.old_table
-           AND t.tgnewtable IS NOT DISTINCT FROM e.new_table
-       )
-     ) OR EXISTS (
+     ) OR EXISTS (SELECT FROM tyn_capture.coverage_gaps)
+     OR EXISTS (
        SELECT FROM pg_trigger AS t JOIN pg_class AS c ON c.oid = t.tgrelid
        WHERE c.relnamespace = 'tyn_capture'::regnamespace AND NOT t.tgisinternal
      ) THEN
