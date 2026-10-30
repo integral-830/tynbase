@@ -10,7 +10,8 @@
     "G10": "fixtures/gcases/G10/expected.json",
     "N17": "fixtures/ncases/N17/expected.json",
     "N21": "fixtures/ncases/N21/expected.json",
-    "N22": "fixtures/ncases/N22/expected.json"
+    "N22": "fixtures/ncases/N22/expected.json",
+    "N23": "fixtures/ncases/N23/expected.json"
   },
   "n23": {
     "scenario": "A nested write leaves the same key at 2 after the outer statement first set it to 1.",
@@ -80,6 +81,8 @@
     {"log_eligible": true, "R2_eligible": true, "effects_met": ["R2", "R2a", "R2s"], "decision": "continue_with_claim"},
     {"log_eligible": true, "R2_eligible": true, "effects_met": ["R2a", "R2s"], "decision": "switch_to_key_ledger"},
     {"log_eligible": true, "R2_eligible": true, "effects_met": ["R2", "R2s"], "decision": "continue_without_claim"},
+    {"log_eligible": true, "R2_eligible": false, "effects_met": ["R2a", "R2s"], "decision": "continue_without_claim"},
+    {"log_eligible": false, "R2_eligible": true, "effects_met": ["R2", "R2a", "R2s"], "decision": "switch_to_key_ledger"},
     {"log_eligible": false, "R2_eligible": false, "effects_met": [], "decision": "stop"}
   ],
   "commit_before_result_fault": {

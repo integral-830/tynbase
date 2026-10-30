@@ -26,7 +26,7 @@ class Expected(unittest.TestCase):
 
     def test_fixture_records_match_their_suite_entries(self):
         fixtures = self.suite["fixtures"]
-        self.assertEqual(set(fixtures), {"G09", "G10", "N17", "N21", "N22"})
+        self.assertEqual(set(fixtures), {"G09", "G10", "N17", "N21", "N22", "N23"})
         for case, relative in fixtures.items():
             record = load(ROOT / relative)
             self.assertEqual(record["case"], case)
@@ -82,6 +82,27 @@ class Expected(unittest.TestCase):
         self.assertEqual(self.suite["timed_only_methods"], ["R2a", "R2s"])
         self.assertEqual({case["decision"] for case in self.suite["synthetic_decisions"]},
                          {"continue_with_claim", "switch_to_key_ledger", "continue_without_claim", "stop"})
+
+    def test_each_decision_follows_the_outcome_table(self):
+        seen = set()
+        for case in self.suite["synthetic_decisions"]:
+            log, r2, met = case["log_eligible"], case["R2_eligible"], set(case["effects_met"])
+            if not log and not r2:
+                expected = "stop"
+            elif r2 and (not log or "R2" not in met):
+                expected = "switch_to_key_ledger"
+            else:
+                expected = "continue_with_claim" if met == {"R2", "R2a", "R2s"} else "continue_without_claim"
+            self.assertEqual(case["decision"], expected, case)
+            seen.add((log, r2))
+        self.assertEqual(seen, {(True, True), (True, False), (False, True), (False, False)})
+
+    def test_nested_trigger_record_matches_the_suite(self):
+        record = load(ROOT / self.suite["fixtures"]["N23"])
+        suite = self.suite["n23"]
+        self.assertEqual((record["expected"]["touched"], record["expected"]["final"]),
+                         (suite["touched"], suite["independent_final"]))
+        self.assertTrue((ROOT / self.suite["fixtures"]["N23"]).with_name(record["script"]).is_file())
 
     def test_weak_overhead_denominator_does_not_close_the_seal_route(self):
         effects = {case["id"]: case for case in self.suite["synthetic_effect_cases"]}

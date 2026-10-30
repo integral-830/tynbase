@@ -1,0 +1,16 @@
+{
+  "format": "tyn-ncase/1",
+  "case": "N23",
+  "basis": "Hand-written from S006 instruction 5 and the named case in VALIDATION.",
+  "setup": "setup.sql",
+  "script": "write.sql",
+  "policy": "Key 7 must end at 1.",
+  "expected": {
+    "commits": true,
+    "verdict": "FAIL",
+    "touched": ["7"],
+    "final": {"7": "int4:2"}
+  },
+  "independent_check": "Judge final images against the separately exported table.",
+  "run_status": "pending"
+}
