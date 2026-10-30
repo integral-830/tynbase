@@ -347,7 +347,7 @@ WHERE l.supported AND NOT EXISTS (
   WHERE t.tgrelid = l.relation_oid AND NOT t.tgisinternal AND t.tgenabled = 'A'
     AND p.pronamespace = 'tyn_capture'::regnamespace
     AND p.proname = 'capture_' || l.relation_oid || '_' || e.name
-    AND p.proowner = 'tyn_ledger_owner'::regrole AND p.prosecdef
+    AND p.proowner = (SELECT oid FROM pg_roles WHERE rolname = 'tyn_ledger_owner') AND p.prosecdef
     AND p.proconfig = ARRAY['search_path=pg_catalog, pg_temp']
     AND NOT has_function_privilege('tyn_agent', p.oid, 'EXECUTE')
     AND t.tgname = 'tyn_capture_' || e.name AND t.tgtype = e.trigger_type
