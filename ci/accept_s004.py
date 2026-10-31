@@ -6,6 +6,7 @@ acceptance checks remain pending until their own evidence exists.
 """
 
 import argparse
+from contextlib import nullcontext
 from collections import Counter
 import hashlib
 import json
@@ -16,6 +17,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import uuid
 from pathlib import Path
 
@@ -295,19 +297,84 @@ def private_read(path):
     return path.read_text()
 
 
-def run_command(command, env=None, timeout=480):
-    process = subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, text=True, start_new_session=True)
+def transcript_text(path):
     try:
+        with path.open("rb") as handle:
+            return handle.read(65536).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def run_command(command, env=None, timeout=480, transcript=None):
+    # Keep the controller's attempt record even if a signal interrupts waiting or pipe EOF never arrives.
+    context = tempfile.TemporaryDirectory(prefix="tyn-capture-") if transcript is None else nullcontext(transcript)
+    with context as folder:
+        stdout, stderr = Path(folder) / "stdout.log", Path(folder) / "stderr.log"
+        with stdout.open("xb") as out, stderr.open("xb") as err:
+            process = subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                                       stdout=out, stderr=err, start_new_session=True)
+            status = EXIT["unfinished"]
+            try:
+                status = process.wait(timeout=timeout)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt, SystemExit):
+                pass
+            finally:
+                stop_group(process)
+        if max(stdout.stat().st_size, stderr.stat().st_size) > 65536:
+            status = EXIT["unfinished"]
+        return status, transcript_text(stdout), transcript_text(stderr)
+
+
+def recovery_receipt(receipt, output="", errors=""):
+    """Recover a named attempt before interpreting success events or making cleanup claims."""
+    recovery = receipt.setdefault("recovery", {"status": "unidentified"})
+    recovery["action"] = ("On the measured host inspect the private transcript and exact attempt record; "
+                          "verify the local attempt property, seed origin, PID and socket before guarded teardown.")
+    recorded = re.findall(r"^attempt ([0-9a-f]{32}) dataset ([a-zA-Z0-9_.-]+/workers/[0-9a-f]{32}) ", errors, re.M)
+    identities = {(attempt, dataset) for attempt, dataset in recorded if dataset.endswith("/" + attempt)}
+    candidates = set()
+    if receipt.get("attempt"):
+        candidates.add(receipt["attempt"])
+    for line in output.splitlines():
         try:
-            output, errors = process.communicate(timeout=timeout)
-            return process.returncode, output, errors
-        except subprocess.TimeoutExpired:
-            stop_group(process)
-            output, errors = process.communicate(timeout=10)
-            return EXIT["unfinished"], output, errors
-    finally:
-        stop_group(process)
+            event = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(event, dict) and event.get("event") in ("ready", "cloned"):
+            attempt = event.get("attempt")
+            if isinstance(attempt, str) and re.fullmatch(r"[0-9a-f]{32}", attempt):
+                candidates.add(attempt)
+    if len(identities) == 1:
+        attempt, dataset = next(iter(identities))
+        recovery.update(dataset=dataset, status="required")
+        if candidates - {attempt}:
+            recovery["identity_conflict"] = True
+        candidates = {attempt}
+    if len(identities) > 1 or len(candidates) != 1:
+        recovery["status"] = "unidentified"
+        return None
+    attempt = next(iter(candidates))
+    if not re.fullmatch(r"[0-9a-f]{32}", attempt):
+        return None
+    receipt["attempt"] = attempt
+    recovery.update(status="required", attempt_record=f"/tmp/tyn-cell-{attempt}/attempt",
+                    socket_directory=f"/tmp/tyn-cell-{attempt}/socket")
+    try:
+        directory = attempt_path(attempt)
+        dataset = recorded_dataset(directory, attempt)
+        if recovery.get("dataset", dataset) != dataset:
+            recovery["identity_conflict"] = True
+            return None
+        recovery["dataset"] = dataset
+        present = checked("sudo", "-n", "zfs", "list", "-H", "-r", "-o", "name", dataset.rsplit("/", 1)[0]).splitlines()
+        receipt["cleanup"] = {"dataset_present": dataset in present,
+                              "socket_entries": sum(1 for _ in (directory / "socket").glob(".s.PGSQL.*"))}
+        if not receipt["cleanup"]["dataset_present"] and not receipt["cleanup"]["socket_entries"]:
+            recovery["status"] = "confirmed_clean"
+            recovery.pop("action", None)
+        return directory
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return None
 
 
 def supports_capture(binary):
@@ -320,27 +387,26 @@ def capture_case(binary, options, script, verify, timed, receipt, seen):
     if timed:
         command += ["--timeout-ms", "5000"]
     env = {**os.environ, "PGDATABASE": options.database, "TYN_PG_BIN": options.pg_bin}
-    code, output, errors = run_command(command, env)
+    transcript = Path(tempfile.mkdtemp(prefix="capture-", dir=binary.parent))
+    receipt["transcript_directory"] = str(transcript)
+    try:
+        code, output, errors = run_command(command, env, transcript=transcript)
+    except BaseException:
+        recovery_receipt(receipt, transcript_text(transcript / "stdout.log"), transcript_text(transcript / "stderr.log"))
+        raise
+    directory = recovery_receipt(receipt, output, errors)
+    attempt = receipt.get("attempt")
+    if attempt is not None:
+        if attempt in seen:
+            raise Stop("mismatch", "duplicate attempt")
+        seen.add(attempt)
+    if directory is None or receipt["recovery"]["status"] != "confirmed_clean":
+        raise Stop("unfinished", "attempt cleanup requires measured-host recovery")
     events = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
-    ready = events[0] if events and events[0].get("event") == "ready" else None
-    recorded = re.search(r"^attempt ([0-9a-f]{32}) dataset ", errors, re.M)
-    attempt = ready["attempt"] if ready else recorded[1] if recorded else None
-    if attempt is None:
-        raise ValueError("missing attempt record")
-    directory = attempt_path(attempt)
-    receipt["attempt"] = attempt
-    if attempt in seen:
-        raise Stop("mismatch", "duplicate attempt")
-    seen.add(attempt)
-    dataset = recorded_dataset(directory, attempt)
-    present = checked("sudo", "-n", "zfs", "list", "-H", "-r", "-o", "name", dataset.rsplit("/", 1)[0]).splitlines()
-    receipt["cleanup"] = {"dataset_present": dataset in present,
-                          "socket_entries": sum(1 for _ in (directory / "socket").glob(".s.PGSQL.*"))}
-    if receipt["cleanup"]["dataset_present"] or receipt["cleanup"]["socket_entries"]:
-        raise Stop("unfinished", "attempt cleanup incomplete")
-    if (code or ready is None or (recorded and recorded[1] != attempt)
+    ready = events[0] if events and isinstance(events[0], dict) and events[0].get("event") == "ready" else None
+    if (code or ready is None or receipt["recovery"].get("identity_conflict") or ready.get("attempt") != attempt
             or type(ready.get("port")) is not int or not 49152 <= ready["port"] <= 65535
-            or len(events) != 2 or events[1].get("attempt") != attempt
+            or len(events) != 2 or not isinstance(events[1], dict) or events[1].get("attempt") != attempt
             or any(type(events[1].get(key)) is not int or events[1][key] < 0 for key in TIMINGS)):
         raise ValueError("capture did not complete")
     evidence = directory / "evidence"

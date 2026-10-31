@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from accept import Stop
 from accept_s003 import TIMINGS
 from accept_s004 import (CASES, capture_case, check_case, fixture, full_trace, initial_rows, key_bytes,
                          observed_trace, step_status, supports_capture, wal_counts)
@@ -139,6 +140,7 @@ class Runner(unittest.TestCase):
         options = SimpleNamespace(seed="dev", database="tyn_orders", pg_bin="/pg/bin")
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
+            binary = directory / "tynbase"
             evidence = directory / "evidence"
             evidence.mkdir(mode=0o700)
             (directory / "attempt").write_text(f"{ATTEMPT}\ntyn/workers/{ATTEMPT}\n")
@@ -155,6 +157,33 @@ class Runner(unittest.TestCase):
                 self.assertFalse(receipt["cleanup"]["dataset_present"])
                 with self.assertRaises(ValueError):
                     capture_case(binary, options, script, verify, False, {}, set())
+
+    def test_timeout_and_malformed_json_keep_the_exact_recovery_receipt(self):
+        options = SimpleNamespace(seed="dev", database="tyn_orders", pg_bin="/pg/bin")
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            binary = directory / "tynbase"
+            dataset = f"tyn/workers/{ATTEMPT}"
+            (directory / "attempt").write_text(f"{ATTEMPT}\n{dataset}\n")
+            stderr = f"attempt {ATTEMPT} dataset {dataset} (/tmp/tyn-cell-{ATTEMPT}/attempt)\n"
+            with (patch("accept_s004.run_command", return_value=(4, "{bad JSON", stderr)),
+                  patch("accept_s004.attempt_path", return_value=directory),
+                  patch("accept_s004.checked", return_value=f"tyn/workers\n{dataset}\n")):
+                receipt = {}
+                with self.assertRaisesRegex(Stop, "cleanup requires"):
+                    capture_case(binary, options, Path("k01.sql"), Path("verify.sql"), False, receipt, set())
+                self.assertEqual(receipt["attempt"], ATTEMPT)
+                self.assertEqual(receipt["recovery"]["dataset"], dataset)
+                self.assertEqual(receipt["recovery"]["status"], "required")
+                self.assertTrue(receipt["cleanup"]["dataset_present"])
+            with (patch("accept_s004.run_command", return_value=(4, "{bad JSON", stderr)),
+                  patch("accept_s004.attempt_path", side_effect=ValueError("record inaccessible"))):
+                receipt = {}
+                with self.assertRaises(Stop):
+                    capture_case(binary, options, Path("k01.sql"), Path("verify.sql"), False, receipt, set())
+                self.assertEqual(receipt["attempt"], ATTEMPT)
+                self.assertEqual(receipt["recovery"]["dataset"], dataset)
+                self.assertEqual(receipt["recovery"]["status"], "required")
 
 
 if __name__ == "__main__":
