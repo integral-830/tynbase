@@ -38,7 +38,7 @@ pub const USAGE: &str = "usage: tynbase cell run --seed <id> --script <file> [--
 pub fn run(args: &[&str]) -> Result<String, (u8, String)> {
     let submitted = Instant::now();
     let (manifest, script, verify) = parse(args).map_err(|why| (2, format!("{why}\n{USAGE}")))?;
-    execute(&manifest, script, verify, submitted, None).map_err(|why| (4, why))
+    execute(&manifest, script, verify, submitted, None, None).map_err(|why| (4, why))
 }
 
 pub const CAPTURE_USAGE: &str =
@@ -66,7 +66,45 @@ pub fn capture(args: &[&str]) -> Result<String, (u8, String)> {
     }
     let (manifest, script, verify) =
         parse(&run_args).map_err(|why| (2, format!("{why}\n{CAPTURE_USAGE}")))?;
-    execute(&manifest, script, verify, submitted, Some(timed)).map_err(|why| (4, why))
+    execute(&manifest, script, verify, submitted, Some(timed), None).map_err(|why| (4, why))
+}
+
+#[cfg(feature = "acceptance-drills")]
+pub fn drill(args: &[&str]) -> Result<String, (u8, String)> {
+    let usage = "usage: tynbase cell drill <before-start|sync-crash> --seed <id> --script <file>";
+    let Some((fault @ ("before-start" | "sync-crash"), args)) =
+        args.split_first().map(|(fault, args)| (*fault, args))
+    else {
+        return Err((2, usage.into()));
+    };
+    let (manifest, script, verify) = parse(args).map_err(|why| (2, format!("{why}\n{usage}")))?;
+    if verify.is_some() {
+        return Err((2, usage.into()));
+    }
+    execute(&manifest, script, None, Instant::now(), None, Some(fault)).map_err(|why| (4, why))
+}
+
+// The host supervisor drives these test-only checkpoints, with a bounded wait.
+fn drill_checkpoint(event: &str, attempt: &str) -> Result<(), String> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{{\"event\":\"{event}\",\"attempt\":\"{attempt}\"}}")
+        .and_then(|()| out.flush())
+        .map_err(|_| "write drill checkpoint")?;
+    drop(out);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        if io::stdin().read_line(&mut line).is_ok() {
+            let _ = sender.send(line);
+        }
+    });
+    if receiver.recv_timeout(Duration::from_secs(30)).as_deref() == Ok("crashed\n")
+        && event == "commit_ack"
+    {
+        Ok(())
+    } else {
+        Err("drill checkpoint was not driven".into())
+    }
 }
 
 fn parse<'a>(args: &[&'a str]) -> Result<(PathBuf, &'a Path, Option<&'a Path>), &'static str> {
@@ -118,6 +156,7 @@ fn execute(
     verify: Option<&Path>,
     submitted: Instant,
     capture: Option<bool>,
+    drill: Option<&str>,
 ) -> Result<String, String> {
     let seed =
         Manifest::read(&fs::read(manifest).map_err(|e| format!("{}: {e}", manifest.display()))?)
@@ -173,10 +212,14 @@ fn execute(
     let mut cell = LocalCell::default();
     let script_log = work_dir.join("script.log");
     let (mut clone, mut to_ready, mut phases, mut removal_from) = (None, None, None, None);
+    let mut retained_for_recovery = false;
     let result = (|| {
         let clone_from = Instant::now();
         let branch = Cell::clone(&mut cell, &seed, &attempt).map_err(|e| cell_error("clone", e))?;
         clone = Some(clone_from.elapsed());
+        if drill == Some("before-start") {
+            return drill_checkpoint("cloned", &attempt.id);
+        }
         let options = StartOptions {
             pg_bin,
             database,
@@ -208,6 +251,9 @@ fn execute(
                     )?);
                 } else {
                     run_script(&options, &script, &script_log, false)?;
+                    if drill == Some("sync-crash") {
+                        drill_checkpoint("commit_ack", &attempt.id)?;
+                    }
                     if let Some(verify) = &verify {
                         run_script(&options, verify, &work_dir.join("verify.log"), true)?;
                     }
@@ -218,6 +264,11 @@ fn execute(
         let stopped = cell
             .stop(&mut postmaster)
             .map_err(|e| cell_error("stop", e));
+        retained_for_recovery = drill == Some("sync-crash")
+            && trial.is_ok()
+            && stopped
+                .as_ref()
+                .is_err_and(|error| error == "stop: server_restarted");
         with_cleanup(trial, stopped)?;
         if let Some(mut result) = captured {
             let directory = work_dir.join("evidence");
@@ -238,8 +289,12 @@ fn execute(
         Ok(())
     })();
     let removal_from = removal_from.unwrap_or_else(Instant::now);
-    let cleanup = cell.destroy(&attempt).map_err(|e| cell_error("destroy", e));
-    let removal = cleanup.is_ok().then(|| removal_from.elapsed());
+    let cleanup = if retained_for_recovery {
+        Ok(())
+    } else {
+        cell.destroy(&attempt).map_err(|e| cell_error("destroy", e))
+    };
+    let removal = (cleanup.is_ok() && !retained_for_recovery).then(|| removal_from.elapsed());
     println!(
         "{}",
         timing_line(&attempt.id, clone, to_ready, phases.as_ref(), removal)
@@ -380,6 +435,19 @@ fn capture_trial(
         .open(branch, seed, options, deadline())
         .map_err(|_| "evidence OPEN incomplete")?;
     script_client(options, script, &directory.join("script.log"), false, timed)?;
+    let inactive = || {
+        control(
+            options,
+            "SELECT NOT EXISTS(SELECT FROM pg_stat_activity WHERE datname=current_database() AND usename='tyn_agent') AND NOT EXISTS(SELECT FROM pg_prepared_xacts WHERE database=current_database())",
+        )
+    };
+    let until = Instant::now() + Duration::from_secs(5);
+    while inactive()? != "t" {
+        if Instant::now() >= until {
+            return Err("agent writer or prepared transaction remains at SEAL".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let sealed = capture
         .seal(opened, deadline())
         .map_err(|_| "evidence SEAL incomplete")?;
@@ -440,6 +508,7 @@ fn capture_trial(
         "c0":lsn(evidence.c0),"seal_end":lsn(evidence.seal_end),"script_status":if timed {"client_timeout"} else {"completed"},
         "frames":evidence.frames.iter().map(frame).collect::<Vec<_>>(),"keys":keys,
         "differences":differences,"touched":touched,"unchanged_touched":unchanged_touched,
+        "writers_gone":true,"prepared_empty":true,
         "wal_relations":locator,"timeline":timeline}),
     )
 }
@@ -752,6 +821,26 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[cfg(feature = "acceptance-drills")]
+    #[test]
+    fn drill_cli_requires_an_explicit_known_fault() {
+        for args in [
+            vec![],
+            vec!["unknown", "--seed", "dev", "--script", "case.sql"],
+            vec![
+                "sync-crash",
+                "--seed",
+                "dev",
+                "--script",
+                "case.sql",
+                "--verify",
+                "other.sql",
+            ],
+        ] {
+            assert_eq!(drill(&args).err().map(|error| error.0), Some(2));
+        }
     }
 
     #[test]

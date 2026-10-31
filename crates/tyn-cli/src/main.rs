@@ -10,6 +10,8 @@ fn main() -> ExitCode {
         ["seed", "build", rest @ ..] => seed::build(rest),
         ["cell", "run", rest @ ..] => cell::run(rest),
         ["cell", "capture", rest @ ..] => cell::capture(rest),
+        #[cfg(feature = "acceptance-drills")]
+        ["cell", "drill", rest @ ..] => cell::drill(rest),
         _ => Err((
             2,
             format!("{}\n{}\n{}", seed::USAGE, cell::USAGE, cell::CAPTURE_USAGE),

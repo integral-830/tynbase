@@ -217,6 +217,7 @@ def fixture_scripts(directory):
                                     "SELECT count(*) FROM public.orders;\n"
                                     "WITH orders AS (SELECT id, CASE WHEN id = 7 THEN 0 ELSE status END AS status, "
                                     "pad FROM public.orders)\n" + CHECKSUM)
+    (path / "sync-crash.sql").write_text("BEGIN;\nSET LOCAL synchronous_commit=on;\nUPDATE public.orders SET status=1 WHERE id=7;\nCOMMIT;\n")
     (path / "crash.sql").write_text("SET application_name = 'tyn_accept_s003_crash';\nSELECT pg_sleep(60);\n")
     (path / "properties.sql").write_text("SELECT pg_sleep(15);\n")
 
@@ -244,6 +245,27 @@ def prepare(directory, pg_bin, host, seed, sha):
     fixture_scripts(directory)
     built = release_build(Path(directory), sha, path)
     print(json.dumps({"versions": versions, "build": built, "seed": seed_receipt(path)}))
+
+
+def prepare_drills(directory, seed, sha):
+    path = fixture_directory(directory) / "drill-build"
+    path.mkdir(mode=0o700)
+    return release_build(path, sha, seed_path(seed), features=("tyn-cli/acceptance-drills",))
+
+
+def record_host_case(remote, receipt):
+    attempt = receipt.get("attempt")
+    if attempt is not None:
+        if not re.fullmatch(r"[0-9a-f]{32}", attempt):
+            raise ValueError("invalid drill attempt ID")
+        note_attempt(receipt, remote.seen, attempt)
+    if receipt["status"] in ("unfinished", "mismatch"):
+        raise Stop(receipt["status"], "host correctness drill or branch case did not complete")
+    cleanup = receipt.get("cleanup", {})
+    if (receipt["status"] not in ("match", "pending") or attempt is None
+            or cleanup.get("dataset_present") is not False
+            or not (cleanup.get("socket_entries") == 0 or cleanup.get("socket_present") is False)):
+        raise ValueError("host case has no confirmed cleanup receipt")
 
 
 def ranks(samples):
@@ -338,6 +360,25 @@ def main(args):
     if helper == ["_crash"]:
         crash(*args[1:])
         return 0
+    if helper == ["_prepare_drills"]:
+        print(json.dumps(prepare_drills(*args[1:])))
+        return 0
+    if helper in (["_drill"], ["_branch_case"]):
+        for sig in (signal.SIGHUP, signal.SIGTERM):
+            signal.signal(sig, lambda *_: sys.exit(EXIT["unfinished"]))
+        directory, pg_bin, database, seed, label = args[1:]
+        if helper == ["_drill"]:
+            from accept_s003_drills import run_drill
+            path = fixture_directory(directory)
+            if label not in ("before-start", "sync-crash"):
+                raise ValueError("invalid diagnostic fault")
+            receipt = run_drill(path / "drill-build/tynbase", seed, database, pg_bin, path / "sync-crash.sql",
+                                label, {"fault": label, "status": "unfinished"})
+        else:
+            from accept_s003_cases import run_branch
+            receipt = run_branch(directory, pg_bin, database, seed, label)
+        print(json.dumps(receipt))
+        return 0
     parser = argparse.ArgumentParser(prog="ci/run accept", allow_abbrev=False)
     parser.add_argument("step", choices=["S003"])
     parser.add_argument("--host", choices=["H1", SMALL], required=True)
@@ -381,7 +422,9 @@ def main(args):
     remote.attempts_path = cases / "attempts.json"
     correctness = {"host": options.host, "sha": sha, "run_id": run_id,
                    "branch_verdicts_pending": PENDING_CASES,
-                   "faults_pending": ["manual postmaster restart after acknowledged commit", "cell killed before start"]}
+                   "faults_pending": ["manual postmaster restart after acknowledged commit", "cell killed before start"],
+                   "fault_drills": [], "branch_verdicts": [], "undo": {"status": "pending"},
+                   "pending_checks": ["startup verification substitutions", "previous-build K01/K02/K15 and earlier budget reruns after undo"]}
     samples = []
     timing = {"benchmark": "BM-04.a", "profile": "P1", "host": options.host, "sha": sha,
               "run_id": run_id, "limit_ns": LIMIT_NS, "samples": samples, "status": "unfinished",
@@ -424,6 +467,39 @@ def main(args):
         correctness["branch_dataset_properties"] = remote.attempts[-1]["dataset_properties"]
         run_once(remote, remote_dir, remote_dir / "crash.sql", "backend_crash", inject_crash=True)
         correctness["backend_crash"] = "server_restarted"
+        correctness["drill_build"] = json.loads(remote.helper("_prepare_drills", remote_dir, options.seed, sha, timeout=660))
+        if (correctness["drill_build"]["sha"] != sha
+                or correctness["drill_build"].get("features") != ["tyn-cli/acceptance-drills"]):
+            raise ValueError("invalid test-only drill build")
+        for fault, description in (("before-start", "cell killed before start"),
+                                   ("sync-crash", "manual postmaster restart after acknowledged commit")):
+            observed = json.loads(remote.helper("_drill", remote_dir, options.pg_bin, options.database,
+                                                options.seed, fault, timeout=180))
+            correctness["fault_drills"].append(observed)
+            record_host_case(remote, observed)
+            if observed["status"] == "match":
+                correctness["faults_pending"].remove(description)
+            write(cases / "cases.json", correctness)
+        baseline = json.loads(remote.helper("_branch_case", remote_dir, options.pg_bin, options.database,
+                                            options.seed, "baseline", timeout=550))
+        correctness["branch_baseline"] = baseline
+        record_host_case(remote, baseline)
+        from accept_s004 import CASES as SUPPORTED_BRANCH_CASES
+        for label in SUPPORTED_BRANCH_CASES:
+            observed = json.loads(remote.helper("_branch_case", remote_dir, options.pg_bin, options.database,
+                                                options.seed, label, timeout=550))
+            correctness["branch_verdicts"].append(observed)
+            record_host_case(remote, observed)
+            if observed["status"] == "match":
+                correctness["branch_verdicts_pending"].remove(label)
+            write(cases / "cases.json", correctness)
+        _, after_undo = run_once(remote, remote_dir, remote_dir / "noop.sql", "seed_after_undo", remote_dir / "seed.sql")
+        if after_undo != before or remote.helper("_manifest", options.seed).strip() != receipt["seed"]["file_sha256"]:
+            raise Stop("mismatch", "seed changed after branch undo")
+        if not correctness["faults_pending"]:
+            correctness["undo"] = {"status": "match", "seed_checksum_unchanged": True,
+                                   "seed_manifest_unchanged": True, "drill_clones_removed": True}
+        write(cases / "cases.json", correctness)
         for sequence in range(1, STARTS + 1):
             sample = {"sequence": sequence, "status": "unfinished"}
             samples.append(sample)

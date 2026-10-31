@@ -71,7 +71,7 @@ def measured_versions(pg_bin, host):
             "versions_sha256": hashlib.sha256((ROOT / "versions.toml").read_bytes()).hexdigest()}
 
 
-def release_build(directory, sha, seed_path=None):
+def release_build(directory, sha, seed_path=None, features=()):
     if clean_head(seed_path) != sha:
         raise ValueError("the measured revision changed before build")
     version = tomllib.loads((ROOT / "versions.toml").read_text())["rust"]["version"]
@@ -85,7 +85,7 @@ def release_build(directory, sha, seed_path=None):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("RUSTC", "CARGO_BUILD_"))
                and k not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")}
         process = subprocess.Popen([*tool, "cargo", "build", "--release", "--locked", "--offline",
-                                   "--bin", "tynbase", "--target-dir", target], cwd=ROOT, env=env,
+                                   "--bin", "tynbase", *(["--features", ",".join(features)] if features else []), "--target-dir", target], cwd=ROOT, env=env,
                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                    start_new_session=True)
         try:
@@ -99,6 +99,7 @@ def release_build(directory, sha, seed_path=None):
         raise ValueError("the measured revision changed during build")
     return {"sha": sha, "profile": "release", "rust": rust, "cargo": cargo,
             "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+            **({"features": list(features)} if features else {}),
             "cargo_lock_sha256": hashlib.sha256((ROOT / "Cargo.lock").read_bytes()).hexdigest()}
 
 
@@ -260,6 +261,9 @@ def cleanup(dataset):
             raise RuntimeError("the seed snapshot still has dependent clones")
         invoke("sudo", "-n", "zfs", "destroy", snapshot)
     invoke("sudo", "-n", "zfs", "destroy", dataset)
+    remaining = datasets()
+    if dataset in remaining or snapshot in remaining:
+        raise RuntimeError("seed dataset or snapshot remains after undo")
     return "destroyed"
 
 
@@ -306,7 +310,8 @@ def main(args):
               "versions": versions, "run_id": run_id, "limit_ns": LIMIT_NS,
               "interrupted_build": fault, "samples": samples,
               "pending_checks": ["relative baseline", "stock PostgreSQL regression suite",
-                                 "scratch seed checks", "prior-step acceptance and undo"]}
+                                 "scratch seed checks", "previous-build K01/K02/K15 and budget reruns after undo"],
+              "undo": {"status": "pending"}}
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(EXIT["unfinished"]))
     status = "unfinished"
     release = tempfile.TemporaryDirectory(prefix="tyn-bm12b-")
@@ -340,6 +345,9 @@ def main(args):
                     write(folder / "run.json", result)
             if "cleanup_error" in sample:
                 raise RuntimeError("seed cleanup is unfinished")
+            if not interrupt and sample["cleanup"] == "destroyed" and sample["status"] == "match":
+                result["undo"] = {"status": "match", "dataset": dataset,
+                                  "snapshot": f"{dataset}@seed", "dependent_clones": 0, "both_absent": True}
         result["maximum_ns"] = max(sample["prepare_ns"] for sample in samples)
         result["absolute_outcome"] = "within_limit" if result["maximum_ns"] <= LIMIT_NS else "over_limit"
         status = "inconclusive"
