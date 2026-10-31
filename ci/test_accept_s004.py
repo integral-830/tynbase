@@ -186,5 +186,27 @@ class Runner(unittest.TestCase):
                 self.assertEqual(receipt["recovery"]["status"], "required")
 
 
+    def test_conflicting_identity_keeps_manual_recovery_when_one_clone_is_absent(self):
+        options = SimpleNamespace(seed="dev", database="tyn_orders", pg_bin="/pg/bin")
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            dataset = f"tyn/workers/{ATTEMPT}"
+            (directory / "attempt").write_text(f"{ATTEMPT}\n{dataset}\n")
+            stdout = json.dumps({"event": "ready", "attempt": "b" * 32, "port": 54321})
+            stderr = f"attempt {ATTEMPT} dataset {dataset} (/tmp/tyn-cell-{ATTEMPT}/attempt)\n"
+            with (patch("accept_s004.run_command", return_value=(4, stdout, stderr)),
+                  patch("accept_s004.attempt_path", return_value=directory),
+                  patch("accept_s004.checked", return_value="tyn/workers\n")):
+                receipt = {}
+                with self.assertRaisesRegex(Stop, "cleanup requires"):
+                    capture_case(directory / "tynbase", options, Path("k01.sql"), Path("verify.sql"),
+                                 False, receipt, set())
+                self.assertEqual(receipt["attempt"], ATTEMPT)
+                self.assertFalse(receipt["cleanup"]["dataset_present"])
+                self.assertTrue(receipt["recovery"]["identity_conflict"])
+                self.assertEqual(receipt["recovery"]["status"], "required")
+                self.assertIn("guarded teardown", receipt["recovery"]["action"])
+
+
 if __name__ == "__main__":
     unittest.main()

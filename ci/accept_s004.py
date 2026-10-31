@@ -371,7 +371,8 @@ def recovery_receipt(receipt, output="", errors=""):
         socket_entries = ("unconfirmed" if socket.is_symlink() or (socket.exists() and not socket.is_dir())
                           else sum(1 for _ in socket.glob(".s.PGSQL.*")))
         receipt["cleanup"] = {"dataset_present": dataset in present, "socket_entries": socket_entries}
-        if not receipt["cleanup"]["dataset_present"] and socket_entries == 0:
+        if (not recovery.get("identity_conflict") and not receipt["cleanup"]["dataset_present"]
+                and socket_entries == 0):
             recovery["status"] = "confirmed_clean"
             recovery.pop("action", None)
         return directory
