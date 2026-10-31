@@ -9,7 +9,11 @@ fn main() -> ExitCode {
     let done = match args.as_slice() {
         ["seed", "build", rest @ ..] => seed::build(rest),
         ["cell", "run", rest @ ..] => cell::run(rest),
-        _ => Err((2, format!("{}\n{}", seed::USAGE, cell::USAGE))),
+        ["cell", "capture", rest @ ..] => cell::capture(rest),
+        _ => Err((
+            2,
+            format!("{}\n{}\n{}", seed::USAGE, cell::USAGE, cell::CAPTURE_USAGE),
+        )),
     };
     match done {
         Ok(line) => {

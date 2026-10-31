@@ -634,7 +634,9 @@ dependencies = [
 name = "tyn-cli"
 version = "0.0.0"
 dependencies = [
+ "serde_json",
  "tyn-cell",
+ "tyn-core",
 ]
 
 [[package]]

@@ -12,6 +12,8 @@ name = "tynbase"
 path = "src/main.rs"
 
 [dependencies]
+serde_json = "1.0.157"
+tyn-core = { path = "../tyn-core" }
 tyn-cell = { path = "../tyn-cell" }
 
 [lints]

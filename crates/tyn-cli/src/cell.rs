@@ -25,8 +25,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use serde_json::{Value as Json, json};
+use tyn_cell::evidence::{EvidenceCapture, LocalEvidence};
 use tyn_cell::postmaster::LocalCell;
-use tyn_cell::{Attempt, Cell, CellError, Manifest, StartOptions, StartupTimings};
+use tyn_cell::{Attempt, Branch, Cell, CellError, Manifest, StartOptions, StartupTimings};
+use tyn_core::pgoutput::{DecodeLimits, Frame, Lsn, OldTuple, Value};
+use tyn_core::reduce::{self, ReduceLimits};
 
 const KEPT_BYTES: u64 = 64 * 1024;
 pub const USAGE: &str = "usage: tynbase cell run --seed <id> --script <file> [--verify <file>]";
@@ -34,7 +38,35 @@ pub const USAGE: &str = "usage: tynbase cell run --seed <id> --script <file> [--
 pub fn run(args: &[&str]) -> Result<String, (u8, String)> {
     let submitted = Instant::now();
     let (manifest, script, verify) = parse(args).map_err(|why| (2, format!("{why}\n{USAGE}")))?;
-    execute(&manifest, script, verify, submitted).map_err(|why| (4, why))
+    execute(&manifest, script, verify, submitted, None).map_err(|why| (4, why))
+}
+
+pub const CAPTURE_USAGE: &str =
+    "usage: tynbase cell capture --seed <id> --script <file> [--verify <file>] [--timeout-ms 5000]";
+const EVIDENCE_LIMIT: usize = 64 * 1024 * 1024;
+
+pub fn capture(args: &[&str]) -> Result<String, (u8, String)> {
+    let submitted = Instant::now();
+    let mut run_args: Vec<&str> = Vec::new();
+    let mut timed = false;
+    let (pairs, remainder) = args.as_chunks::<2>();
+    let invalid = || (2, CAPTURE_USAGE.to_string());
+    if !remainder.is_empty() {
+        return Err(invalid());
+    }
+    for pair in pairs {
+        if pair[0] == "--timeout-ms" {
+            if timed || pair[1] != "5000" {
+                return Err(invalid());
+            }
+            timed = true;
+        } else {
+            run_args.extend(pair);
+        }
+    }
+    let (manifest, script, verify) =
+        parse(&run_args).map_err(|why| (2, format!("{why}\n{CAPTURE_USAGE}")))?;
+    execute(&manifest, script, verify, submitted, Some(timed)).map_err(|why| (4, why))
 }
 
 fn parse<'a>(args: &[&'a str]) -> Result<(PathBuf, &'a Path, Option<&'a Path>), &'static str> {
@@ -85,6 +117,7 @@ fn execute(
     script: &Path,
     verify: Option<&Path>,
     submitted: Instant,
+    capture: Option<bool>,
 ) -> Result<String, String> {
     let seed =
         Manifest::read(&fs::read(manifest).map_err(|e| format!("{}: {e}", manifest.display()))?)
@@ -155,6 +188,7 @@ fn execute(
         let mut postmaster = cell
             .start(&branch, &options)
             .map_err(|e| cell_error("start", e))?;
+        let mut captured = None;
         let trial = cell
             .ready(&mut postmaster, &seed)
             .map_err(|e| cell_error("ready", e))
@@ -162,9 +196,21 @@ fn execute(
                 (to_ready, phases) = (Some(submitted.elapsed()), Some(timings));
                 write_ready(io::stdout().lock(), &attempt.id, port)
                     .map_err(|e| format!("write ready event: {e}"))?;
-                run_script(&options, &script, &script_log, false)?;
-                if let Some(verify) = &verify {
-                    run_script(&options, verify, &work_dir.join("verify.log"), true)?;
+                if let Some(timed) = capture {
+                    captured = Some(capture_trial(
+                        &branch,
+                        &seed,
+                        &options,
+                        &script,
+                        verify.as_deref(),
+                        &work_dir,
+                        timed,
+                    )?);
+                } else {
+                    run_script(&options, &script, &script_log, false)?;
+                    if let Some(verify) = &verify {
+                        run_script(&options, verify, &work_dir.join("verify.log"), true)?;
+                    }
                 }
                 Ok(())
             });
@@ -172,7 +218,24 @@ fn execute(
         let stopped = cell
             .stop(&mut postmaster)
             .map_err(|e| cell_error("stop", e));
-        with_cleanup(trial, stopped)
+        with_cleanup(trial, stopped)?;
+        if let Some(mut result) = captured {
+            let directory = work_dir.join("evidence");
+            result["wal_status"] = json!(if export_wal(&branch, &options, &directory, &result)
+                .is_ok()
+            {
+                "captured"
+            } else {
+                "pending"
+            });
+            let bytes = serde_json::to_vec(&result).map_err(|_| "encode capture evidence")?;
+            if bytes.len() > EVIDENCE_LIMIT {
+                return Err("capture artifact too large".into());
+            }
+            fs::write(directory.join("capture.json"), bytes)
+                .map_err(|_| "write capture evidence")?;
+        }
+        Ok(())
     })();
     let removal_from = removal_from.unwrap_or_else(Instant::now);
     let cleanup = cell.destroy(&attempt).map_err(|e| cell_error("destroy", e));
@@ -191,6 +254,242 @@ fn execute(
         seed.seed_id,
         script_log.display()
     ))
+}
+
+fn control(options: &StartOptions, sql: &str) -> Result<String, String> {
+    let output = Command::new(options.pg_bin.join("psql"))
+        .env_clear()
+        .env("LC_ALL", "C")
+        .env("PGCONNECT_TIMEOUT", "5")
+        .env("PGOPTIONS", "-c statement_timeout=5000")
+        .args(["-XqAtw", "-v", "ON_ERROR_STOP=1", "-h"])
+        .arg(&options.socket_dir)
+        .args([
+            "-p",
+            &options.port.to_string(),
+            "-U",
+            "tyn_control",
+            "-d",
+            &options.database,
+            "-c",
+            sql,
+        ])
+        .output()
+        .map_err(|_| "start controller query")?;
+    if !output.status.success() || !output.stderr.is_empty() || output.stdout.len() > 65536 {
+        return Err("controller query incomplete".into());
+    }
+    String::from_utf8(output.stdout)
+        .map(|text| text.trim().into())
+        .map_err(|_| "invalid controller output".into())
+}
+
+fn lsn(value: Lsn) -> String {
+    format!("{:X}/{:X}", value.0 >> 32, value.0 as u32)
+}
+
+fn value(v: &Value) -> Json {
+    match v {
+        Value::Text(text) => json!(text),
+        Value::Null => Json::Null,
+        Value::UnchangedLarge => json!({"unchanged_large": true}),
+    }
+}
+
+fn old(tuple: &OldTuple) -> Json {
+    match tuple {
+        OldTuple::Key(row) => json!({"key": row.iter().map(value).collect::<Vec<_>>()}),
+        OldTuple::Row(row) => json!({"row": row.iter().map(value).collect::<Vec<_>>()}),
+    }
+}
+
+fn frame(frame: &Frame) -> Json {
+    match frame {
+        Frame::Begin {
+            xid,
+            final_lsn,
+            commit_time,
+        } => {
+            json!({"kind":"begin","xid":xid,"final_lsn":lsn(*final_lsn),"commit_time":commit_time})
+        }
+        Frame::Commit {
+            commit_lsn,
+            end_lsn,
+            commit_time,
+        } => {
+            json!({"kind":"commit","commit_lsn":lsn(*commit_lsn),"end_lsn":lsn(*end_lsn),"commit_time":commit_time})
+        }
+        Frame::Relation {
+            oid,
+            schema,
+            name,
+            identity,
+            columns,
+        } => {
+            json!({"kind":"relation","oid":oid,"schema":schema,"name":name,"identity":format!("{identity:?}"),"columns":columns.iter().map(|column| json!({"name":column.name,"type_oid":column.type_oid,"type_modifier":column.type_modifier,"key":column.key})).collect::<Vec<_>>()})
+        }
+        Frame::Insert { relation, new } => {
+            json!({"kind":"insert","relation":relation,"new":new.iter().map(value).collect::<Vec<_>>()})
+        }
+        Frame::Update {
+            relation,
+            old: prior,
+            new,
+        } => {
+            json!({"kind":"update","relation":relation,"old":prior.as_ref().map(old),"new":new.iter().map(value).collect::<Vec<_>>()})
+        }
+        Frame::Delete {
+            relation,
+            old: prior,
+        } => json!({"kind":"delete","relation":relation,"old":old(prior)}),
+        Frame::Truncate {
+            relations,
+            cascade,
+            restart_identity,
+        } => {
+            json!({"kind":"truncate","relations":relations,"cascade":cascade,"restart_identity":restart_identity})
+        }
+        // The verified boundary nonce stays private to EvidenceCapture.
+        Frame::Message {
+            transactional,
+            lsn: position,
+            prefix,
+            ..
+        } => {
+            json!({"kind":"message","transactional":transactional,"lsn":lsn(*position),"prefix":prefix})
+        }
+    }
+}
+
+fn capture_trial(
+    branch: &Branch,
+    seed: &Manifest,
+    options: &StartOptions,
+    script: &Path,
+    verify: Option<&Path>,
+    directory: &Path,
+    timed: bool,
+) -> Result<Json, String> {
+    DirBuilder::new()
+        .mode(0o700)
+        .create(directory.join("evidence"))
+        .map_err(|_| "create private evidence directory")?;
+    let mut capture = LocalEvidence;
+    let deadline = || Instant::now() + Duration::from_secs(90);
+    let opened = capture
+        .open(branch, seed, options, deadline())
+        .map_err(|_| "evidence OPEN incomplete")?;
+    script_client(options, script, &directory.join("script.log"), false, timed)?;
+    let sealed = capture
+        .seal(opened, deadline())
+        .map_err(|_| "evidence SEAL incomplete")?;
+    let evidence = capture
+        .read(
+            &sealed,
+            DecodeLimits {
+                max_copy_bytes: EVIDENCE_LIMIT,
+                max_frames: 1_000_000,
+            },
+            deadline(),
+        )
+        .map_err(|_| "evidence read incomplete")?;
+    // The hosted K fixtures use FULL images; missing seed images fail closed.
+    let reduced = reduce::reduce(
+        &evidence.frames,
+        &seed.tables,
+        &|_| None,
+        ReduceLimits {
+            max_state_bytes: reduce::MAX_STATE_BYTES,
+        },
+    )
+    .map_err(|_| "evidence reduction incomplete")?;
+    if let Some(verify) = verify {
+        run_script(options, verify, &directory.join("verify.log"), true)?;
+    }
+    let keys = reduced.keys.iter().map(|state| {
+        let image = |row: &reduce::Row<'_>| row.iter().map(|v| value(v)).collect::<Vec<_>>();
+        json!({"relation":state.key.relation,"key":hex(&state.key.encoded),"first":state.first.as_ref().map(image),"last":state.last.as_ref().map(image)})
+    }).collect::<Vec<_>>();
+    let key = |key: &reduce::RowKey| json!({"relation": key.relation, "key": hex(&key.encoded)});
+    let differences = reduced
+        .differences()
+        .map(|state| key(&state.key))
+        .collect::<Vec<_>>();
+    let touched = reduced.touched().map(key).collect::<Vec<_>>();
+    let unchanged_touched = reduced.unchanged_touched().map(key).collect::<Vec<_>>();
+    let relation_ids = seed
+        .tables
+        .iter()
+        .map(|table| table.object_id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let locator = if relation_ids.is_empty() {
+        None
+    } else {
+        control(options, &format!("SELECT json_agg(json_build_object('oid',c.oid,'locator',concat_ws('/',COALESCE(NULLIF(c.reltablespace,0),d.dattablespace),d.oid,pg_relation_filenode(c.oid)))) FROM pg_class c CROSS JOIN pg_database d WHERE d.datname=current_database() AND c.oid IN ({relation_ids})"))
+            .ok().and_then(|text| serde_json::from_str::<Json>(&text).ok())
+    };
+    let timeline = control(
+        options,
+        "SELECT left(pg_walfile_name(pg_current_wal_lsn()),8)",
+    )
+    .ok()
+    .and_then(|text| u32::from_str_radix(&text, 16).ok());
+    Ok(
+        json!({"format":"tyn-capture/1","attempt":branch.attempt.id,"seed_id":seed.seed_id,"manifest_digest":seed.manifest_digest,
+        "c0":lsn(evidence.c0),"seal_end":lsn(evidence.seal_end),"script_status":if timed {"client_timeout"} else {"completed"},
+        "frames":evidence.frames.iter().map(frame).collect::<Vec<_>>(),"keys":keys,
+        "differences":differences,"touched":touched,"unchanged_touched":unchanged_touched,
+        "wal_relations":locator,"timeline":timeline}),
+    )
+}
+
+fn export_wal(
+    branch: &Branch,
+    options: &StartOptions,
+    directory: &Path,
+    capture: &Json,
+) -> Result<(), String> {
+    let timeline = capture["timeline"]
+        .as_u64()
+        .ok_or("missing WAL timeline")?
+        .to_string();
+    let start = capture["c0"].as_str().ok_or("missing C0")?;
+    let end = capture["seal_end"].as_str().ok_or("missing SEAL")?;
+    let mut output = File::create(directory.join("wal.txt")).map_err(|_| "create WAL evidence")?;
+    let mut child = Command::new(options.pg_bin.join("pg_waldump"))
+        .env_clear()
+        .env("LC_ALL", "C")
+        .args(["-p"])
+        .arg(branch.data_dir.join("pg_wal"))
+        .args(["-s", start, "-e", end, "-t", &timeline, "--bkp-details"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(File::create(directory.join("wal.err")).map_err(|_| "create WAL diagnostics")?)
+        .spawn()
+        .map_err(|_| "start pg_waldump")?;
+    let copied = io::copy(
+        &mut child
+            .stdout
+            .take()
+            .ok_or("missing WAL stdout")?
+            .take(EVIDENCE_LIMIT as u64 + 1),
+        &mut output,
+    );
+    if !matches!(copied, Ok(size) if size <= EVIDENCE_LIMIT as u64) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("WAL output incomplete".into());
+    }
+    if !child.wait().map_err(|_| "wait for pg_waldump")?.success()
+        || fs::metadata(directory.join("wal.err"))
+            .map_err(|_| "read pg_waldump diagnostics")?
+            .len()
+            != 0
+    {
+        return Err("pg_waldump incomplete".into());
+    }
+    Ok(())
 }
 
 fn write_ready(mut out: impl Write, attempt: &str, port: u16) -> io::Result<()> {
@@ -252,6 +551,16 @@ fn run_script(
     log: &Path,
     verify: bool,
 ) -> Result<(), String> {
+    script_client(options, script, log, verify, false)
+}
+
+fn script_client(
+    options: &StartOptions,
+    script: &Path,
+    log: &Path,
+    verify: bool,
+    timed: bool,
+) -> Result<(), String> {
     // Keep client-side commands such as changing the connection out of SQL files.
     let key = hex(&random_bytes().map_err(|e| format!("SQL script restriction key: {e}"))?);
     let mut out = File::create(log).map_err(|e| format!("{}: {e}", log.display()))?;
@@ -291,6 +600,54 @@ fn run_script(
         .spawn()
         .map_err(|e| format!("start psql: {e}"))?;
     drop(command);
+    if timed {
+        let drain =
+            std::thread::spawn(move || keep_head_and_tail(reader, &mut out, KEPT_BYTES as usize));
+        let fault: Result<(), String> = (|| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if child.try_wait().map_err(|_| "poll timed client")?.is_some() {
+                    return Err("timed script ended before its client timeout".into());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if control(
+                options,
+                "SELECT count(*) = 1 AND bool_and(wait_event = 'PgSleep') FROM pg_stat_activity WHERE datname = current_database() AND usename = 'tyn_agent'",
+            )? != "t"
+            {
+                return Err("timed script did not reach its expected sleep".into());
+            }
+            Ok(())
+        })();
+        let killed = child
+            .kill()
+            .and_then(|()| child.wait())
+            .map_err(|_| "kill/reap timed client".to_string());
+        let drained = drain
+            .join()
+            .map_err(|_| "timed client output thread failed".to_string())
+            .and_then(|result| result.map_err(|_| "timed client output failed".into()));
+        fault?;
+        killed?;
+        drained?;
+        control(
+            options,
+            "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND usename = 'tyn_agent'",
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if control(
+                options,
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND usename = 'tyn_agent'",
+            )? == "0"
+            {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        return Err("timed client backend did not end".into());
+    }
     let copied = keep_head_and_tail(reader, &mut out, KEPT_BYTES as usize);
     if copied.is_err() {
         let _ = child.kill();
@@ -395,6 +752,39 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn capture_cli_refuses_unknown_faults_and_keeps_tuple_shape() {
+        for args in [
+            vec!["--seed", "dev", "--script", "case.sql", "--timeout-ms", "0"],
+            vec![
+                "--seed",
+                "dev",
+                "--script",
+                "case.sql",
+                "--timeout-ms",
+                "5000",
+                "--timeout-ms",
+                "5000",
+            ],
+        ] {
+            assert_eq!(capture(&args).err().map(|error| error.0), Some(2));
+        }
+        let decoded = frame(&Frame::Update {
+            relation: 17,
+            old: Some(OldTuple::Row(vec![Value::Text("7".into()), Value::Null])),
+            new: vec![Value::Text("7".into()), Value::UnchangedLarge],
+        });
+        assert_eq!(decoded["old"], json!({"row":["7",null]}));
+        assert_eq!(decoded["new"], json!(["7",{"unchanged_large":true}]));
+        let marker = frame(&Frame::Message {
+            transactional: true,
+            lsn: Lsn(1),
+            prefix: "tyn".into(),
+            content: b"private".to_vec(),
+        });
+        assert!(marker.get("content").is_none());
     }
 
     #[test]
