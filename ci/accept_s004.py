@@ -367,9 +367,11 @@ def recovery_receipt(receipt, output="", errors=""):
             return None
         recovery["dataset"] = dataset
         present = checked("sudo", "-n", "zfs", "list", "-H", "-r", "-o", "name", dataset.rsplit("/", 1)[0]).splitlines()
-        receipt["cleanup"] = {"dataset_present": dataset in present,
-                              "socket_entries": sum(1 for _ in (directory / "socket").glob(".s.PGSQL.*"))}
-        if not receipt["cleanup"]["dataset_present"] and not receipt["cleanup"]["socket_entries"]:
+        socket = directory / "socket"
+        socket_entries = ("unconfirmed" if socket.is_symlink() or (socket.exists() and not socket.is_dir())
+                          else sum(1 for _ in socket.glob(".s.PGSQL.*")))
+        receipt["cleanup"] = {"dataset_present": dataset in present, "socket_entries": socket_entries}
+        if not receipt["cleanup"]["dataset_present"] and socket_entries == 0:
             recovery["status"] = "confirmed_clean"
             recovery.pop("action", None)
         return directory
@@ -387,7 +389,10 @@ def capture_case(binary, options, script, verify, timed, receipt, seen):
     if timed:
         command += ["--timeout-ms", "5000"]
     env = {**os.environ, "PGDATABASE": options.database, "TYN_PG_BIN": options.pg_bin}
-    transcript = Path(tempfile.mkdtemp(prefix="capture-", dir=binary.parent))
+    transcript = Path(receipt["transcript_directory"]) if "transcript_directory" in receipt else Path(tempfile.mkdtemp(prefix="capture-", dir=binary.parent))
+    info = transcript.stat(follow_symlinks=False)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("capture transcript directory is not private")
     receipt["transcript_directory"] = str(transcript)
     try:
         code, output, errors = run_command(command, env, transcript=transcript)
