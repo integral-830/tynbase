@@ -5,13 +5,16 @@ import json
 import os
 import select
 import signal
+import stat
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
 from accept import EXIT, ROOT, Stop
 from accept_s002 import stop_group
 from accept_s003 import attempt_path, checked, recorded_dataset, seed_path
+from accept_s004 import recovery_receipt, transcript_text
 
 
 def zfs(*args):
@@ -168,60 +171,88 @@ def manual_recovery(directory, data, port, database, pg_bin, old_pid):
 
 
 def run_drill(binary, seed, database, pg_bin, script, kind, receipt):
-    manifest = json.loads((ROOT / seed_path(seed)).read_text())
-    before = seed_identity(manifest)
-    process = subprocess.Popen([binary, "cell", "drill", kind, "--seed", seed, "--script", script],
-                               cwd=ROOT, env={**os.environ, "PGDATABASE": database, "TYN_PG_BIN": pg_bin},
-                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               start_new_session=True)
-    identity = directory = port = None
-    try:
-        first, pending = event(process, b"", "cloned" if kind == "before-start" else "ready")
-        attempt = first["attempt"]
-        receipt["attempt"] = attempt
-        directory = attempt_path(attempt)
-        identity = clone_identity(directory, attempt, manifest)
-        data = identity[-1]
-        if kind == "before-start":
-            inactive(directory, data, None)
-            process.kill()
-            process.communicate(timeout=15)
-            if process.returncode != -signal.SIGKILL:
-                raise Stop("mismatch", "cell was not killed before start")
-            receipt["postmaster_started"] = False
-        else:
-            ack, pending = event(process, pending, "commit_ack")
-            if ack["attempt"] != attempt or "COMMIT" not in (directory / "script.log").read_text().splitlines():
-                raise ValueError("synchronous commit acknowledgement missing")
-            receipt["commit_acknowledged"] = True
-            port = first["port"]
-            old_pid = owned_postmaster(process, directory, data, first, pg_bin)
-            process.stdin.write(b"crashed\n")
-            process.stdin.flush()
-            _, errors = process.communicate(timeout=30)
-            if process.returncode != EXIT["unfinished"] or b"server_restarted" not in errors:
-                raise Stop("mismatch", "the original cell did not end as server_restarted")
-            # A second start by the cell would leave a different PID file or live socket.
-            if (data / "postmaster.pid").read_text().splitlines()[0] != str(old_pid):
-                raise Stop("mismatch", "original attempt restarted automatically")
-            receipt["automatic_restart"] = False
-            if clone_identity(directory, attempt, manifest) != identity:
-                raise ValueError("clone identity changed before manual recovery")
-            receipt["recovered_commit"] = manual_recovery(directory, data, port, database, pg_bin, old_pid)
-        receipt["cleanup"] = destroy_drill(directory, attempt, manifest, identity, port)
-        if seed_identity(manifest) != before:
-            raise Stop("mismatch", "seed identity changed during undo")
-        receipt["seed_preserved"] = True
-        receipt["status"] = "match"
-    except Stop as error:
-        receipt.update(status=error.status, reason=str(error))
-    except (OSError, ValueError, RuntimeError, IndexError, KeyError, subprocess.SubprocessError) as error:
-        receipt.update(status="unfinished", reason=f"fault drill incomplete ({type(error).__name__})")
-    finally:
-        stop_group(process)
-        if identity is not None and "cleanup" not in receipt:
-            try:
-                receipt["cleanup"] = destroy_drill(directory, receipt["attempt"], manifest, identity, port)
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-                receipt["cleanup"] = "pending manual recovery"
+    transcript = Path(receipt["transcript_directory"]) if "transcript_directory" in receipt else Path(tempfile.mkdtemp(prefix=f"drill-{kind}-", dir=binary.parent))
+    info = transcript.stat(follow_symlinks=False)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("drill transcript directory is not private")
+    receipt["transcript_directory"] = str(transcript)
+    manifest = identity = directory = port = process = None
+    cleaned = False
+    with (transcript / "stderr.log").open("xb") as errors_file:
+        try:
+            manifest = json.loads((ROOT / seed_path(seed)).read_text())
+            before = seed_identity(manifest)
+            process = subprocess.Popen([binary, "cell", "drill", kind, "--seed", seed, "--script", script],
+                                       cwd=ROOT, env={**os.environ, "PGDATABASE": database, "TYN_PG_BIN": pg_bin},
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors_file,
+                                       start_new_session=True)
+            first, pending = event(process, b"", "cloned" if kind == "before-start" else "ready")
+            attempt = first["attempt"]
+            # Retain the name even when the on-disk record or ZFS lookup fails.
+            recovery_receipt(receipt, json.dumps(first), transcript_text(transcript / "stderr.log"))
+            if receipt.get("attempt") != attempt or receipt["recovery"].get("identity_conflict"):
+                raise ValueError("drill checkpoint identity differs from its attempt record")
+            directory = attempt_path(attempt)
+            port = first.get("port") if kind == "sync-crash" else None
+            identity = clone_identity(directory, attempt, manifest)
+            data = identity[-1]
+            if kind == "before-start":
+                inactive(directory, data, None)
+                process.kill()
+                process.communicate(timeout=15)
+                if process.returncode != -signal.SIGKILL:
+                    raise Stop("mismatch", "cell was not killed before start")
+                receipt["postmaster_started"] = False
+            else:
+                ack, pending = event(process, pending, "commit_ack")
+                if ack["attempt"] != attempt or "COMMIT" not in (directory / "script.log").read_text().splitlines():
+                    raise ValueError("synchronous commit acknowledgement missing")
+                receipt["commit_acknowledged"] = True
+                old_pid = owned_postmaster(process, directory, data, first, pg_bin)
+                process.stdin.write(b"crashed\n")
+                process.stdin.flush()
+                process.communicate(timeout=30)
+                errors = transcript_text(transcript / "stderr.log")
+                if process.returncode != EXIT["unfinished"] or "server_restarted" not in errors:
+                    raise Stop("mismatch", "the original cell did not end as server_restarted")
+                if (data / "postmaster.pid").read_text().splitlines()[0] != str(old_pid):
+                    raise Stop("mismatch", "original attempt restarted automatically")
+                receipt["automatic_restart"] = False
+                if clone_identity(directory, attempt, manifest) != identity:
+                    raise ValueError("clone identity changed before manual recovery")
+                receipt["recovered_commit"] = manual_recovery(directory, data, port, database, pg_bin, old_pid)
+            receipt["cleanup"] = destroy_drill(directory, attempt, manifest, identity, port)
+            cleaned = True
+            receipt["recovery"]["status"] = "confirmed_clean"
+            receipt["recovery"].pop("action", None)
+            if seed_identity(manifest) != before:
+                raise Stop("mismatch", "seed identity changed during undo")
+            receipt["seed_preserved"] = True
+            receipt["status"] = "match"
+        except Stop as error:
+            receipt.update(status=error.status, reason=str(error))
+        except (OSError, ValueError, RuntimeError, IndexError, KeyError, subprocess.SubprocessError,
+                KeyboardInterrupt, SystemExit) as error:
+            receipt.update(status="unfinished", reason=f"fault drill incomplete ({type(error).__name__})")
+        finally:
+            if process is None:
+                receipt["recovery"] = {"status": "not_started"}
+            else:
+                try:
+                    stop_group(process)
+                except (OSError, RuntimeError, subprocess.SubprocessError):
+                    receipt["status"] = "unfinished"
+                if not cleaned:
+                    directory = recovery_receipt(receipt, errors=transcript_text(transcript / "stderr.log"))
+                    # The ordinary diagnostic cleanup can be retried once the original identity is known.
+                    if directory is not None and receipt["recovery"]["status"] == "required":
+                        try:
+                            if identity is None and kind == "before-start":
+                                identity = clone_identity(directory, receipt["attempt"], manifest)
+                            if identity is not None and not receipt["recovery"].get("identity_conflict"):
+                                receipt["cleanup"] = destroy_drill(directory, receipt["attempt"], manifest, identity, port)
+                                receipt["recovery"]["status"] = "confirmed_clean"
+                                receipt["recovery"].pop("action", None)
+                        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                            pass
     return receipt

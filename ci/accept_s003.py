@@ -59,6 +59,10 @@ class Remote:
                 "--", self.settings.measured, remote]
 
     def helper(self, *parts, **kwargs):
+        if parts[0] in ("_drill", "_branch_case"):
+            timeout = kwargs.pop("timeout", FINISH_TIMEOUT)
+            command = self.command("target/pins/python/bin/python3", "-B", "ci/accept_s003.py", "_supervise", str(timeout), *parts)
+            return json.dumps(supervised_response(command, timeout, parts))
         return checked(*self.command("target/pins/python/bin/python3", "-B", "ci/accept_s003.py", *parts), **kwargs)
 
     def cell(self, directory, script, verify=None):
@@ -67,6 +71,98 @@ class Remote:
                                directory, options.database, options.pg_bin, options.seed, script,
                                *(["--verify", verify] if verify else []))
         return CellRun(command)
+
+
+def helper_paths(parts):
+    mode, directory, _, _, _, label = parts
+    path = fixture_directory(str(directory))
+    if (mode == "_drill" and label in ("before-start", "sync-crash")
+            or mode == "_branch_case" and (label == "baseline" or re.fullmatch(r"K(?:0[1-9]|1[0-4]|19)", label))):
+        name = f"{mode[1:]}-{label}"
+        return path / f"{name}.json", path / f"{name}-transcript"
+    raise ValueError("invalid supervised helper")
+
+
+def helper_recovery(parts):
+    path, transcript = helper_paths(parts)
+    return {"status": "unfinished", "remote_receipt": str(path), "transcript_directory": str(transcript),
+            "recovery": {"status": "required", "action": "On the measured host inspect this exact receipt and transcript. "
+                         "Recover the attempt record and verify the clone identity, postmaster and socket before guarded teardown."}}
+
+
+def atomic_receipt(path, receipt):
+    temporary = path.with_suffix(".tmp")
+    write(temporary, receipt)
+    temporary.replace(path)
+
+
+def supervised_response(command, timeout, parts):
+    fallback = helper_recovery(parts)
+    try:
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError:
+        return fallback
+    watch, process.stdin = process.stdin, None
+    cancelled = False
+    try:
+        try:
+            output, _ = process.communicate(timeout=timeout)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt, SystemExit):
+            cancelled = True
+            watch.close()  # EOF requests measured-host cancellation and bounded cleanup.
+            try:
+                output, _ = process.communicate(timeout=60)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt, SystemExit):
+                return fallback
+        try:
+            observed = json.loads(output)
+        except (ValueError, TypeError):
+            return fallback
+        if not isinstance(observed, dict) or observed.get("remote_receipt") != fallback["remote_receipt"]:
+            return fallback
+        if cancelled or process.returncode:
+            observed.update(status="unfinished", reason="supervised helper interrupted")
+        return observed
+    except (OSError, subprocess.SubprocessError):
+        return fallback
+    finally:
+        watch.close()
+        if process.returncode is None:
+            try:
+                process.kill()
+                process.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+
+def supervise_helper(timeout, *parts):
+    receipt_file, transcript = helper_paths(parts)
+    transcript.mkdir(mode=0o700)
+    atomic_receipt(receipt_file, helper_recovery(parts))
+    cancelled = False
+
+    def cancel(*_):
+        nonlocal cancelled
+        cancelled = True
+
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, cancel)
+    process = subprocess.Popen([sys.executable, "-B", str(ROOT / "ci/accept_s003.py"), *parts], cwd=ROOT,
+                               stdin=subprocess.DEVNULL, start_new_session=True)
+    deadline = time.monotonic() + timeout
+    try:
+        while (status := process.poll()) is None:
+            if cancelled or time.monotonic() >= deadline or select.select([sys.stdin], [], [], 0.1)[0]:
+                if process.poll() is None:
+                    process.terminate()
+                try:
+                    process.wait(timeout=45)
+                except subprocess.TimeoutExpired:
+                    stop_group(process)
+                return EXIT["unfinished"]
+        return status if status >= 0 else EXIT["unfinished"]
+    finally:
+        stop_group(process)
 
 
 class CellRun:
@@ -341,6 +437,59 @@ def timing_result(timing):
     return "mismatch" if outcome == "mismatch" else "inconclusive"
 
 
+def oracle_cleanup_complete(oracle):
+    teardown = oracle.get("teardown")
+    if not isinstance(teardown, dict) or set(teardown) != set(PENDING_CASES):
+        return False
+    for case, receipts in teardown.items():
+        record = json.loads((ROOT / "fixtures/kcases" / f"{case.lower()}.json").read_text())
+        if not isinstance(receipts, list) or len(receipts) != len(record["runs"]):
+            return False
+        for receipt in receipts:
+            if (not isinstance(receipt, dict) or receipt.get("status") != "match" or receipt.get("database_present") is not False
+                    or receipt.get("roles_remaining") != [] or receipt.get("processes_reaped") is not True
+                    or receipt.get("errors") != []):
+                return False
+    return True
+
+
+def stock_oracle(folder):
+    from accept_s004 import transcript_text
+    folder.mkdir(mode=0o700)
+    out_path, err_path = folder / "stdout.log", folder / "stderr.log"
+    code = EXIT["unfinished"]
+    with out_path.open("xb") as output, err_path.open("xb") as errors:
+        process = subprocess.Popen([sys.executable, "-B", "tools/oracle/check.py", "all"], cwd=ROOT,
+                                   stdin=subprocess.DEVNULL, stdout=output, stderr=errors, start_new_session=True)
+        try:
+            code = process.wait(timeout=FINISH_TIMEOUT)
+        except (OSError, subprocess.SubprocessError, SystemExit, KeyboardInterrupt):
+            if process.poll() is None:
+                process.terminate()
+            try:
+                process.wait(timeout=45)
+            except (subprocess.TimeoutExpired, SystemExit, KeyboardInterrupt):
+                pass
+        finally:
+            stop_group(process)
+    try:
+        oracle = json.loads(transcript_text(out_path))
+        if not isinstance(oracle, dict):
+            oracle = {}
+    except (ValueError, TypeError):
+        oracle = {}
+    oracle["transcript_directory"] = str(folder)
+    if not oracle_cleanup_complete(oracle):
+        errors = transcript_text(err_path)
+        oracle["recovery"] = {"status": "required", "scratch_databases": re.findall(r"^check.py: scratch database (tyn_oracle_[0-9a-f]{12})$", errors, re.M),
+                              "action": "Verify the listed scratch databases and roles created in the private transcript, and remove only the leftovers owned by this run."}
+        oracle["status"] = "unfinished"
+        return oracle
+    if code != 0:
+        oracle["status"] = "mismatch" if code == EXIT["mismatch"] and oracle.get("status") == "mismatch" else "unfinished"
+    return oracle
+
+
 def main(args):
     helper = args[:1]
     if helper == ["_prepare"]:
@@ -363,21 +512,35 @@ def main(args):
     if helper == ["_prepare_drills"]:
         print(json.dumps(prepare_drills(*args[1:])))
         return 0
+    if helper == ["_supervise"]:
+        timeout = int(args[1])
+        if not 1 <= timeout <= 660:
+            raise ValueError("invalid supervisor deadline")
+        return supervise_helper(timeout, *args[2:])
     if helper in (["_drill"], ["_branch_case"]):
+        receipt_file, transcript = helper_paths(args)
+        receipt = helper_recovery(args)
+        # A receipt exists before the measured-host worker starts any cell.
+        if not receipt_file.is_file() or not transcript.is_dir():
+            raise ValueError("helper lacks its supervisor receipt")
         for sig in (signal.SIGHUP, signal.SIGTERM):
             signal.signal(sig, lambda *_: sys.exit(EXIT["unfinished"]))
         directory, pg_bin, database, seed, label = args[1:]
-        if helper == ["_drill"]:
-            from accept_s003_drills import run_drill
-            path = fixture_directory(directory)
-            if label not in ("before-start", "sync-crash"):
-                raise ValueError("invalid diagnostic fault")
-            receipt = run_drill(path / "drill-build/tynbase", seed, database, pg_bin, path / "sync-crash.sql",
-                                label, {"fault": label, "status": "unfinished"})
-        else:
-            from accept_s003_cases import run_branch
-            receipt = run_branch(directory, pg_bin, database, seed, label)
-        print(json.dumps(receipt))
+        try:
+            if helper == ["_drill"]:
+                from accept_s003_drills import run_drill
+                path = fixture_directory(directory)
+                receipt["fault"] = label
+                run_drill(path / "drill-build/tynbase", seed, database, pg_bin, path / "sync-crash.sql", label, receipt)
+            else:
+                from accept_s003_cases import run_branch
+                receipt["case"] = label
+                run_branch(directory, pg_bin, database, seed, label, receipt)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError,
+                SystemExit, KeyboardInterrupt) as error:
+            receipt.update(status="unfinished", reason=f"measured helper incomplete ({type(error).__name__})")
+        atomic_receipt(receipt_file, receipt)
+        print(json.dumps(receipt), flush=True)
         return 0
     parser = argparse.ArgumentParser(prog="ci/run accept", allow_abbrev=False)
     parser.add_argument("step", choices=["S003"])
@@ -438,16 +601,14 @@ def main(args):
             raise ValueError("invalid measured release build receipt")
         timing.update(receipt, binary_sha256=receipt["build"]["binary_sha256"], load_python=platform.python_version())
         correctness.update(receipt)
-        checked_cases = response(sys.executable, "-B", "tools/oracle/check.py", "all")
-        oracle = json.loads(checked_cases.stdout)
-        if not isinstance(oracle, dict):
-            raise ValueError("the stock oracle returned a malformed result")
-        if checked_cases.returncode:
-            raise Stop("mismatch" if oracle.get("status") == "mismatch" else "unfinished",
-                       "the stock oracle did not complete all cases successfully")
+        raw = cases / "raw"
+        raw.mkdir(mode=0o700)
+        oracle = stock_oracle(raw / "stock-oracle")
+        correctness["stock_oracle"] = oracle
         if oracle.get("status") != "match" or oracle.get("cases") != dict.fromkeys(PENDING_CASES, "match"):
-            raise Stop("mismatch", "the stock oracle did not match all 20 fixtures")
-        correctness["stock_oracle"] = {"cases": oracle["cases"], "correct": len(PENDING_CASES), "false_passes": 0}
+            raise Stop("mismatch" if oracle.get("status") == "mismatch" else "unfinished",
+                       "the stock oracle did not complete all cases and verified teardown")
+        correctness["stock_oracle"].update(correct=len(PENDING_CASES), false_passes=0)
         _, before = run_once(remote, remote_dir, remote_dir / "noop.sql", "seed_before", remote_dir / "seed.sql")
         _, branch = run_once(remote, remote_dir, "fixtures/kcases/k01.sql", "k01_final_rows", remote_dir / "branch.sql")
         fixture = json.loads((ROOT / "tests/cases/S002/expected.json").read_text())["fixture"]

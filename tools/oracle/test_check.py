@@ -100,12 +100,44 @@ class Command(unittest.TestCase):
         def one(case):
             if case == "k03":
                 raise RuntimeError("stopped")
-            return {"status": "mismatch", "detected": ["changes"]} if case == "k02" else {"status": "match"}
+            checked = {"status": "mismatch", "detected": ["changes"]} if case == "k02" else {"status": "match"}
+            teardown = {"status": "match", "database_present": False, "roles_remaining": [],
+                        "processes_reaped": True, "errors": []}
+            return {**checked, "teardown": [teardown for _ in check.load(case)["runs"]]}
         with mock.patch.object(check, "probe", lambda: None), mock.patch.object(check, "check_case", one):
             code, out = run("all")
         self.assertEqual((code, out["status"]), (4, "unfinished"))
         self.assertEqual([out["cases"][name] for name in ("K01", "K02", "K03")], ["match", "mismatch", "unfinished"])
         self.assertEqual(out["detected"], ["changes"])
+
+    def test_teardown_failure_attempts_remaining_cleanup_and_reports_exact_leftovers(self):
+        def command(sql, *args, **kwargs):
+            if "SELECT EXISTS" in sql:
+                return "t"
+            if sql.startswith("DROP DATABASE"):
+                raise RuntimeError("drop failed")
+            if sql.startswith("SELECT rolname"):
+                return f"{check.WRITER}\n"
+            return ""
+        with mock.patch.object(check, "psql", side_effect=command) as psql:
+            with self.assertRaises(check.CleanupError) as raised:
+                check.drop_database("tyn_oracle_abcdef123456", (check.WRITER, check.OTHER))
+            receipt = raised.exception.receipt
+            self.assertTrue(receipt["database_present"])
+            self.assertEqual(receipt["roles_remaining"], [check.WRITER])
+            self.assertEqual(receipt["status"], "unfinished")
+            self.assertIn({"step": "drop_database", "error": "RuntimeError"}, receipt["errors"])
+            self.assertTrue(any(call.args[0] == f"DROP ROLE IF EXISTS {check.OTHER};" for call in psql.call_args_list))
+
+    def test_all_stops_after_failed_teardown_and_carries_its_receipt(self):
+        receipt = {"status": "unfinished", "database": "tyn_oracle_abcdef123456", "roles_remaining": [check.WRITER]}
+        with mock.patch.object(check, "probe", lambda: None), \
+                mock.patch.object(check, "check_case", side_effect=check.CleanupError(receipt)) as one:
+            code, out = run("all")
+        self.assertEqual((code, out["status"]), (4, "unfinished"))
+        self.assertEqual(out["teardown"], {"K01": [receipt]})
+        self.assertEqual(out["not_run"], [case.upper() for case in check.CASES[1:]])
+        one.assert_called_once_with("k01")
 
     def test_a_record_with_other_runs_or_another_case_is_unfinished(self):
         k02, k16 = check.load("k02"), check.load("k16")

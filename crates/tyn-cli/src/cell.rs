@@ -508,7 +508,7 @@ fn capture_trial(
         "c0":lsn(evidence.c0),"seal_end":lsn(evidence.seal_end),"script_status":if timed {"client_timeout"} else {"completed"},
         "frames":evidence.frames.iter().map(frame).collect::<Vec<_>>(),"keys":keys,
         "differences":differences,"touched":touched,"unchanged_touched":unchanged_touched,
-        "writers_gone":true,"prepared_empty":true,
+        "agent_sessions_gone_at_seal":true,"prepared_empty_at_seal":true,
         "wal_relations":locator,"timeline":timeline}),
     )
 }

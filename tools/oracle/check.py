@@ -174,24 +174,54 @@ def grade(seen, allowed, goal):
 
 # Running one script
 
+class CleanupError(RuntimeError):
+    def __init__(self, receipt):
+        self.receipt = receipt
+        super().__init__(f"scratch teardown incomplete: {json.dumps(receipt)}")
+
+
 def drop_database(db, roles=()):
-    """Remove what one run made. A failure here does not change the result."""
-    try:
-        psql("SELECT format('ROLLBACK PREPARED %L', gid) FROM pg_prepared_xacts "
-             "WHERE database = current_database() \\gexec\n", db)
-        psql(f'DROP DATABASE IF EXISTS "{db}" WITH (FORCE);')
-        for role in roles:
-            psql(f"DROP ROLE {role};")
-    except Exception as error:
-        print(f"check.py: could not clean up {db}: {error}", file=sys.stderr)
+    """Attempt each owned removal and independently verify the database and created roles are absent."""
+    receipt = {"database": db, "created_roles": list(roles), "database_present": None,
+               "roles_remaining": None, "errors": [], "status": "unfinished"}
+
+    def step(name, action):
+        try:
+            return action()
+        except Exception as error:
+            receipt["errors"].append({"step": name, "error": type(error).__name__})
+            return None
+
+    def database_present():
+        answer = psql("SELECT EXISTS(SELECT FROM pg_database WHERE datname=:'scratch');", scratch=db).strip()
+        if answer not in ("t", "f"):
+            raise RuntimeError("invalid scratch database presence result")
+        return answer == "t"
+
+    if step("database_before", database_present):
+        step("rollback_prepared", lambda: psql(
+            "SELECT format('ROLLBACK PREPARED %L', gid) FROM pg_prepared_xacts "
+            "WHERE database = current_database() \\gexec\n", db))
+    step("drop_database", lambda: psql(f'DROP DATABASE IF EXISTS "{db}" WITH (FORCE);'))
+    for role in roles:
+        step(f"drop_role_{role}", lambda role=role: psql(f"DROP ROLE IF EXISTS {role};"))
+    receipt["database_present"] = step("database_after", database_present)
+    remaining = step("roles_after", lambda: psql("SELECT rolname FROM pg_roles;").split())
+    if remaining is not None:
+        receipt["roles_remaining"] = sorted(set(roles).intersection(remaining))
+    if receipt["errors"] or receipt["database_present"] is not False or receipt["roles_remaining"] != []:
+        raise CleanupError(receipt)
+    receipt["status"] = "match"
+    return receipt
 
 
 @contextlib.contextmanager
-def case_database():
+def case_database(teardown=None):
     """A new database with the test table, the two roles and the audit."""
     db = f"tyn_oracle_{secrets.token_hex(6)}"
     started = psql("SELECT pg_postmaster_start_time();")
     processes, created = [], []
+    print(f"check.py: scratch database {db}", file=sys.stderr, flush=True)
     try:
         loaded = subprocess.run(
             [sys.executable, str(ORDERS / "generate.py"), "--database", db, "--rows", str(ROWS)],
@@ -203,6 +233,7 @@ def case_database():
             if role not in existing:
                 psql(f"CREATE ROLE {role} LOGIN;")
                 created.append(role)
+                print(f"check.py: created role {role} for {db}", file=sys.stderr, flush=True)
             psql(f"GRANT SELECT, INSERT, UPDATE, DELETE ON public.orders TO {role};", db)
         psql(None, db, file=ORDERS / "audit.sql")
         yield db, processes
@@ -210,11 +241,26 @@ def case_database():
         if psql("SELECT pg_postmaster_start_time();") != started:
             raise RuntimeError("the server restarted during the run")
     finally:
+        reap_errors = []
         for process in processes:
-            if process.poll() is None:
-                process.kill()
-            process.wait()
-        drop_database(db, created)
+            try:
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=15)
+            except Exception as error:
+                reap_errors.append({"step": "reap_script", "error": type(error).__name__})
+        try:
+            receipt = drop_database(db, created)
+        except CleanupError as error:
+            receipt = error.receipt
+        receipt["processes_reaped"] = not reap_errors
+        receipt["errors"].extend(reap_errors)
+        if reap_errors:
+            receipt["status"] = "unfinished"
+        if teardown is not None:
+            teardown.update(receipt)
+        if receipt["status"] != "match":
+            raise CleanupError(receipt)
 
 
 def start(processes, db, role, script, *more, stdin=subprocess.DEVNULL):
@@ -285,7 +331,8 @@ def observe(run, tamper=None):
     fault = run["fault"] or {}
     kind = fault.get("kind")
     attempt = secrets.token_hex(16)
-    with case_database() as (db, processes):
+    teardown = {}
+    with case_database(teardown) as (db, processes):
         broken, before = read_export(export(db, attempt), attempt)
         if broken:
             raise RuntimeError(f"the export before the run is refused: {broken}")
@@ -313,6 +360,7 @@ def observe(run, tamper=None):
         "export": broken,
         "changes": None if broken else compare(before, after),
         "keys": written_keys(records),
+        "teardown": teardown,
     }
 
 
@@ -337,9 +385,10 @@ def check_case(case, tamper=None):
     record = load(case)
     if tamper and any(run["changes"] is None for run in record["runs"]):
         raise UsageError(f"--tamper needs a case whose record states the changes, not {case}")
-    runs, detected = [], set()
+    runs, detected, teardowns = [], set(), []
     for run in record["runs"]:
         seen = observe(run, tamper)
+        teardowns.append(seen["teardown"])
         entry = {"id": run["id"]}
         fault = run["fault"] or {}
         if fault.get("kind") == "regrade":
@@ -356,38 +405,58 @@ def check_case(case, tamper=None):
             print(f"check.py: {case} {run['id']}: saw {got}", file=sys.stderr)
         runs.append({**entry, "verdict": got["verdict"], "reason": got["reason"]})
         detected |= differs
-    return result(case, runs, detected)
+    return {**result(case, runs, detected), "teardown": teardowns}
 
 
 def audit_case(case, script=None):
     """Compare what each script really wrote with script_writes. No evidence is removed here."""
-    runs, detected = [], set()
+    runs, detected, teardowns = [], set(), []
     for run in load(case)["runs"]:
-        with case_database() as (db, processes):
+        teardown = {}
+        with case_database(teardown) as (db, processes):
             run_script(db, processes, run["fault"] or {}, script or CASE_DIR / run["script"])
             evidence = json.loads(psql(EVIDENCE, db))
+        teardowns.append(teardown)
         if len(evidence["records"]) != evidence["counter"]:
             raise RuntimeError("the audit is incomplete")
         keys = written_keys(evidence["records"])
         if keys != run["script_writes"]:
             detected.add("script_writes")
         runs.append({"id": run["id"], "script_writes": keys})
-    return result(case, runs, detected)
+    return {**result(case, runs, detected), "teardown": teardowns}
 
 
 def check_all():
-    cases, detected = {}, set()
+    cases, detected, cleanup = {}, set(), {}
     for case in CASES:
         try:
             checked = check_case(case)
+            teardowns = checked["teardown"]
+            if len(teardowns) != len(load(case)["runs"]) or any(
+                receipt.get("status") != "match" or receipt.get("database_present") is not False
+                or receipt.get("roles_remaining") != [] or receipt.get("processes_reaped") is not True
+                or receipt.get("errors") != [] for receipt in teardowns
+            ):
+                raise RuntimeError("case teardown receipt incomplete")
+            cleanup[case.upper()] = teardowns
             cases[case.upper()] = checked["status"]
             detected.update(checked.get("detected", []))
+        except CleanupError as error:
+            cleanup[case.upper()] = [error.receipt]
+            print(f"check.py: {case}: {error}", file=sys.stderr)
+            cases[case.upper()] = "unfinished"
+            # A leftover database or role makes further scratch runs unsafe.
+            break
         except Exception as error:
             print(f"check.py: {case}: {type(error).__name__}: {error}", file=sys.stderr)
             cases[case.upper()] = "unfinished"
         print(f"check.py: {case} {cases[case.upper()]}", file=sys.stderr, flush=True)
+    not_run = [case.upper() for case in CASES if case.upper() not in cases]
+    cases.update(dict.fromkeys(not_run, "unfinished"))
     status = next((s for s in ("unfinished", "usage", "mismatch") if s in cases.values()), "match")
-    out = {"case": "all", "status": status, "cases": cases}
+    out = {"case": "all", "status": status, "cases": cases, "teardown": cleanup}
+    if not_run:
+        out["not_run"] = not_run
     if detected:
         out["detected"] = sorted(detected)
     return out

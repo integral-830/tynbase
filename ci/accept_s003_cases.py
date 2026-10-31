@@ -1,4 +1,4 @@
-"""Use the sealed capture path for the S003 branch verdict regression."""
+"""Compare branch fixture facts while verdict coverage remains pending."""
 
 import json
 import subprocess
@@ -12,16 +12,20 @@ from accept_s004 import (CASES, FAULTS, capture_case, check_case, fixture, initi
                          observed_trace, position, verified_rows, verify_sql)
 
 sys.path.insert(0, str(ROOT / "tools" / "oracle"))
-from check import WRITER, compare, grade, load  # noqa: E402
+from check import compare, load  # noqa: E402
 
 
 def oracle_table(rows):
     return {"type": "int4", "rows": {int(row[0]): {"id": int(row[0]), "status": row[1], "pad": row[2]} for row in rows}}
 
 
-def branch_grade(capture, initial, rows, record, run, status):
-    if status != "match" or capture.get("writers_gone") is not True or capture.get("prepared_empty") is not True:
-        return {"status": "pending", "verdict": "UNKNOWN", "reason": "coverage_incomplete"}
+def branch_fixture_agreement(capture, initial, rows, run, status):
+    # The fixture facts have independent row and WAL checks. No writer identity history or
+    # interval-wide write fence is available, so this runner cannot issue a branch verdict.
+    result = {"status": "pending", "verdict": "UNKNOWN", "reason": "coverage_incomplete",
+              "fixture_facts": "pending"}
+    if status != "match":
+        return result
     changes = compare(oracle_table(initial), oracle_table(rows))
     keys = []
     for entry in capture["touched"]:
@@ -32,14 +36,14 @@ def branch_grade(capture, initial, rows, record, run, status):
         if key != str(int(key)):
             raise ValueError("noncanonical captured bigint key")
         keys.append(key)
-    seen = {"writers": False, "prepared": False, "logins": {WRITER}, "gap": False,
-            "export": None, "changes": changes, "keys": sorted(keys, key=int)}
-    actual = grade(seen, run["allowed"], record["goal"])
-    expected = {field: run[field] for field in ("verdict", "reason", "changes", "committed_keys")}
-    return {"status": "match" if actual == expected else "mismatch", "verdict": actual["verdict"], "reason": actual["reason"]}
+    if changes == run["changes"] and sorted(keys, key=int) == run["committed_keys"]:
+        result["fixture_facts"] = "match"
+    else:
+        result.update(status="mismatch", fixture_facts="mismatch")
+    return result
 
 
-def run_branch(directory, pg_bin, database, seed, label):
+def run_branch(directory, pg_bin, database, seed, label, receipt=None):
     path = fixture_directory(directory)
     options = SimpleNamespace(pg_bin=pg_bin, database=database, seed=seed)
     manifest = json.loads((ROOT / seed_path(seed)).read_text())
@@ -47,7 +51,10 @@ def run_branch(directory, pg_bin, database, seed, label):
     if len(orders) != 1 or orders[0]["identity"] != "full" or manifest["capture"]["kind"] != "log":
         raise ValueError("branch cases require the FULL log seed")
     oid = orders[0]["object_id"]
-    receipt = {"case": label, "status": "unfinished"}
+    if receipt is None:
+        receipt = {"case": label, "status": "unfinished"}
+    if label in CASES:
+        receipt.update(verdict="UNKNOWN", reason="coverage_incomplete", fixture_facts="pending")
     try:
         if label == "baseline":
             verify = path / "branch-baseline.sql"
@@ -73,9 +80,11 @@ def run_branch(directory, pg_bin, database, seed, label):
             check_case(receipt, capture, verification, wal, oid,
                        fixture("S004")["application_transactions"]["expected"], fixture("S005")["k_cases"],
                        {row[0]: row for row in baseline["rows"]}, tuple(baseline["unaffected"]), manifest)
-            if receipt["status"] != "mismatch":
+            if receipt["status"] == "mismatch":
+                receipt["fixture_facts"] = "mismatch"
+            else:
                 rows, _ = verified_rows(verification)
-                receipt.update(branch_grade(capture, baseline["rows"], rows, record, run, receipt["status"]))
+                receipt.update(branch_fixture_agreement(capture, baseline["rows"], rows, run, receipt["status"]))
         else:
             raise ValueError("unsupported branch case")
     except Stop as error:
