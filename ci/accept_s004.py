@@ -1,0 +1,504 @@
+#!/usr/bin/env python3
+"""Run S004/S005 K-case capture and reduction checks on the measured host.
+
+The unmeasured correctness checks can run together on H1 or H1-S. Other
+acceptance checks remain pending until their own evidence exists.
+"""
+
+import argparse
+from collections import Counter
+import hashlib
+import json
+import os
+import platform
+import re
+import signal
+import stat
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+
+from accept import EXIT, REDUCED_MARK, REHEARSAL_MARK, ROOT, SMALL, Stop, seal, small_host_size
+from accept_s002 import clean_head, measured_versions, release_build, stop_group
+from accept_s003 import TIMINGS, attempt_path, checked, recorded_dataset, seed_path, seed_receipt, write
+from generate import CHECKSUM
+
+CASES = [f"K{n:02}" for n in (*range(1, 15), 19)]
+FAULTS = {"K13", "K14"}
+PENDING = {
+    "S004": ["decoder warning on a live branch", "quota during read and concurrent trial",
+             "postmaster crash after commit before SEAL", "trigger control coverage and parity",
+             "stock oracle regression for all K cases", "capture resource and timing budgets"],
+    "S005": ["K15-K18 and K20", "G04 and 100000 independent histories", "one million writes to one key",
+             "capture-mode parity and undo", "BM-07.a", "BM-07.b", "BM-01.c", "BM-02.a", "BM-04.a"],
+}
+MAX_EVIDENCE = 64 * 1024 * 1024
+
+
+def fixture(step):
+    return json.loads((ROOT / "tests/cases" / step / "expected.json").read_text())
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def initial_rows(frozen):
+    return {str(key): [str(key), None if status is None else str(status),
+                       hashlib.sha512(f"{frozen['seed']}:{key}".encode()).hexdigest()]
+            for key, status in ((7, 0), (8, 0), (9, None))}
+
+
+def full_trace(projected, initial):
+    """Expand the frozen S004 projections using the frozen fixture pad rule."""
+    rows = dict(initial)
+    transactions = []
+    touched = set()
+    for transaction in projected:
+        events = []
+        for operation, *images in transaction:
+            old = None
+            if operation in ("update", "delete"):
+                prior = images[0]
+                old = rows.pop(str(prior[0]))
+                assert old[1] == (None if prior[1] is None else str(prior[1]))
+                touched.add(old[0])
+            new = None
+            if operation in ("update", "insert"):
+                key, status = images[-1]
+                new = [str(key), None if status is None else str(status), old[2] if old else "x"]
+                assert new[0] not in rows
+                rows[new[0]] = new
+                touched.add(new[0])
+            events.append([operation, *([old] if old else []), *([new] if new else [])])
+        transactions.append(events)
+    return transactions, rows, touched
+
+
+def position(text):
+    if not isinstance(text, str) or not re.fullmatch(r"[0-9A-Fa-f]{1,8}/[0-9A-Fa-f]{1,8}", text):
+        raise ValueError("invalid WAL position")
+    high, low = (int(value, 16) for value in text.split("/"))
+    return high << 32 | low
+
+
+def observed_trace(capture, oid):
+    """Require complete ordered transactions and exact FULL row image metadata."""
+    transactions = []
+    current = None
+    prior_end = position(capture["c0"])
+    relation = False
+    xids = set()
+    for frame in capture["frames"]:
+        kind = frame["kind"]
+        if kind == "begin":
+            xid = frame["xid"]
+            if current is not None or type(xid) is not int or not 0 < xid < 2**32 or xid in xids:
+                raise ValueError("invalid begin frame")
+            xids.add(xid)
+            current = {"xid": xid, "final": position(frame["final_lsn"]), "events": [], "messages": 0}
+        elif kind == "commit":
+            start, end = position(frame["commit_lsn"]), position(frame["end_lsn"])
+            if current is None or start != current["final"] or not prior_end <= start < end:
+                raise ValueError("invalid commit frame")
+            current["commit"] = start
+            transactions.append(current)
+            current = None
+            prior_end = end
+        elif current is None:
+            raise ValueError("frame outside transaction")
+        elif kind == "relation":
+            columns = [(c["name"], c["type_oid"]) for c in frame["columns"]]
+            if (frame["oid"] != oid or frame["schema"] != "public" or frame["name"] != "orders"
+                    or frame["identity"] != "Full" or columns != [("id", 20), ("status", 23), ("pad", 25)]):
+                raise ValueError("relation metadata differs from the FULL fixture")
+            relation = True
+        elif kind == "message":
+            if frame["transactional"] is not True or frame["prefix"] != "tyn":
+                raise ValueError("unexpected logical message")
+            current["messages"] += 1
+        elif kind in ("insert", "update", "delete"):
+            if not relation or frame["relation"] != oid:
+                raise ValueError("row without matching relation metadata")
+            event = [kind]
+            if kind != "insert":
+                event.append(frame["old"]["row"])
+            if kind != "delete":
+                event.append(frame["new"])
+            current["events"].append(event)
+        else:
+            raise ValueError("unexpected capture frame")
+    if (current is not None or len(transactions) < 2 or prior_end != position(capture["seal_end"])
+            or transactions[0]["messages"] != 1 or transactions[-1]["messages"] != 1
+            or transactions[0]["events"] or transactions[-1]["events"]
+            or any(tx["messages"] for tx in transactions[1:-1])):
+        raise ValueError("capture boundaries incomplete")
+    return transactions
+
+
+def key_bytes(key):
+    text = key.encode()
+    return ((20).to_bytes(4, "big") + len(text).to_bytes(4, "big") + text).hex()
+
+
+def projection(row):
+    return "absent" if row is None else "null" if row[1] is None else f"int4:{row[1]}"
+
+
+def reduce_matches(capture, oid, initial, final, touched, expected):
+    expected_keys = {key_bytes(key): (initial.get(key), final.get(key)) for key in touched}
+    observed = {}
+    for state in capture["keys"]:
+        key = state["key"]
+        if state["relation"] != oid or key in observed:
+            return False
+        observed[key] = (state["first"], state["last"])
+    if observed != expected_keys:
+        return False
+    facts = {"differences": {}, "touched": [], "unchanged_touched": []}
+    for key in sorted(touched, key=int):
+        first, last = observed[key_bytes(key)]
+        facts["touched"].append(key)
+        if first == last:
+            facts["unchanged_touched"].append(key)
+        else:
+            facts["differences"][key] = [projection(first), projection(last)]
+    for name, keys in (("differences", facts["differences"]), ("touched", facts["touched"]),
+                       ("unchanged_touched", facts["unchanged_touched"])):
+        actual = [(entry["relation"], entry["key"]) for entry in capture[name]]
+        if sorted(actual) != sorted((oid, key_bytes(key)) for key in keys):
+            return False
+    return facts == expected
+
+
+# No rmgr filter: commit/abort records and the preceding-record chain are evidence.
+WAL_HEADER = re.compile(
+    r"^rmgr:\s+(?P<rmgr>\S+)\s+len\s+\(rec/tot\):\s*\d+\s*/\s*\d+,\s*"
+    r"tx:\s*(?P<xid>\d+),\s*lsn:\s*(?P<lsn>[0-9A-Fa-f]+/[0-9A-Fa-f]+),\s*"
+    r"prev\s+(?P<prev>[0-9A-Fa-f]+/[0-9A-Fa-f]+),\s*desc:\s*(?P<desc>.*)"
+)
+BLOCK = re.compile(r"blkref #\d+: rel (\d+/\d+/\d+)\b")
+
+
+def wal_records(text):
+    records = []
+    for line in text.splitlines():
+        if not records and re.fullmatch(r"first record is after [0-9A-Fa-f]+/[0-9A-Fa-f]+, at [0-9A-Fa-f]+/[0-9A-Fa-f]+, skipping over \d+ bytes?", line):
+            # The previous-record pointer below proves no record was skipped within C0.
+            continue
+        match = WAL_HEADER.match(line)
+        if match:
+            record = match.groupdict()
+            record.update(xid=int(record["xid"]), lsn=position(record["lsn"]), prev=position(record["prev"]))
+            if records and (record["prev"] != records[-1]["lsn"] or record["lsn"] <= record["prev"]):
+                raise ValueError("WAL record chain is incomplete")
+            records.append(record)
+        elif records and line.startswith((" ", "\t")):
+            records[-1]["desc"] += " " + line.strip()
+        else:
+            raise ValueError("unrecognized pg_waldump output")
+    if not records:
+        raise ValueError("no WAL records")
+    return records
+
+
+def wal_counts(text, locator, transactions, c0):
+    """Count row changes by final committed XID, including committed subxids."""
+    if not re.fullmatch(r"\d+/\d+/\d+", locator):
+        raise ValueError("invalid application relation locator")
+    records = wal_records(text)
+    if (records[0]["prev"] >= position(c0) or records[0]["lsn"] < position(c0)
+            or records[-1]["lsn"] != transactions[-1]["commit"]):
+        raise ValueError("WAL window does not end at SEAL commit")
+    committed, commits, aborted = {}, {}, set()
+    writes = []
+    images = 0
+    for record in records:
+        desc, xid, manager = record["desc"], record["xid"], record["rmgr"]
+        operation = desc.split()[0].removesuffix("+INIT")
+        if manager == "Transaction" and operation in ("COMMIT", "ABORT"):
+            subxacts = re.search(r"\bsubxacts:\s*(\d+(?:\s+\d+)*)", desc)
+            if "subxacts:" in desc and subxacts is None:
+                raise ValueError("unrecognized subtransaction list")
+            xids = [xid] + ([int(s) for s in subxacts[1].split()] if subxacts else [])
+            if operation == "COMMIT":
+                if any(child in committed or child in aborted for child in xids):
+                    raise ValueError("ambiguous committed subtransaction")
+                committed.update(dict.fromkeys(xids, xid))
+                commits[xid] = record["lsn"]
+            else:
+                if any(child in committed for child in xids):
+                    raise ValueError("WAL reports both commit and abort")
+                aborted.update(xids)
+        blocks = list(BLOCK.finditer(desc))
+        # --bkp-details prints full page images against individual block references.
+        app_blocks = [(block, blocks[i + 1].start() if i + 1 < len(blocks) else len(desc))
+                      for i, block in enumerate(blocks) if block[1] == locator]
+        images += sum(bool(re.search(r"\b(?:FPW|FPI)\b", desc[block.end():end])) for block, end in app_blocks)
+        if not app_blocks or manager not in ("Heap", "Heap2"):
+            continue
+        if manager == "Heap" and operation in ("INSERT", "UPDATE", "HOT_UPDATE", "DELETE"):
+            flags = re.search(r"\bflags: 0x([0-9A-Fa-f]+)", desc)
+            if operation in ("INSERT", "DELETE"):
+                # K cases have no speculative insertion race. A speculative insert or its
+                # super-delete requires confirmation tracking before it can be counted.
+                mask = 4 if operation == "INSERT" else 8
+                if flags is None or int(flags[1], 16) & mask:
+                    raise ValueError("unsupported speculative or unclassified heap write")
+            writes.append((xid, "update" if operation == "HOT_UPDATE" else operation.lower(), 1))
+        elif manager == "Heap2" and operation == "MULTI_INSERT":
+            count = re.search(r"\bntuples:\s*(\d+)", desc)
+            if count is None or int(count[1]) < 1:
+                raise ValueError("multi-insert row count missing")
+            writes.append((xid, "insert", int(count[1])))
+        elif operation not in ("LOCK", "LOCK_UPDATED", "HEAP_CONFIRM", "VISIBLE", "FREEZE_PAGE",
+                               "PRUNE", "PRUNE_ON_ACCESS", "PRUNE_VACUUM_SCAN", "PRUNE_VACUUM_CLEANUP"):
+            raise ValueError("unsupported application heap WAL record")
+    if any(commits.get(tx["xid"]) != tx["commit"] for tx in transactions):
+        raise ValueError("decoded commits missing from WAL")
+    actual = {}
+    for xid, operation, count in writes:
+        if xid in committed:
+            actual.setdefault(committed[xid], Counter())[operation] += count
+        elif xid not in aborted:
+            raise ValueError("application WAL write has no commit or abort witness")
+    expected = {tx["xid"]: Counter(event[0] for event in tx["events"]) for tx in transactions if tx["events"]}
+    return actual == expected, {"committed_row_counts": actual, "full_page_images": images}
+
+
+def verify_sql(baseline):
+    probes = "SELECT coalesce(jsonb_agg(jsonb_build_array(id::text,status::text,pad) ORDER BY id),'[]') FROM public.orders WHERE id IN (7,8,9,10);\n"
+    unaffected = ("SELECT count(*) FROM public.orders WHERE id NOT IN (7,8,9,10);\n"
+                  + CHECKSUM.replace("FROM orders;", "FROM public.orders WHERE id NOT IN (7,8,9,10);"))
+    return probes + unaffected + ("SELECT count(*) FROM public.orders;\n" + CHECKSUM if baseline else "")
+
+
+def verified_rows(text, baseline=False):
+    lines = text.splitlines()
+    if len(lines) != (5 if baseline else 3) or not re.fullmatch(r"\d+", lines[1]) or not re.fullmatch(r"[0-9a-f]{64}", lines[2]):
+        raise ValueError("independent verification incomplete")
+    rows = json.loads(lines[0])
+    if not isinstance(rows, list):
+        raise ValueError("invalid verification rows")
+    if baseline:
+        if not re.fullmatch(r"\d+", lines[3]) or not re.fullmatch(r"[0-9a-f]{64}", lines[4]):
+            raise ValueError("seed checksum incomplete")
+        return rows, (int(lines[1]), lines[2]), (int(lines[3]), lines[4])
+    return rows, (int(lines[1]), lines[2])
+
+
+def private_read(path):
+    info = path.stat(follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > MAX_EVIDENCE:
+        raise ValueError("private artifact unavailable")
+    return path.read_text()
+
+
+def run_command(command, env=None, timeout=480):
+    process = subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        try:
+            output, errors = process.communicate(timeout=timeout)
+            return process.returncode, output, errors
+        except subprocess.TimeoutExpired:
+            stop_group(process)
+            output, errors = process.communicate(timeout=10)
+            return EXIT["unfinished"], output, errors
+    finally:
+        stop_group(process)
+
+
+def supports_capture(binary):
+    code, output, errors = run_command([binary, "cell", "capture"], timeout=15)
+    return code == 2 and "tynbase cell capture --seed" in output + errors
+
+
+def capture_case(binary, options, script, verify, timed, receipt, seen):
+    command = [binary, "cell", "capture", "--seed", options.seed, "--script", script, "--verify", verify]
+    if timed:
+        command += ["--timeout-ms", "5000"]
+    env = {**os.environ, "PGDATABASE": options.database, "TYN_PG_BIN": options.pg_bin}
+    code, output, errors = run_command(command, env)
+    events = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+    ready = events[0] if events and events[0].get("event") == "ready" else None
+    recorded = re.search(r"^attempt ([0-9a-f]{32}) dataset ", errors, re.M)
+    attempt = ready["attempt"] if ready else recorded[1] if recorded else None
+    if attempt is None:
+        raise ValueError("missing attempt record")
+    directory = attempt_path(attempt)
+    receipt["attempt"] = attempt
+    if attempt in seen:
+        raise Stop("mismatch", "duplicate attempt")
+    seen.add(attempt)
+    dataset = recorded_dataset(directory, attempt)
+    present = checked("sudo", "-n", "zfs", "list", "-H", "-r", "-o", "name", dataset.rsplit("/", 1)[0]).splitlines()
+    receipt["cleanup"] = {"dataset_present": dataset in present,
+                          "socket_entries": sum(1 for _ in (directory / "socket").glob(".s.PGSQL.*"))}
+    if receipt["cleanup"]["dataset_present"] or receipt["cleanup"]["socket_entries"]:
+        raise Stop("unfinished", "attempt cleanup incomplete")
+    if (code or ready is None or (recorded and recorded[1] != attempt)
+            or type(ready.get("port")) is not int or not 49152 <= ready["port"] <= 65535
+            or len(events) != 2 or events[1].get("attempt") != attempt
+            or any(type(events[1].get(key)) is not int or events[1][key] < 0 for key in TIMINGS)):
+        raise ValueError("capture did not complete")
+    evidence = directory / "evidence"
+    info = evidence.stat(follow_symlinks=False)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("evidence directory is not private")
+    raw = private_read(evidence / "capture.json")
+    capture = json.loads(raw)
+    receipt["capture_sha256"] = hashlib.sha256(raw.encode()).hexdigest()
+    if (capture["format"] != "tyn-capture/1" or capture["attempt"] != attempt
+            or capture["script_status"] != ("client_timeout" if timed else "completed")):
+        raise ValueError("capture receipt differs from the requested trial")
+    verification = private_read(directory / "verify.log")
+    receipt["verification_sha256"] = hashlib.sha256(verification.encode()).hexdigest()
+    wal = None
+    if capture["wal_status"] == "captured":
+        try:
+            wal = private_read(evidence / "wal.txt")
+            receipt["wal_sha256"] = hashlib.sha256(wal.encode()).hexdigest()
+        except (OSError, UnicodeError, ValueError):
+            pass
+    return capture, verification, wal
+
+
+def check_case(receipt, capture, verification, wal, oid, traces, reduced, initial, baseline, seed):
+    label = receipt["case"]
+    if (capture["seed_id"] != seed["seed_id"] or capture["manifest_digest"] != seed["manifest_digest"]
+            or position(capture["c0"]) != position(seed["start_position"])):
+        raise ValueError("capture belongs to another seed")
+    transactions = observed_trace(capture, oid)
+    expected, final, touched = full_trace(traces[label], initial)
+    receipt["capture"] = "match" if [tx["events"] for tx in transactions if tx["events"]] == expected else "mismatch"
+    receipt["reducer"] = "match" if reduce_matches(capture, oid, initial, final, touched, reduced[label]) else "mismatch"
+    rows, unaffected = verified_rows(verification)
+    receipt["final_rows"] = "match" if rows == list(final[key] for key in sorted(final, key=int)) and unaffected == baseline else "mismatch"
+    receipt["wal"] = "pending"
+    receipt["wal_reason"] = "WAL export unavailable"
+    if wal is not None:
+        try:
+            locators = [entry["locator"] for entry in capture["wal_relations"] if int(entry["oid"]) == oid]
+            if len(locators) != 1:
+                raise ValueError("application WAL locator absent")
+            matches, counts = wal_counts(wal, locators[0], transactions, capture["c0"])
+            receipt.update(wal="match" if matches else "mismatch", wal_counts=counts)
+            receipt.pop("wal_reason")
+        except (ValueError, TypeError, IndexError, KeyError):
+            receipt["wal_reason"] = "WAL record format or transaction coverage incomplete"
+    checks = [receipt[name] for name in ("capture", "reducer", "final_rows", "wal")]
+    receipt["status"] = "mismatch" if "mismatch" in checks else "pending" if "pending" in checks else "match"
+
+
+def step_status(cases, pending):
+    states = [case["status"] for case in cases]
+    if "mismatch" in states:
+        return "mismatch"
+    if "unfinished" in states:
+        return "unfinished"
+    if len(states) != len(CASES) or "pending" in states or pending or any(s != "match" for s in states):
+        return "inconclusive"
+    return "match"
+
+
+def main(args):
+    parser = argparse.ArgumentParser(prog="ci/run accept", allow_abbrev=False)
+    parser.add_argument("step", choices=["S004", "S005"])
+    parser.add_argument("--host", choices=["H1", SMALL], required=True)
+    parser.add_argument("--host-facts", type=Path, required=True)
+    parser.add_argument("--pg-bin", default="/usr/lib/postgresql/18/bin")
+    parser.add_argument("--seed", required=True)
+    parser.add_argument("--database", default="tyn_orders")
+    options = parser.parse_args(args)
+    if not re.fullmatch(r"[a-zA-Z0-9_]+", options.database):
+        parser.error("--database must be a plain database name")
+    try:
+        if platform.system() != "Linux":
+            raise ValueError("requires a measured Linux ZFS host")
+        facts = options.host_facts.read_text()
+        if not facts.strip() or REHEARSAL_MARK in facts or (options.host == "H1" and REDUCED_MARK in facts):
+            raise ValueError("host facts do not describe the selected measurement host")
+        if options.host == SMALL and (REDUCED_MARK not in facts or not small_host_size(facts)):
+            raise ValueError("H1-S requires reduced setup and measured host resources")
+        path = seed_path(options.seed)
+        head = clean_head(path)
+        manifest = json.loads((ROOT / path).read_text())
+        orders = [table for table in manifest["tables"] if table["schema"] == "public" and table["name"] == "orders"]
+        if manifest["capture"]["kind"] != "log" or len(orders) != 1 or orders[0]["identity"] != "full" or orders[0]["key_columns"] != ["id"]:
+            raise ValueError("requires the S002 FULL log seed")
+        oid = orders[0]["object_id"]
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        print(f"accept {options.step}: invalid host or seed inputs ({type(error).__name__})", file=sys.stderr)
+        return EXIT["usage"]
+
+    run_id = uuid.uuid4().hex
+    folder = ROOT / "tests/results" / options.step / run_id
+    folder.mkdir(parents=True, mode=0o700)
+    directory = Path("/tmp") / f"tyn-s004-{run_id}"
+    directory.mkdir(mode=0o700)
+    (directory / "host-facts.txt").write_text(facts)
+    receipts = [{"case": label, "status": "pending"} for label in CASES]
+    pending = PENDING["S004"] + PENDING["S005"]
+    result = {"step": options.step, "host": options.host, "sha": head, "run_id": run_id,
+              "host_facts_sha256": hashlib.sha256(facts.encode()).hexdigest(),
+              "cases": receipts, "pending_checks": pending, "status": "unfinished"}
+    status = "unfinished"
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(EXIT["unfinished"]))
+    try:
+        result["versions"] = measured_versions(options.pg_bin, options.host)
+        result["seed"] = seed_receipt(path)
+        result["build"] = release_build(directory, head, path)
+        binary = directory / "tynbase"
+        if not supports_capture(binary):
+            result["pending_checks"] = [*pending, "capture CLI unavailable"]
+            raise Stop("inconclusive", "capture CLI unavailable")
+        expected_fixture = fixture("S002")["fixture"]
+        traces = fixture("S004")["application_transactions"]["expected"]
+        reduced = fixture("S005")["k_cases"]
+        initial = initial_rows(expected_fixture)
+        result["expected_sha256"] = {step: sha(ROOT / "tests/cases" / step / "expected.json") for step in ("S002", "S004", "S005")}
+        seed_verify, verify, noop = (directory / name for name in ("seed.sql", "verify.sql", "noop.sql"))
+        seed_verify.write_text(verify_sql(True))
+        verify.write_text(verify_sql(False))
+        noop.write_text("SELECT 1;\n")
+        seen = set()
+        baseline_receipt = {"status": "unfinished"}
+        result["seed_check"] = baseline_receipt
+        capture, verification, _ = capture_case(binary, options, noop, seed_verify, False, baseline_receipt, seen)
+        rows, unaffected, full = verified_rows(verification, True)
+        if (capture["seed_id"] != manifest["seed_id"] or capture["manifest_digest"] != manifest["manifest_digest"]
+                or position(capture["c0"]) != position(manifest["start_position"]) or any(tx["events"] for tx in observed_trace(capture, oid))
+                or any(capture[name] for name in ("keys", "differences", "touched", "unchanged_touched"))
+                or rows != list(initial.values())
+                or full != (expected_fixture["rows"], expected_fixture["checksum"])
+                or unaffected[0] != full[0] - len(initial)):
+            baseline_receipt["status"] = "mismatch"
+            raise Stop("mismatch", "seed fixture differs from frozen expectation")
+        baseline_receipt["status"] = "match"
+        for receipt in receipts:
+            label = receipt["case"]
+            receipt["status"] = "unfinished"
+            capture, verification, wal = capture_case(binary, options, ROOT / "fixtures/kcases" / f"{label.lower()}.sql",
+                                                      verify, label in FAULTS, receipt, seen)
+            check_case(receipt, capture, verification, wal, oid, traces, reduced, initial, unaffected, manifest)
+            write(folder / "cases.json", result)
+        if clean_head(path) != head or sha(ROOT / path) != result["seed"]["file_sha256"]:
+            raise Stop("mismatch", "revision or seed manifest changed during run")
+        status = step_status(receipts, pending)
+    except Stop as error:
+        status = error.status
+        result["reason"] = str(error)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, AssertionError, subprocess.SubprocessError, SystemExit, KeyboardInterrupt) as error:
+        result["reason"] = f"incomplete run ({type(error).__name__})"
+    finally:
+        result["status"] = status
+        write(folder / "cases.json", result)
+        seal(folder)
+    print(json.dumps({"status": status, "host": options.host, "results": str(folder)}))
+    return EXIT[status]
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

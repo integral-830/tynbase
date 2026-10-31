@@ -153,7 +153,8 @@ def clean_build(suite, out):
 def main():
     if sys.argv[1:2] == ["accept"]:
         step = sys.argv[2] if len(sys.argv) > 2 else ""
-        script = f"accept_{step.lower()}.py" if step in {"S001", "S002", "S003"} else "accept.py"
+        runner_step = "S004" if step == "S005" else step
+        script = f"accept_{runner_step.lower()}.py" if runner_step in {"S001", "S002", "S003", "S004"} else "accept.py"
         os.execv(sys.executable, [*PY, str(ROOT / "ci" / script), *sys.argv[2:]])
     name = sys.argv[1] if len(sys.argv) == 2 else ""
     if name in NEEDS_HOST:
