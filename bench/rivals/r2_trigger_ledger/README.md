@@ -63,11 +63,14 @@ type-tagged length-first encoded keys and before/after row values. The
 The same on-disk facts format is used for R2a and R2s.
 
 The private JSON file is synced and installed without overwriting other
-results; the containing directory is synced too. Stdout reports the duration
-through durable file creation and capture status. A successful capture still
-needs independent comparison against the due oracle cases before its timing
-can count. A missing or invalid result is recorded as incomplete, without
-partial facts. Do not publish raw rows or the nonce.
+results. Stdout reports capture status, the time spent in the reader
+(`reader_to_file_ns`), and the monotonic timestamp after the file and
+directory are synced (`report_fsynced_monotonic_ns`). For BM-03, the driver
+records `seal_request_monotonic_ns` before asking the controller to fence
+and seal. Use that start and the reader's sync timestamp on the same host
+and monotonic clock. Run independent oracle verification after the timer
+ends. Missing or invalid reports are censored, and only an oracle-verified
+capture can count. Do not publish raw rows or the nonce.
 
 Test the pure reader logic locally with
 `python3 -B bench/rivals/r2_trigger_ledger/test_reader.py`. The actual SQL

@@ -451,6 +451,8 @@ def main(mode):
     except OSError:
         print(json.dumps({"status": "unfinished", "reason": "cannot save report"}))
         return 4
+    report_synced = time.monotonic_ns()
     print(json.dumps({"status": status, "scope": "capture_facts", "report": str(args.output),
-                      "seal_to_file_ns": time.monotonic_ns() - started}))
+                      "reader_to_file_ns": report_synced - started,
+                      "report_fsynced_monotonic_ns": report_synced}))
     return code

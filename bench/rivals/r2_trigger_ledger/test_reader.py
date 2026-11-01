@@ -1,4 +1,6 @@
 """Pure rival reader checks. No psql server or harness is invoked."""
+from contextlib import redirect_stdout
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -7,7 +9,7 @@ import sys
 import unittest
 from unittest import mock
 
-from reader import (Incomplete, Session, append_facts, batch_sql, encoded_key, key_facts, publish,
+from reader import (Incomplete, Session, append_facts, batch_sql, encoded_key, key_facts, main, publish,
                     state, summary_facts)
 
 
@@ -30,6 +32,30 @@ class Fake:
 
 
 class RivalRead(unittest.TestCase):
+    def test_reader_timing_ends_at_durable_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            catalog = root / "catalog.json"
+            catalog.write_text("{}")
+            nonce = root / "nonce"
+            nonce.write_bytes(bytes(32))
+            output = root / "facts.json"
+            identity = "00000000-0000-0000-0000-000000000001"
+            argv = ["read_append.py", "--sealed-service", "sealed", "--catalog", str(catalog),
+                    "--attempt", identity, "--generation", "1", "--nonce-file", str(nonce),
+                    "--boot-id", identity, "--pool-load-guid", "1", "--output", str(output)]
+            facts = {"capture_status": "complete"}
+            stdout = io.StringIO()
+            with (mock.patch("sys.argv", argv), mock.patch("reader.Session"),
+                  mock.patch("reader.collect", return_value=facts),
+                  mock.patch("reader.time.monotonic_ns", side_effect=[100, 170]),
+                  redirect_stdout(stdout)):
+                self.assertEqual(main("append"), 0)
+            self.assertEqual(json.loads(output.read_text()), facts)
+            self.assertEqual(json.loads(stdout.getvalue()),
+                             {"status": "match", "scope": "capture_facts", "report": str(output),
+                              "reader_to_file_ns": 70, "report_fsynced_monotonic_ns": 170})
+
     def test_key_read_uses_batched_indexable_reads_and_strict_images(self):
         sealed = Fake([{"key": ["1"], "image": ["1", "updated"]},
                        {"key": ["2"], "image": ["2", None]},
