@@ -1,0 +1,19 @@
+{
+  "format": "tyn-rival-config/1",
+  "mode": "append",
+  "install": "sql/controls/append.sql",
+  "wal_level": "replica",
+  "publication": null,
+  "logical_slot": null,
+  "triggers": "AFTER STATEMENT, ENABLE ALWAYS",
+  "ledger_owner": "tyn_ledger_owner NOLOGIN",
+  "shared_host_clone_memory_disk_and_admission": true,
+  "workload_reuses_sessions": true,
+  "seal_reuses_controller_connections": true,
+  "reader": "read.py",
+  "report": "synced local JSON facts, no grader verdict",
+  "ledger_indexes": "none",
+  "seal_read": "sequence-ordered typed old and new images",
+  "seed_read": false,
+  "eligible_product_method": false
+}
