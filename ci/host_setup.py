@@ -33,6 +33,25 @@ BIN = "/usr/lib/postgresql/18/bin"
 ARC_BYTES = 64 * 2**30
 PRIMARY_PORT = 5432
 SECOND_PORT = 5433
+CPU_LATENCY_UNIT = "tyn-cpu-latency.service"
+CPU_LATENCY_CHECK = ["od", "-An", "-v", "-t", "x1", "-N4", "/dev/cpu_dma_latency"]
+CPU_LATENCY_FACT = "cpu_dma_latency_us=0"
+CPU_LATENCY_HOLDER = """\
+import os
+import socket
+import struct
+import threading
+
+with open("/dev/cpu_dma_latency", "r+b", buffering=0) as request:
+    if request.write(struct.pack("=i", 0)) != 4:
+        raise RuntimeError("short CPU latency request")
+    address = os.environ["NOTIFY_SOCKET"]
+    if address.startswith("@"):
+        address = "\\0" + address[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+        notify.sendto(b"READY=1", address)
+    threading.Event().wait()
+"""
 # What building OpenZFS from source needs.
 BUILD = ["build-essential", "autoconf", "automake", "libtool", "gawk", "uuid-dev", "libblkid-dev", "libudev-dev",
          "libssl-dev", "zlib1g-dev", "libaio-dev", "libattr1-dev", "libelf-dev", "libffi-dev", "libtirpc-dev",
@@ -46,6 +65,10 @@ FACTS = (["uname", "-srm"], ["cat", "/etc/os-release"], ["lscpu"], ["free", "-b"
 def arc_bytes():
     """The ZFS cache limit: 64 GiB, or half the memory of a smaller host."""
     return min(ARC_BYTES, os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // 2)
+
+
+def cpu_latency_is_zero(output):
+    return output.split() == ["00"] * 4
 
 
 def system(cmd, **options):
@@ -106,6 +129,24 @@ def setup(options, run=system, check=device.check, fetch=install_pins.fetch, mou
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
 
+    def hold_cpu_latency():
+        directory = etc / "tyn"
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        holder = directory / "cpu_latency.py"
+        write(holder, CPU_LATENCY_HOLDER)
+        write(etc / "systemd" / "system" / CPU_LATENCY_UNIT,
+              "[Unit]\nDescription=TynBase zero-microsecond CPU latency request\n"
+              "AssertPathExists=/dev/cpu_dma_latency\n\n"
+              "[Service]\nType=notify\nTimeoutStartSec=10s\n"
+              "ExecStartPre=/usr/bin/chmod 0644 /dev/cpu_dma_latency\n"
+              f'ExecStart=/usr/bin/python3 -I "{holder}"\n'
+              "\n[Install]\nWantedBy=multi-user.target\n")
+        run(["systemctl", "daemon-reload"])
+        run(["systemctl", "enable", "--now", CPU_LATENCY_UNIT])
+        run(["systemctl", "is-active", "--quiet", CPU_LATENCY_UNIT])
+        if not cpu_latency_is_zero(run(CPU_LATENCY_CHECK, capture_output=True, text=True).stdout):
+            raise device.Refused("the CPU latency request is not held at zero microseconds")
+
     def cluster(data, secret, port):
         """A new PostgreSQL cluster on the dataset, started, with the login rules."""
         run(["install", "-d", "-o", "postgres", "-g", "postgres", "-m", "700", str(data)])
@@ -146,6 +187,8 @@ def setup(options, run=system, check=device.check, fetch=install_pins.fetch, mou
     if options.role == "load":
         apt("git", "build-essential", "rustup")
         run([sys.executable, "-B", str(ROOT / "ci" / "install_pins.py")])
+        hold_cpu_latency()
+        write(facts, f"{CPU_LATENCY_FACT}\n")
         as_user = ["runuser", "-u", user, "--"] if user else []
         if user:  # the build must be able to write target/
             run(["chown", "-R", f"{user}:", str(ROOT / "target")])
@@ -185,6 +228,7 @@ def setup(options, run=system, check=device.check, fetch=install_pins.fetch, mou
 
     floor = (device.REHEARSAL_BYTES if options.rehearsal else
              device.REDUCED_BYTES if options.reduced else device.MIN_BYTES)
+    hold_cpu_latency()
     check(options.disk, min_bytes=floor)  # right before the only destructive command
     # No -f: zpool itself also refuses a disk that it sees in use.
     run(["zpool", "create", "-o", "autotrim=off", "-O", "mountpoint=none", POOL, f"/dev/disk/by-id/{options.disk}"])
@@ -206,6 +250,7 @@ def setup(options, run=system, check=device.check, fetch=install_pins.fetch, mou
 
     facts.parent.mkdir(parents=True, exist_ok=True)
     with open(facts, "w", encoding="utf-8") as out:
+        out.write(f"{CPU_LATENCY_FACT}\n")
         if options.rehearsal:
             out.write(f"{device.REHEARSAL_MARK}: set up with a small disk, never evidence\n")
         if options.reduced:

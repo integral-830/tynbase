@@ -22,6 +22,12 @@ sudo python3 ci/host_setup.py load
 
 The server setup builds the pinned OpenZFS from source, checks the disk with `ci/device.py` and only then creates the pool `tyn` on it. A disk with a signature is never touched, so the setup does not repair or repeat itself. `ci/device.py` only reads and can be run again by hand.
 
+### CPU idle latency
+
+Both `server` and `load` enable `tyn-cpu-latency.service`. The service writes a zero-microsecond request to `/dev/cpu_dma_latency` and keeps the device open while it runs. Setup verifies the effective value and records `cpu_dma_latency_us=0` in each host's `target/host-facts.txt`. The service enables read access so the acceptance process and the measured PostgreSQL backend can verify the kernel value. [Linux CPU latency QoS documentation](https://docs.kernel.org/power/pm_qos_interface.html)
+
+For a timing run on H1 or H1-S, acceptance reads the effective value live on both hosts. A missing or nonzero value refuses the run. Keep the holder active for the whole run. To inspect either host, use `systemctl is-active tyn-cpu-latency.service` and `od -An -v -t x1 -N4 /dev/cpu_dma_latency`. The request produces four `00` bytes.
+
 ### Measured PostgreSQL services
 
 The measured host needs cgroup v2. `server` installs and starts `tyn-pg-5432.service` for `/mnt/tyn/pg`. `beside` starts `tyn-pg-5433.service` for `/mnt/tyn/pg2` after the first service is active. Each service accounts for the postmaster and every worker in its own cgroup. The services start only on request and require `/mnt/tyn` to be mounted.
@@ -55,7 +61,7 @@ ssh <measured> sudo cat /etc/tyn/pgpassword | ssh <load> 'umask 077; cat > ~/.ty
 
 The connection is not encrypted. Use it only between two disposable hosts on a private network, with synthetic data.
 
-Copy `target/host-facts.txt` from the measured host to the load host.
+Copy `target/host-facts.txt` from the measured host to `../host-facts.txt` on the load host. Keep the load host's separate `target/host-facts.txt` with the result.
 
 ## Acceptance run
 

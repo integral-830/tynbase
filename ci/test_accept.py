@@ -39,7 +39,11 @@ class Hosts:
             out = json.dumps(self.server) if text == accept.SERVER else self.left if text == accept.LEFT else ""
             if text == accept.HOST:
                 out = json.dumps(self.measured)
+            if text == accept.CPU_LATENCY_SQL:
+                out = "00000000\n"
             return 0, out, ""
+        if cmd == accept.CPU_LATENCY_CHECK:
+            return 0, " 00 00 00 00\n", ""
         if cmd[0] == "git":
             return 0, "abc\n" if cmd[1] == "rev-parse" else self.dirty, ""
         if cmd[0] == "rustc":

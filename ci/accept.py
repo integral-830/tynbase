@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT / "fixtures" / "orders"))
 sys.path.insert(0, str(ROOT / "ci"))
 from device import REDUCED_MARK, REHEARSAL_MARK  # noqa: E402
 from generate import FULL_ROWS  # noqa: E402
+from host_setup import CPU_LATENCY_CHECK, cpu_latency_is_zero  # noqa: E402
 
 TOOL = "tyn-accept/1"
 EXIT = {"match": 0, "mismatch": 1, "usage": 2, "inconclusive": 3, "unfinished": 4}
@@ -49,6 +50,7 @@ SERVER = ("SELECT json_build_object('version', current_setting('server_version')
           "WHERE source <> 'default' AND name <> 'listen_addresses'))")
 LEFT = ("SELECT datname FROM pg_database WHERE datname LIKE 'tyn\\_%' "
         "UNION ALL SELECT rolname FROM pg_roles WHERE rolname LIKE 'tyn\\_%'")
+CPU_LATENCY_SQL = "SELECT encode(pg_read_binary_file('/dev/cpu_dma_latency', 0, 4, true), 'hex')"
 
 
 # Read on the measured host: what it runs, and who may log in without a password.
@@ -205,6 +207,17 @@ class Accept:
 
     # Before anything is changed
 
+    def cpu_latency(self):
+        code, output, _ = self.call("load-cpu-latency", CPU_LATENCY_CHECK)
+        load = code == 0 and cpu_latency_is_zero(output)
+        try:
+            measured = self.sql("measured-cpu-latency", CPU_LATENCY_SQL) == "00000000"
+        except Stop:
+            measured = False
+        self.summary["cpu_dma_latency_zero"] = {"load": load, "measured": measured}
+        return [f"the {role} host does not hold a zero CPU latency request"
+                for role, held in (("load", load), ("measured", measured)) if not held]
+
     def preflight(self, host, facts):
         """Every reason against starting. A dry run starts anyway and records them."""
         try:
@@ -257,6 +270,8 @@ class Accept:
         }
         self.summary["sha"] = self.sha
         against = [reason for reason, good in checks.items() if not good]
+        if host in ("H1", SMALL):
+            against.extend(self.cpu_latency())
         if self.dry:  # a rehearsal on real hosts shows here what a real run would refuse
             self.summary["would_refuse"] = against
             return []

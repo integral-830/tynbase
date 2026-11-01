@@ -4,11 +4,13 @@ import io
 import json
 import os
 import pathlib
+import subprocess
 import tempfile
 import tomllib
 import unittest
 from unittest import mock
 
+import accept
 import device
 import host_setup
 
@@ -101,7 +103,8 @@ class Setup(Fake):
     ARGS = ["server", "--disk", NAME, "--listen", "10.0.0.1", "--load", "10.0.0.2"]
     PINS = tomllib.loads((host_setup.ROOT / "versions.toml").read_text())
 
-    def setup_with(self, arguments=ARGS, user=None, release=None, module=None, check=None, unified=True):
+    def setup_with(self, arguments=ARGS, user=None, release=None, module=None, check=None, unified=True,
+                   latency=" 00 00 00 00\n"):
         self.ran, self.inputs, self.fetched = [], [], []
         (self.tmp / "zfs-version").write_text((module or self.PINS["zfs"]["version"] + "-1") + "\n")
         if unified:
@@ -112,6 +115,8 @@ class Setup(Fake):
             self.inputs.append(options.get("input", b"").decode())
             if cmd[:2] == ["install", "-d"]:
                 pathlib.Path(cmd[-1]).mkdir(parents=True)
+            if cmd[0] == "od":
+                return subprocess.CompletedProcess(cmd, 0, stdout=latency)
 
         def fetch(url, sha):
             self.fetched.append((url, sha))
@@ -266,6 +271,56 @@ class Setup(Fake):
         self.assertEqual(self.destructive(), [])
         version = self.PINS["rust"]["version"]
         self.assertEqual(self.ran[-1], ["runuser", "-u", "operator", "--", "rustup", "toolchain", "install", version])
+
+    def test_both_hosts_start_the_latency_holder_and_record_the_effective_value(self):
+        unit = "tyn-cpu-latency.service"
+        for arguments in (self.ARGS, ["load"]):
+            with self.subTest(role=arguments[0]):
+                self.setup_with(arguments)
+                config = (self.tmp / "etc" / "systemd" / "system" / unit).read_text()
+                self.assertIn("Type=notify\n", config)
+                self.assertIn("WantedBy=multi-user.target\n", config)
+                check = ["od", "-An", "-v", "-t", "x1", "-N4", "/dev/cpu_dma_latency"]
+                self.assertLess(self.ran.index(["systemctl", "enable", "--now", unit]), self.ran.index(check))
+                self.assertIn("cpu_dma_latency_us=0\n", (self.tmp / "facts.txt").read_text())
+
+    def test_an_inactive_latency_request_refuses_setup_before_formatting(self):
+        with self.assertRaisesRegex(device.Refused, "CPU latency"):
+            self.setup_with(latency=" ff ff ff 7f\n")
+        self.assertEqual(self.destructive(), [])
+
+    def test_latency_holder_keeps_the_request_open_after_readiness(self):
+        request = mock.MagicMock()
+        request.__enter__.return_value.write.return_value = 4
+        notify = mock.MagicMock()
+
+        def still_holding():
+            request.__exit__.assert_not_called()
+            request.__enter__.return_value.write.assert_called_once_with(bytes(4))
+            notify.__enter__.return_value.sendto.assert_called_once_with(b"READY=1", "\0notify")
+
+        with (mock.patch("builtins.open", return_value=request),
+              mock.patch("socket.socket", return_value=notify),
+              mock.patch("threading.Event", return_value=mock.Mock(wait=still_holding)),
+              mock.patch.dict(os.environ, {"NOTIFY_SOCKET": "@notify"})):
+            exec(compile(host_setup.CPU_LATENCY_HOLDER, "cpu_latency.py", "exec"), {})
+
+
+class LatencyPreflight(unittest.TestCase):
+    def test_requires_a_live_zero_request_on_each_host(self):
+        for local, remote, refused in (
+                ((0, " 00 00 00 00\n", ""), "00000000", []),
+                ((0, " 00 00 00\n", ""), "00000000", ["load"]),
+                ((0, " 00 00 00 00\n", ""), "01000000", ["measured"]),
+                ((1, "", ""), accept.Stop("unfinished", "device absent"), ["load", "measured"])):
+            with self.subTest(local=local, remote=remote):
+                run = accept.Accept()
+                measured = mock.Mock(side_effect=remote) if isinstance(remote, Exception) else mock.Mock(return_value=remote)
+                with mock.patch.object(run, "call", return_value=local), mock.patch.object(run, "sql", measured):
+                    self.assertEqual(run.cpu_latency(),
+                                     [f"the {role} host does not hold a zero CPU latency request" for role in refused])
+                self.assertEqual(run.summary["cpu_dma_latency_zero"],
+                                 {role: role not in refused for role in ("load", "measured")})
 
 
 if __name__ == "__main__":
