@@ -1,0 +1,21 @@
+{
+  "format": "tyn-local-control/1",
+  "rival": "R6",
+  "requested_version": "Chronos DB 0.9.5",
+  "status": "not_run",
+  "reason": "Requested release not verified in reviewed upstream release listing; no package fetched or engine started.",
+  "cases": [
+    {
+      "case": "K01",
+      "status": "not_run",
+      "verdict": null,
+      "setup_ns": null
+    },
+    {
+      "case": "K02",
+      "status": "not_run",
+      "verdict": null,
+      "setup_ns": null
+    }
+  ]
+}

@@ -1,0 +1,57 @@
+# S006 profile definition. A calibrated offered rate and paired schedule are required
+# inputs to the measured run. Neither is a measured result in this file.
+format = "tyn-bench-profile/1"
+fixture_seed = 20260926
+fixture_rows = 6160384
+fixture_size = "1 GiB"
+methods = ["off", "log", "key", "append", "summary"]
+trial_concurrency = [1, 8]
+reuse_connections = true
+fresh_clone_per_run = true
+same_host_and_settings = true
+load_from_separate_host = true
+warmup_seconds = 60
+checkpoint_at_share = 0.5
+skip_after_ms = 1000
+correctness_before_timing = true
+record_failed_and_censored = true
+pair_order = "AB_then_BA_fixed_random_schedule"
+seed_for_pair_schedule = 20260926
+
+[profiles.P1]
+touched_keys = 100
+clients = 8
+offered_rate_fraction_of_uncaptured_maximum = 0.70
+rate_requires_calibration = true
+# A single calibrated rate is shared across all five modes on the same host class.
+rate_per_second_source = "uncaptured_saturation_calibration"
+duration_seconds = 300
+minimum_commits_per_p99_run = 100000
+pairs = [10, 30]
+skip_initial_look_if_calibration_half_width_over_percent = 1
+commit_metrics = ["mean", "median", "p99", "cpu_per_commit", "log_bytes_per_row"]
+saturation_metrics_decisive = false
+
+[profiles.P1D]
+touched_keys = [10000, 100000, 1000000]
+s006_touched_keys = 10000
+pairs = [100, 200, 400]
+timer_start = "seal_request"
+timer_end = "durable_report_verified_by_oracle"
+report_missing_or_wrong = "censored_and_no_valid_speed"
+# Non-judging exploratory sizes are recorded separately from the S006 gate.
+
+[losing_cases.wide_rows]
+row_width_bytes = 2048
+rows = 1000000
+bulk = true
+report_image_bytes_separately = true
+
+[losing_cases.hot_key]
+touched_keys = 1
+writes = 100000
+
+[losing_cases.unrelated_writes]
+tested_separately = true
+# Same unrelated load, target workload and selected rate per paired comparison.
+fix_unrelated_rate_before_runs = true

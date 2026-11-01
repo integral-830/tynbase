@@ -1,0 +1,39 @@
+{
+  "format": "tyn-local-control/1",
+  "rival": "R5",
+  "requested_version": "pg_rowbranch 0.1.2",
+  "status": "not_run",
+  "reason": "Extension package not fetched, installed or preloaded; supplied host required.",
+  "cases": [
+    {
+      "case": "K01",
+      "status": "not_run",
+      "verdict": null,
+      "setup_ns": null
+    },
+    {
+      "case": "K02",
+      "status": "not_run",
+      "verdict": null,
+      "setup_ns": null
+    },
+    {
+      "case": "K03",
+      "status": "not_run",
+      "verdict": null,
+      "setup_ns": null
+    },
+    {
+      "case": "K04",
+      "status": "not_run",
+      "verdict": null,
+      "setup_ns": null
+    },
+    {
+      "case": "K05",
+      "status": "not_run",
+      "verdict": null,
+      "setup_ns": null
+    }
+  ]
+}

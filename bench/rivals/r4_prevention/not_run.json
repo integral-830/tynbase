@@ -1,0 +1,39 @@
+{
+  "format": "tyn-local-control/1",
+  "rival": "R4",
+  "requested_version": "PostgreSQL 18.7",
+  "status": "not_run",
+  "reason": "No supplied disposable PostgreSQL session used; plain prevention setup and reader prepared.",
+  "cases": [
+    {
+      "case": "K01",
+      "status": "not_run",
+      "verdict": null,
+      "setup_ns": null
+    },
+    {
+      "case": "K02",
+      "status": "not_run",
+      "verdict": null,
+      "setup_ns": null
+    },
+    {
+      "case": "K03",
+      "status": "not_run",
+      "verdict": null,
+      "setup_ns": null
+    },
+    {
+      "case": "K04",
+      "status": "not_run",
+      "verdict": null,
+      "setup_ns": null
+    },
+    {
+      "case": "K05",
+      "status": "not_run",
+      "verdict": null,
+      "setup_ns": null
+    }
+  ]
+}
