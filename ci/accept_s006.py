@@ -5,10 +5,11 @@ The load-host driver is invoked as PATH --request request.json --receipt receipt
 It must provision fresh isolated trials, exercise the supplied schedule, and close
 its resources. Each receipt echoes the request SHA-256 and reports status, cleanup,
 and SHA-256 of raw files relative to the request directory. A recorded workload
-receipt includes ordered legs with pair, mode, attempt and outcome. P1 also
-reports committed counts and censored legs include their deadlines. The analysis
-request binds its confidence bounds to the recorded receipts. The independent
-oracle is supplied as evidence and is kept outside measurement.
+receipt includes ordered legs with pair, mode, attempt and outcome. P1 reports
+committed counts and censored legs include their deadlines. A verified P1D
+capture leg reports seal_ns from seal request to report fsync on the same
+monotonic clock. Oracle verification determines the outcome after the timer
+ends. The analysis request binds its confidence bounds to the recorded receipts.
 """
 
 import argparse
@@ -82,7 +83,8 @@ def workload_stages(rate, seal_pairs):
                  "offered_rate": rate, "schedule": schedule(LOAD_PAIRS)}
     for trials in (1, 8):
         yield f"P1D-{trials}", {"profile": "P1D", "trials": trials, "touched_keys": 10_000,
-                                "seal_start": "seal_request", "seal_end": "durable_report_verified_by_oracle",
+                                "seal_start": "seal_request", "seal_end": "durable_report_fsynced",
+                                "seal_form": "local", "oracle_verification": "outside_timer",
                                 "batch_start": "submission", "schedule": schedule(seal_pairs)}
     for name, workload in LOSERS.items():
         yield name, {"profile": "P1D", "trials": 1, "schedule": schedule(2), **workload}
@@ -249,10 +251,13 @@ def decide(analysis, correct, unusable, ineligible, seal_pairs):
     if decision == "stop":
         result["status"] = "mismatch"
     elif decision:
-        chosen = metrics["key" if decision == "switch_to_key_ledger" else "log"]
-        gates = {name: upper(chosen[name], limit) for name, limit in
-                 (("seal_p95_ns", 2_000_000_000), ("seal_previous", 1.05), ("batch_r2", 1.05),
-                  ("batch_previous", 1.03), ("batch_release", 1.05))}
+        chosen = "key" if decision == "switch_to_key_ledger" else "log"
+        gates = {}
+        for name, limit in (("seal_p95_ns", 2_000_000_000), ("seal_previous", 1.05), ("batch_r2", 1.05),
+                            ("batch_previous", 1.03), ("batch_release", 1.05)):
+            interval = metrics[chosen].get(name)
+            seal_incomplete = name in ("seal_p95_ns", "seal_previous") and chosen in unusable
+            gates[name] = "inconclusive" if interval is None or seal_incomplete else upper(interval, limit)
         result.update(selected_gates=gates, status="mismatch" if "mismatch" in gates.values() else
                       "inconclusive" if "inconclusive" in gates.values() else "match")
     return result
@@ -274,10 +279,18 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
                 if leg["attempt"] in seen:
                     raise ValueError("trial reused across phases")
                 seen.add(leg["attempt"])
-                if name not in LOSERS and leg["outcome"] != "verified":
-                    unusable.add(leg["mode"])
+                if name in LOSERS:
+                    continue
+                mode = leg["mode"]
+                if leg["outcome"] != "verified":
+                    unusable.add(mode)
                     if leg["outcome"] == "wrong" or name == "P1":
-                        ineligible.add(leg["mode"])
+                        ineligible.add(mode)
+                elif "seal_end" in spec and mode != "off":
+                    if (seal_ns := leg.get("seal_ns")) is None:
+                        unusable.add(mode)
+                    else:
+                        number(seal_ns, 0)
         if "off" in unusable:
             raise Stop("inconclusive", "the matched capture-off comparison is incomplete")
         analysis = stage(driver, directory, common, "analysis",

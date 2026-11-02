@@ -50,6 +50,10 @@ class Driver:
                  "committed": 100000}
                 for pair, order in enumerate(sent["schedule"], 1) for mode in order
             ]
+            if name in ("P1D-1", "P1D-8"):
+                for leg in result["legs"]:
+                    if leg["mode"] != "off":
+                        leg["seal_ns"] = 1_000_000_000
         if name == "analysis":
             result["bounds"] = analysis()
         code = self.vary(sent, result, directory) if self.vary else None
@@ -83,7 +87,31 @@ class Runner(unittest.TestCase):
         self.assertEqual(driver.requests[1]["offered_rate"], 700)
         self.assertEqual(driver.requests[1]["warmup_seconds"], 60)
         self.assertEqual([r["trials"] for r in driver.requests[2:4]], [1, 8])
+        for request in driver.requests[2:4]:
+            self.assertEqual(request["seal_start"], "seal_request")
+            self.assertEqual(request["seal_end"], "durable_report_fsynced")
+            self.assertEqual(request["seal_form"], "local")
+            self.assertEqual(request["oracle_verification"], "outside_timer")
         self.assertEqual(set(driver.requests[-2]["inputs"]), set(report) - {"analysis", "cleanup"})
+
+    def test_missing_or_censored_seal_cannot_pass_for_the_selected_method(self):
+        for stage, mode, censored, decision, status in (
+                ("P1D-1", "key", True, "switch_to_key_ledger", "inconclusive"),
+                ("P1D-8", "log", False, "switch_to_key_ledger", "match"),
+                ("P1D-8", "key", False, "switch_to_key_ledger", "inconclusive"),
+                ("P1D-8", "summary", False, "continue_without_claim", "match")):
+            with self.subTest(stage=stage, mode=mode, censored=censored):
+                def vary(sent, result, _directory):
+                    if sent["stage"] == stage:
+                        leg = next(leg for leg in result["legs"] if leg["mode"] == mode)
+                        leg.pop("seal_ns")
+                        if censored:
+                            leg.update(outcome="censored", deadline_ns=10_000_000_000)
+
+                result, _ = self.measure(Driver(vary))
+                self.assertEqual((result["provisional_decision"], result["status"]), (decision, status))
+                for gate in ("seal_p95_ns", "seal_previous"):
+                    self.assertEqual(result["selected_gates"][gate], status)
 
     def test_pending_stage_does_not_become_a_pass(self):
         def vary(sent, result, _directory):
@@ -156,6 +184,11 @@ class Runner(unittest.TestCase):
         evidence["methods"]["log"]["batch_previous"] = [1.01, 1.04]
         result = decide(evidence, correct, set(), set(), 400)
         self.assertEqual(result["selected_gates"]["batch_previous"], "inconclusive")
+        self.assertEqual(result["status"], "inconclusive")
+        evidence = analysis()
+        del evidence["methods"]["log"]["seal_p95_ns"]
+        result = decide(evidence, correct, set(), set(), 400)
+        self.assertEqual(result["selected_gates"]["seal_p95_ns"], "inconclusive")
         self.assertEqual(result["status"], "inconclusive")
 
     def test_missing_driver_is_recorded_as_inconclusive_without_host_calls(self):
