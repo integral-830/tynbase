@@ -1,0 +1,192 @@
+"""Exercise the S006 evidence protocol with fake commands and no PostgreSQL."""
+
+import json
+import io
+import subprocess
+import tempfile
+from contextlib import redirect_stdout
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from accept_s006 import (CHECKS, FORMAT, MODES, RIVALS, ROOT, decide, effect, main,
+                         measure, schedule, selection, sha, verdicts)
+
+
+def analysis():
+    def fixed(number):
+        return [number, number]
+
+    method = {key: fixed(1) for key in ("p99_off", "p99_previous", "mean_off", "mean_previous",
+                                      "cpu_off", "cpu_previous", "seal_previous", "batch_r2",
+                                      "batch_previous", "batch_release")}
+    method["seal_p95_ns"] = fixed(1_000_000_000)
+    return {"methods": dict.fromkeys(("log", "key"), method),
+            "effects": {name: {"ledger_increase": fixed(0.05), "median_contrast_ns": fixed(0),
+                               "cpu_contrast_ns_per_row": fixed(0), "seal_ratio": fixed(0.7)}
+                        for name in RIVALS}}
+
+
+class Driver:
+    def __init__(self, vary=None):
+        self.requests = []
+        self.vary = vary
+
+    def __call__(self, _driver, request, receipt, _timeout, directory):
+        sent = json.loads(request.read_text())
+        name = sent["stage"]
+        self.requests.append(sent)
+        result = {"format": FORMAT, "request_sha256": sha(request), "status": "recorded",
+                  "cleanup": "complete"}
+        if name != "cleanup":
+            raw = directory / "raw.json"
+            raw.write_text("{}\n")
+            result["artifacts"] = {raw.name: sha(raw)}
+        if name == "calibration":
+            result["maximum_commits_per_second"] = 1000
+        if "schedule" in sent:
+            result["legs"] = [
+                {"pair": pair, "mode": mode, "attempt": f"{name}-{pair}-{mode}", "outcome": "verified",
+                 "committed": 100000}
+                for pair, order in enumerate(sent["schedule"], 1) for mode in order
+            ]
+        if name == "analysis":
+            result["bounds"] = analysis()
+        code = self.vary(sent, result, directory) if self.vary else None
+        receipt.write_text(json.dumps(result))
+        return 0 if code is None else code
+
+
+class Runner(unittest.TestCase):
+    def measure(self, driver):
+        with tempfile.TemporaryDirectory() as tmp, patch("accept_s006.LOAD_PAIRS", 2):
+            report = {}
+            result = measure("test-only", Path(tmp), {"sha": "a" * 40}, dict.fromkeys(MODES[1:], True),
+                             2, 3, report, run=driver)
+            return result, report
+
+    def test_schedule_is_balanced_and_repeatable(self):
+        planned = schedule(4)
+        self.assertEqual(planned, schedule(4))
+        for before, after in zip(planned[::2], planned[1::2], strict=True):
+            self.assertEqual(set(before), set(MODES))
+            self.assertEqual(before, after[::-1])
+
+    def test_measurements_cover_all_modes_and_keep_the_attempt_identity(self):
+        driver = Driver()
+        result, report = self.measure(driver)
+        self.assertEqual((result["status"], result["provisional_decision"]), ("match", "continue_with_claim"))
+        self.assertEqual(
+            [r["stage"] for r in driver.requests],
+            ["calibration", "P1", "P1D-1", "P1D-8", "wide_rows", "hot_key", "unrelated_writes", "analysis", "cleanup"],
+        )
+        self.assertEqual(driver.requests[1]["offered_rate"], 700)
+        self.assertEqual(driver.requests[1]["warmup_seconds"], 60)
+        self.assertEqual([r["trials"] for r in driver.requests[2:4]], [1, 8])
+        self.assertEqual(set(driver.requests[-2]["inputs"]), set(report) - {"analysis", "cleanup"})
+
+    def test_pending_stage_does_not_become_a_pass(self):
+        def vary(sent, result, _directory):
+            if sent["stage"] == "P1":
+                result["status"] = "pending"
+        driver = Driver(vary)
+        observed, report = self.measure(driver)
+        self.assertEqual((observed["status"], report["P1"]["status"]), ("inconclusive", "pending"))
+        self.assertIsNone(observed["provisional_decision"])
+        self.assertEqual([r["stage"] for r in driver.requests], ["calibration", "P1", "cleanup"])
+
+    def test_missing_leg_and_digest_mismatch_keep_evidence_unfinished(self):
+        def vary(sent, result, directory):
+            if sent["stage"] == "P1":
+                result["legs"].pop()
+            if sent["stage"] == "cleanup":
+                # The cleanup action still runs when the measurement has already failed.
+                self.assertTrue(directory.is_dir())
+        result, report = self.measure(Driver(vary))
+        self.assertEqual((result["status"], report["cleanup"]["status"]), ("unfinished", "recorded"))
+        self.assertEqual(report["P1"]["status"], "unfinished")
+        self.assertNotIn("P1D-1", report)
+
+        def change_raw(sent, _result, directory):
+            if sent["stage"] == "calibration":
+                (directory / "raw.json").write_text("changed")
+        result, report = self.measure(Driver(change_raw))
+        self.assertEqual((result["status"], report["cleanup"]["status"]), ("unfinished", "recorded"))
+        self.assertNotIn("P1", report)
+
+    def test_failed_cleanup_withholds_the_decision(self):
+        def vary(sent, result, _directory):
+            if sent["stage"] == "cleanup":
+                result["cleanup"] = "unconfirmed"
+        result, report = self.measure(Driver(vary))
+        self.assertEqual(result["status"], "unfinished")
+        self.assertIsNone(result["provisional_decision"])
+        self.assertEqual(report["cleanup"]["status"], "unfinished")
+
+    def test_driver_timeout_still_requests_cleanup(self):
+        def vary(sent, _result, _directory):
+            if sent["stage"] == "calibration":
+                raise subprocess.TimeoutExpired("driver", 3)
+        driver = Driver(vary)
+        result, _ = self.measure(driver)
+        self.assertEqual(result["status"], "unfinished")
+        self.assertEqual([r["stage"] for r in driver.requests], ["calibration", "cleanup"])
+
+    def test_invalid_speed_has_no_effect_and_weak_denominator_can_use_seal(self):
+        self.assertEqual(effect({}, False, True), "missed")
+        self.assertEqual(effect({"ledger_increase": [-0.02, 0], "seal_ratio": [0.4, 0.5]}, True, True), "met")
+        evidence = {"ledger_increase": [0, 0.02], "seal_ratio": [0.45, 0.55]}
+        self.assertEqual(effect(evidence, True, False), "pending")
+        self.assertEqual(effect(evidence, True, True), "missed")
+
+    def test_all_provisional_selection_rules(self):
+        all_met = dict.fromkeys(RIVALS, "met")
+        self.assertEqual(selection(True, True, all_met), "continue_with_claim")
+        self.assertEqual(selection(True, True, {**all_met, "key": "missed"}), "switch_to_key_ledger")
+        self.assertEqual(selection(False, True, all_met), "switch_to_key_ledger")
+        self.assertEqual(selection(True, False, {**all_met, "key": "missed"}), "continue_without_claim")
+        self.assertEqual(selection(True, True, {**all_met, "summary": "missed"}), "continue_without_claim")
+        self.assertEqual(selection(False, False, all_met), "stop")
+        self.assertIsNone(selection(True, True, {**all_met, "key": "pending"}))
+
+    def test_unresolved_eligibility_and_absolute_gate_do_not_pass(self):
+        evidence = analysis()
+        correct = dict.fromkeys(MODES[1:], True)
+        self.assertEqual(decide(evidence, {**correct, "log": None}, set(), set(), 400)["status"], "inconclusive")
+        evidence["methods"]["log"]["batch_previous"] = [1.01, 1.04]
+        result = decide(evidence, correct, set(), set(), 400)
+        self.assertEqual(result["selected_gates"]["batch_previous"], "inconclusive")
+        self.assertEqual(result["status"], "inconclusive")
+
+    def test_missing_driver_is_recorded_as_inconclusive_without_host_calls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            facts = root / "host.txt"
+            facts.write_text("H1 host facts\n")
+            with (patch("accept_s006.ROOT", root), patch("accept_s006.clean_head", return_value="a" * 40),
+                  patch("accept_s006.signal.signal"), patch("accept_s006.Remote") as ssh,
+                  redirect_stdout(io.StringIO())):
+                self.assertEqual(main(["--host", "H1", "--host-facts", str(facts)]), 3)
+            ssh.assert_not_called()
+            report, = (root / "bench/results/S006").glob("*/run.json")
+            self.assertEqual(json.loads(report.read_text())["status"], "inconclusive")
+
+    def test_ancillary_oracle_observations_do_not_turn_into_passes(self):
+        case_root = ROOT / "tests/cases/S006/expected.json"
+        cases = json.loads(case_root.read_text())["required_k_cases"]
+        expected = {name: json.loads((ROOT / "fixtures/kcases" / f"{name.lower()}.json").read_text())
+                    ["runs"][0]["verdict"] for name in cases}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "oracle.json"
+            raw = path.with_name("raw.json")
+            raw.write_text("{}")
+            methods = {mode: {"k_verdicts": dict(expected), "negative_verdicts":
+                              {"N17": "UNKNOWN", "N21": "FAIL", "N22": "FAIL", "N23": "FAIL"}}
+                       for mode in MODES[1:]}
+            checks = dict.fromkeys(CHECKS, "match")
+            checks.update(undo="not_run", ledger_protections="mismatch", R6="recorded")
+            path.write_text(json.dumps({"sha": "a" * 40, "host_facts_sha256": "b" * 64,
+                                        "artifacts": {raw.name: sha(raw)}, "checks": checks, "methods": methods}))
+            correct, pending, failed = verdicts(path, "a" * 40, "b" * 64)
+            self.assertTrue(all(correct.values()))
+            self.assertEqual((pending, failed), (["undo"], ["ledger_protections"]))
