@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Coordinate S006 on a supplied H1 pair.
+"""Coordinate S006 on a supplied H1-S or H1 pair.
 
 The load-host driver is invoked as PATH --request request.json --receipt receipt.json.
 It must provision fresh isolated trials, exercise the supplied schedule, and close
@@ -27,7 +27,7 @@ import tomllib
 import uuid
 from pathlib import Path
 
-from accept import EXIT, REDUCED_MARK, REHEARSAL_MARK, ROOT, Stop
+from accept import EXIT, REDUCED_MARK, REHEARSAL_MARK, ROOT, SMALL, Stop
 from accept_s002 import clean_head, measured_versions, stop_group
 from accept_s003 import Remote, checked, write
 
@@ -233,7 +233,7 @@ def selection(log, key, effects):
     return "continue_without_claim"
 
 
-def decide(analysis, correct, unusable, ineligible, seal_pairs):
+def decide(analysis, correct, unusable, ineligible, seal_pairs, host="H1"):
     metrics = analysis["methods"]
     eligible = {}
     for method in ("log", "key"):
@@ -258,6 +258,9 @@ def decide(analysis, correct, unusable, ineligible, seal_pairs):
             interval = metrics[chosen].get(name)
             seal_incomplete = name in ("seal_p95_ns", "seal_previous") and chosen in unusable
             gates[name] = "inconclusive" if interval is None or seal_incomplete else upper(interval, limit)
+        # A fixed limit missed on the small host decides nothing; ratios on one host stay final.
+        if host == SMALL and gates["seal_p95_ns"] == "mismatch":
+            gates["seal_p95_ns"] = "inconclusive"
         result.update(selected_gates=gates, status="mismatch" if "mismatch" in gates.values() else
                       "inconclusive" if "inconclusive" in gates.values() else "match")
     return result
@@ -300,7 +303,7 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
                           "effect_units": "paired original units", "separate_concurrency_bounds": True,
                           "no_speed_evidence": sorted(unusable)},
                          timeout, report, run)
-        result = decide(analysis["bounds"], correct, unusable, ineligible, seal_pairs)
+        result = decide(analysis["bounds"], correct, unusable, ineligible, seal_pairs, common.get("host", "H1"))
     except Stop as error:
         result.update(status=error.status, reason=str(error))
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError,
@@ -328,19 +331,19 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
     return result
 
 
-def measured_host(remote, pg_bin):
+def measured_host(remote, pg_bin, host="H1"):
     # Remote.helper runs accept_s003.py, which has no _host mode.
     return json.loads(checked(*remote.command("target/pins/python/bin/python3", "-B", "ci/accept_s006.py",
-                                              "_host", pg_bin), timeout=30))
+                                              "_host", pg_bin, host), timeout=30))
 
 
 def main(args):
     if args[:1] == ["_host"]:
         boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        print(json.dumps({"boot": boot, "sha": clean_head(), "versions": measured_versions(args[1], "H1")}))
+        print(json.dumps({"boot": boot, "sha": clean_head(), "versions": measured_versions(args[1], args[2])}))
         return 0
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--host", choices=["H1"], required=True)
+    parser.add_argument("--host", choices=[SMALL, "H1"], required=True)
     parser.add_argument("--host-facts", type=Path, required=True)
     parser.add_argument("--measured", help="SSH alias of the measured host")
     parser.add_argument("--remote-root", help="absolute clean checkout on the measured host")
@@ -351,11 +354,11 @@ def main(args):
     options = parser.parse_args(args)
     try:
         facts = options.host_facts.read_text()
-        if not facts.strip() or REHEARSAL_MARK in facts or REDUCED_MARK in facts:
-            raise ValueError("host facts must describe H1")
+        if not facts.strip() or REHEARSAL_MARK in facts or (REDUCED_MARK in facts) != (options.host == SMALL):
+            raise ValueError("host facts must describe the claimed host")
         head = clean_head()
     except (OSError, ValueError, RuntimeError):
-        print("S006: invalid H1 facts or checkout", file=sys.stderr)
+        print("S006: invalid host facts or checkout", file=sys.stderr)
         return EXIT["usage"]
     run_id = uuid.uuid4().hex
     folder = ROOT / "bench/results/S006" / run_id
@@ -376,7 +379,7 @@ def main(args):
         if platform.system() != "Linux" or platform.python_version() != pins["python"]["version"]:
             raise Stop("usage", "use pinned Python on a separate Linux load host")
         remote = Remote(options)
-        measured = measured_host(remote, options.pg_bin)
+        measured = measured_host(remote, options.pg_bin, options.host)
         if (measured["sha"] != head or uuid.UUID(measured["boot"]) ==
                 uuid.UUID(Path("/proc/sys/kernel/random/boot_id").read_text().strip())):
             raise Stop("usage", "load and measured hosts must run the same revision on separate boots")
@@ -396,7 +399,7 @@ def main(args):
             result.update(status="inconclusive", reason="independent S006 checks remain pending")
         if (clean_head() != head or sha(driver) != common["driver_sha256"]
                 or sha(oracle) != common["oracle_sha256"]
-                or measured_host(remote, options.pg_bin) != measured):
+                or measured_host(remote, options.pg_bin, options.host) != measured):
             raise Stop("mismatch", "the measured host, revision, driver or oracle evidence changed")
     except Stop as error:
         result = {"status": error.status, "reason": str(error), "provisional_decision": None}

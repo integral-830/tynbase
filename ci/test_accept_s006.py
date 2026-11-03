@@ -4,12 +4,13 @@ import json
 import io
 import subprocess
 import tempfile
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from accept import EXIT
 from accept_s003 import Remote
 from accept_s006 import (measured_host, CHECKS, FORMAT, MODES, RIVALS, ROOT, decide, effect, main,
                          measure, schedule, selection, sha, verdicts)
@@ -75,7 +76,7 @@ class Runner(unittest.TestCase):
         remote = Remote(SimpleNamespace(measured="m", remote_root="/r"))
         with patch("accept_s006.checked", return_value='{"boot": "b"}') as sent:
             self.assertEqual(measured_host(remote, "/pg"), {"boot": "b"})
-        self.assertIn("ci/accept_s006.py _host /pg", sent.call_args.args[-1])
+        self.assertIn("ci/accept_s006.py _host /pg H1", sent.call_args.args[-1])
 
     def test_schedule_is_balanced_and_repeatable(self):
         planned = schedule(4)
@@ -198,6 +199,23 @@ class Runner(unittest.TestCase):
         result = decide(evidence, correct, set(), set(), 400)
         self.assertEqual(result["selected_gates"]["seal_p95_ns"], "inconclusive")
         self.assertEqual(result["status"], "inconclusive")
+
+    def test_small_host_miss_of_the_fixed_limit_is_inconclusive(self):
+        evidence = analysis()
+        evidence["methods"]["log"]["seal_p95_ns"] = [3_000_000_000, 3_100_000_000]
+        correct = dict.fromkeys(MODES[1:], True)
+        self.assertEqual(decide(evidence, correct, set(), set(), 400)["status"], "mismatch")
+        result = decide(evidence, correct, set(), set(), 400, "H1-S")
+        self.assertEqual(result["selected_gates"]["seal_p95_ns"], "inconclusive")
+        self.assertEqual(result["status"], "inconclusive")
+
+    def test_host_facts_must_match_the_claimed_host(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            facts = Path(tmp) / "host.txt"
+            for host, text in (("H1-S", "full host\n"), ("H1", "tyn-reduced\n")):
+                facts.write_text(text)
+                with redirect_stderr(io.StringIO()):
+                    self.assertEqual(main(["--host", host, "--host-facts", str(facts)]), EXIT["usage"])
 
     def test_missing_driver_is_recorded_as_inconclusive_without_host_calls(self):
         with tempfile.TemporaryDirectory() as tmp:
