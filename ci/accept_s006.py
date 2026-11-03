@@ -29,7 +29,7 @@ from pathlib import Path
 
 from accept import EXIT, REDUCED_MARK, REHEARSAL_MARK, ROOT, Stop
 from accept_s002 import clean_head, measured_versions, stop_group
-from accept_s003 import Remote, write
+from accept_s003 import Remote, checked, write
 
 MODES = ("off", "log", "key", "append", "summary")
 RIVALS = MODES[2:]
@@ -328,6 +328,12 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
     return result
 
 
+def measured_host(remote, pg_bin):
+    # Remote.helper runs accept_s003.py, which has no _host mode.
+    return json.loads(checked(*remote.command("target/pins/python/bin/python3", "-B", "ci/accept_s006.py",
+                                              "_host", pg_bin), timeout=30))
+
+
 def main(args):
     if args[:1] == ["_host"]:
         boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
@@ -370,7 +376,7 @@ def main(args):
         if platform.system() != "Linux" or platform.python_version() != pins["python"]["version"]:
             raise Stop("usage", "use pinned Python on a separate Linux load host")
         remote = Remote(options)
-        measured = json.loads(remote.helper("_host", options.pg_bin, timeout=30))
+        measured = measured_host(remote, options.pg_bin)
         if (measured["sha"] != head or uuid.UUID(measured["boot"]) ==
                 uuid.UUID(Path("/proc/sys/kernel/random/boot_id").read_text().strip())):
             raise Stop("usage", "load and measured hosts must run the same revision on separate boots")
@@ -390,7 +396,7 @@ def main(args):
             result.update(status="inconclusive", reason="independent S006 checks remain pending")
         if (clean_head() != head or sha(driver) != common["driver_sha256"]
                 or sha(oracle) != common["oracle_sha256"]
-                or json.loads(remote.helper("_host", options.pg_bin, timeout=30)) != measured):
+                or measured_host(remote, options.pg_bin) != measured):
             raise Stop("mismatch", "the measured host, revision, driver or oracle evidence changed")
     except Stop as error:
         result = {"status": error.status, "reason": str(error), "provisional_decision": None}

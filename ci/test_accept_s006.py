@@ -7,9 +7,11 @@ import tempfile
 from contextlib import redirect_stdout
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from accept_s006 import (CHECKS, FORMAT, MODES, RIVALS, ROOT, decide, effect, main,
+from accept_s003 import Remote
+from accept_s006 import (measured_host, CHECKS, FORMAT, MODES, RIVALS, ROOT, decide, effect, main,
                          measure, schedule, selection, sha, verdicts)
 
 
@@ -68,6 +70,12 @@ class Runner(unittest.TestCase):
             result = measure("test-only", Path(tmp), {"sha": "a" * 40}, dict.fromkeys(MODES[1:], True),
                              2, 3, report, run=driver)
             return result, report
+
+    def test_measured_host_is_asked_through_this_runner(self):
+        remote = Remote(SimpleNamespace(measured="m", remote_root="/r"))
+        with patch("accept_s006.checked", return_value='{"boot": "b"}') as sent:
+            self.assertEqual(measured_host(remote, "/pg"), {"boot": "b"})
+        self.assertIn("ci/accept_s006.py _host /pg", sent.call_args.args[-1])
 
     def test_schedule_is_balanced_and_repeatable(self):
         planned = schedule(4)
