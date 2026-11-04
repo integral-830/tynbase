@@ -3,7 +3,7 @@
 
   receipts.py drive METHOD SCENARIO DIR --db DB --host-facts FILE
       [--ledger schema.table] [--function schema.name]
-      [--command 'CMD {out} {attempt}' --kill-after SECONDS]
+      [--command 'CMD {out} {attempt} {ack}' --ack-timeout SECONDS]
       [--build PREVIOUS_SHA]                                  METHOD undo only
   receipts.py build DIR --host-facts FILE [--references FILE]   writes DIR/oracle.json
 
@@ -30,22 +30,27 @@ N23, G09 large_key and G10 their setup.sql, all loaded before the seed is set up
 itself takes the writer's INSERT, UPDATE and DELETE off the N21 child table in the trial.
 
 Committed-write witness: the xmin of every orders row before and after. A key that is
-inserted and deleted again (K05, K11) leaves no row, so for those cases drive installs
-fixtures/orders/audit.sql in the trial, after the seed and capture are set up: its schema
-is never granted to the writer or published. A method that answers UNKNOWN there may be
-reacting to the audit itself, so that stays pending.
+inserted and deleted again (K05, K11) leaves no row. For those, also drive a twin clone as
+`drive METHOD K05-witness`: there, and never in the clone the method answers for, the
+oracle installs fixtures/orders/audit.sql. The case counts only if the twin's audit names
+the written keys and both clones show the same rewritten rows and insert, update and
+delete counts.
 
 prior_gates and undo need --references, a file the operator designates outside DIR:
-{"previous_sha": "...", "choice": "log"|"key", "receipts": {NAME: sha256}}. Each receipt is
-DIR/gates/NAME/receipt.json (candidate) or DIR/undo/NAME/receipt.json (previous build):
-{"sha", "host_facts_sha256", "status", "artifacts": {file: sha256}}, and one artifact must
-have the designated digest. gates: G04, BM-01.c, BM-02.a, BM-04.a. undo: rollback (also
-"remaining": [] for what the rollback left behind), fixture, C0, BM-01.c, BM-02.a,
-BM-04.a, and for choice key also key-seed (candidate sha). Previous-build K01 and K02 are
-`drive undo K01 --build PREVIOUS_SHA`.
+{"previous_sha": "...", "choice": "log"|"key", "receipts": {NAME: sha256}}. NAME's receipt
+is DIR/gates/NAME/receipt.json (candidate) or DIR/undo/NAME/receipt.json (previous build),
+its sha256 is the designated one, and it says itself {"gate": NAME, "sha",
+"host_facts_sha256", "attempt", "status", "artifacts": {raw file: sha256}}. gates: G04,
+BM-01.c, BM-02.a, BM-04.a. undo: rollback (also "remaining": [] for what the rollback left
+behind), fixture, C0, BM-01.c, BM-02.a, BM-04.a, and for choice key also key-seed
+(candidate sha). Previous-build K01 and K02 are `drive undo K01 --build PREVIOUS_SHA`.
+The K verdicts of the chosen method are judged; accept_s006 ignores both checks when the
+measured decision is another choice.
 
 G10 log report also holds "events": [[key, value], ...], the captured after-images.
-A kill-K01 report must exist: recovered facts, or verdict UNKNOWN for incomplete.
+kill-K01: the command writes {ack} = {"attempt", "commit_lsn"} once it holds this attempt's
+commit, and waits or works on before it writes {out}. It is killed there and run once more.
+A report must then exist: recovered facts, or verdict UNKNOWN for incomplete.
 
 Scenarios: K01..K14, K19, N17, N21-cascade, N21-double_set_null, N22, N23,
 G09-large_key, G09-role_parity, G10, P-replica, P-uncovered, P-ledger, P-function,
@@ -88,7 +93,9 @@ SCRIPTS = {
     "G09-large_key": (GCASES / "G09/large-key-write.sql", ("public.g09_large_key",)),
 }
 TRIGGERS = """SELECT coalesce(json_agg(json_build_array(tgname, tgenabled, xmin::text, pg_get_triggerdef(oid))
-    ORDER BY tgname), '[]') FROM pg_trigger WHERE tgrelid = 'public.orders'::regclass AND NOT tgisinternal AND tgname <> 'tyn_audit';"""
+    ORDER BY tgname), '[]') FROM pg_trigger WHERE tgrelid = 'public.orders'::regclass AND NOT tgisinternal;"""
+WRITES = """SELECT json_build_array(n_tup_ins, n_tup_upd, n_tup_del) FROM pg_stat_user_tables
+    WHERE relid = 'public.orders'::regclass;"""
 XMINS = "SELECT coalesce(json_object_agg(id, xmin::text), '{}') FROM public.orders;"
 # pg_control_system gives the unsigned identifier as a signed bigint.
 IDENTITY = """SELECT json_build_object(
@@ -132,17 +139,15 @@ def attempt_sql(db, sql):
     return found[1]
 
 
-def drive_k(db, name, out):
+def drive_k(db, name, out, audited=False):
     case = check.load(name.lower())
     run = case["runs"][0]
     script = check.CASE_DIR / run["script"]
     attempt = secrets.token_hex(16)
-    before = json.loads(check.psql(XMINS, db))
-    alive = {key for key, (_, new) in run["changes"].items() if new != "absent"}
-    audited = bool(set(run["script_writes"]) - set(before) - alive)
     if audited:
         check.psql(None, db, file=check.ORDERS / "audit.sql")
-        before = json.loads(check.psql(XMINS, db))
+    before = json.loads(check.psql(XMINS, db))
+    counted = json.loads(check.psql(WRITES, db))
     (out / "before.export").write_text(check.export(db, attempt))
     processes = []
     try:
@@ -157,6 +162,7 @@ def drive_k(db, name, out):
     return {"attempt": attempt, "script_sha256": sha(script), "writer": check.WRITER,
             "rewritten": sorted((key for key in before.keys() | after.keys() if before.get(key) != after.get(key)),
                                 key=int),
+            "writes": [new - old for old, new in zip(counted, json.loads(check.psql(WRITES, db)))],
             "audit": json.loads(check.psql(check.EVIDENCE, db)) if audited else None}
 
 
@@ -230,29 +236,47 @@ def group_gone(pid):
     return False
 
 
-def drive_kill(db, out, command, kill_after, attempt):
-    """Kill the method after the commit and before its report, then let it recover once."""
-    report = out / "report.json"
-    words = [word.replace("{out}", str(report)).replace("{attempt}", attempt) for word in shlex.split(command)]
-    checkpoint = check.psql("SELECT pg_current_wal_lsn();", db).strip()
-    first = subprocess.Popen(words, start_new_session=True)
-    time.sleep(kill_after)
-    mid = first.poll() is None and not report.exists()
+def lsn(text):
+    high, low = text.split("/")
+    return int(high, 16) << 32 | int(low, 16)
+
+
+def end_group(process):
     with contextlib.suppress(ProcessLookupError):
-        os.killpg(first.pid, signal.SIGKILL)
-    first.wait()
-    recovery = subprocess.Popen(words, start_new_session=True)
+        os.killpg(process.pid, signal.SIGKILL)
+    process.wait()
+
+
+def drive_kill(db, out, command, wait, attempt, window):
+    """Kill the method once it holds the commit and before its report, then let it recover once."""
+    report, ack = out / "report.json", out / "ack.json"
+    words = [word.replace("{out}", str(report)).replace("{attempt}", attempt).replace("{ack}", str(ack))
+             for word in shlex.split(command)]
+    started = []
     try:
-        code = recovery.wait(timeout=600)
+        started.append(subprocess.Popen(words, start_new_session=True))
+        deadline, held = time.monotonic() + wait, None
+        while held is None and started[0].poll() is None and time.monotonic() < deadline:
+            seen = load(ack)
+            if seen and seen.get("attempt") == attempt:
+                # The commit of this attempt lies between the positions around the oracle's own script.
+                if lsn(window[0]) < lsn(seen["commit_lsn"]) <= lsn(window[1]):
+                    held = seen["commit_lsn"]
+                    break
+            time.sleep(0.05)
+        end_group(started[0])
+        mid = held is not None and started[0].returncode == -signal.SIGKILL and not report.exists()
+        started.append(subprocess.Popen(words, start_new_session=True))
+        code = started[1].wait(timeout=600)
+        gone = all(group_gone(process.pid) for process in started)
     finally:
-        gone = group_gone(first.pid) and group_gone(recovery.pid)
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(recovery.pid, signal.SIGKILL)
+        for process in started:
+            end_group(process)
     left = json.loads(check.psql(
         "SELECT json_build_object('sessions', (SELECT count(*) FROM pg_stat_activity "
         "WHERE datname = current_database() AND backend_type = 'client backend' AND pid <> pg_backend_pid()), "
         "'prepared', (SELECT count(*) FROM pg_prepared_xacts WHERE database = current_database()));", db))
-    return {"commit_checkpoint": checkpoint, "killed_before_result": mid, "recovery_exit": code,
+    return {"commit_checkpoint": held, "killed_before_result": mid, "recovery_exit": code,
             "teardown": {"processes_gone": gone, **left}}
 
 
@@ -274,13 +298,15 @@ def drive(options):
     out.mkdir(parents=True)  # a second try needs a new directory: no attempt overwrites another
     truth = {"format": FORMAT, "sha": head, "host_facts_sha256": host, "method": method, "scenario": name,
              "attempt": secrets.token_hex(16), "live_identity": live, "build": options.build}
-    if name in K_CASES:
-        truth.update(drive_k(db, name, out))
+    if name.removesuffix("-witness") in K_CASES:
+        truth.update(drive_k(db, name.removesuffix("-witness"), out, name.endswith("-witness")))
     elif name == "kill-K01":
-        if not options.command or not options.kill_after:
-            raise check.UsageError("kill-K01 needs --command and --kill-after")
+        if not options.command or not options.ack_timeout:
+            raise check.UsageError("kill-K01 needs --command and --ack-timeout")
+        start = check.psql("SELECT pg_current_wal_lsn();", db).strip()
         truth.update(drive_k(db, "K01", out))
-        truth.update(drive_kill(db, out, options.command, options.kill_after, truth["attempt"]))
+        window = (start, check.psql("SELECT pg_current_wal_lsn();", db).strip())
+        truth.update(drive_kill(db, out, options.command, options.ack_timeout, truth["attempt"], window))
     elif name in SCRIPTS:
         script, tables = SCRIPTS[name]
         if name.startswith("N21"):
@@ -403,17 +429,33 @@ class Run:
             self.notes.append(f"{method}/{name}: the final state is not the state of {case}")
             return None
         # What the database shows as committed, not what the method says it saw.
-        expected, seen = run["script_writes"], truth.get("audit")
-        if set(expected) - {str(key) for table in tables for key in table["rows"]}:
-            witnessed = bool(seen) and seen["counter"] == len(seen["records"]) and {
-                record[0] for record in seen["records"]} == {truth.get("writer")} and check.written_keys(
-                seen["records"]) == expected
+        expected = run["script_writes"]
+        transient = set(expected) - {str(key) for table in tables for key in table["rows"]}
+        if truth.get("audit") is not None:
+            witnessed = False  # the audit changes what a method sees and covers
+        elif transient:
+            witnessed = (truth.get("rewritten") == [key for key in expected if key not in transient]
+                         and self.twin(method, case, truth, run))
         else:
             witnessed = truth.get("rewritten") == expected
         if not witnessed:
             self.notes.append(f"{method}/{name}: no committed-write witness for {case}")
             return None
         return truth
+
+    def twin(self, method, case, truth, run):
+        """The audited sibling clone committed every key, and left the same marks as this one."""
+        name = f"{case}-witness"
+        other = self.truth(method, name)
+        if other is None or any(other.get(field) != truth.get(field)
+                                for field in ("script_sha256", "rewritten", "writes")) or not truth.get("writes"):
+            return False
+        tables = self.states(self.directory / method / name, other["attempt"], "before.export", "after.export")
+        seen = other.get("audit")
+        return bool(tables and check.compare(*tables) == run["changes"] and seen
+                    and seen["counter"] == len(seen["records"])
+                    and {record[0] for record in seen["records"]} == {other.get("writer")}
+                    and check.written_keys(seen["records"]) == run["script_writes"])
 
     def k(self, method, name, case=None):
         case = case or name
@@ -422,9 +464,6 @@ class Run:
         if not report or report.get("verdict") not in VERDICTS:
             return "pending"
         run = check.load(case.lower())["runs"][0]
-        if truth.get("audit") and report["verdict"] == "UNKNOWN" != run["verdict"]:
-            self.notes.append(f"{method}/{name}: UNKNOWN with the oracle audit installed")
-            return "pending"
         return self.judged(method, name, report, run["verdict"], run["reason"], run["committed_keys"])
 
     def n21_reference(self, sub):
@@ -582,25 +621,24 @@ class Run:
         return combined(outcomes)
 
     def receipt(self, folder, name, revision, references):
-        """An exact-revision receipt whose files are intact and include the designated reference."""
+        """The designated receipt of exactly this gate and revision, judged by its own status."""
         path = self.directory / folder / name / "receipt.json"
         value = load(path)
-        wanted = references.get("receipts", {}).get(name)
-        if not (value and wanted and (value.get("sha"), value.get("host_facts_sha256")) == (revision, self.host)):
+        if not (value and sha(path) == references.get("receipts", {}).get(name)
+                and (value.get("gate"), value.get("sha"), value.get("host_facts_sha256")) == (name, revision, self.host)
+                and isinstance(value.get("attempt"), str) and value["attempt"]):
             return "pending"
         try:
             artifacts(path.parent, value.get("artifacts"))
         except (OSError, ValueError, TypeError):
             return "pending"
-        if wanted not in value["artifacts"].values() or value.get("status") not in ("match", "mismatch"):
-            return "pending"
-        return value["status"]
+        return value["status"] if value.get("status") in ("match", "mismatch") else "pending"
 
-    def prior_gates(self, log_cases, references):
-        if not references:
+    def prior_gates(self, methods, references):
+        if not references or references.get("choice") not in ("log", "key"):
             return "pending"
         outcomes = [self.receipt("gates", name, self.head, references) for name in PRIOR]
-        for case, got in log_cases.items():
+        for case, got in methods[references["choice"]]["k_verdicts"].items():
             expected = check.load(case.lower())["runs"][0]["verdict"]
             outcomes.append("pending" if got == "pending" else "match" if got == expected else "mismatch")
         return combined(outcomes)
@@ -680,7 +718,7 @@ def grade(directory, head, host, references=None):
 
     checks = dict.fromkeys(CHECKS, "pending")
     checks.update(
-        prior_gates=run.prior_gates(methods["log"]["k_verdicts"], references),
+        prior_gates=run.prior_gates(methods, references),
         undo=run.undo(methods["key"], references),
         N17=judged("UNKNOWN", key["N17"]), N22=judged("FAIL", key["N22"]),
         N21=judged("FAIL", log["N21"], key["N21"], fails=[log["N21"]]),
@@ -690,7 +728,8 @@ def grade(directory, head, host, references=None):
     artifacts = {path.relative_to(directory).as_posix(): sha(path)
                  for path in sorted(directory.rglob("*")) if path.is_file() and path.name != "oracle.json"}
     return {"format": "tyn-s006-oracle/1", "sha": head, "host_facts_sha256": host, "artifacts": artifacts,
-            "checks": checks, "methods": methods, "notes": run.notes}
+            "checks": checks, "methods": methods, "notes": run.notes,
+            "choice": (references or {}).get("choice")}
 
 
 def main(arguments):
@@ -704,7 +743,7 @@ def main(arguments):
     one.add_argument("--ledger")
     one.add_argument("--function")
     one.add_argument("--command")
-    one.add_argument("--kill-after", type=float)
+    one.add_argument("--ack-timeout", type=float)
     one.add_argument("--build")
     one.add_argument("--writer", default="tyn_agent")
     whole = commands.add_parser("build")

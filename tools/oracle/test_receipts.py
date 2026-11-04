@@ -10,7 +10,7 @@ from unittest import mock
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import check  # noqa: E402
 import receipts  # noqa: E402
-from accept_s006 import verdicts  # noqa: E402  (ci is on the path through receipts)
+from accept_s006 import bind_choice, verdicts  # noqa: E402  (ci is on the path through receipts)
 
 HEAD, HOST = "a" * 40, "b" * 64
 SERVER = {"system_identifier": 1, "database": "d", "data_directory": "/clone/a", "server_start_us": 2}
@@ -32,6 +32,8 @@ def export(statuses, attempt, pads={}):
 
 
 def write_k(root, method, case, **report):
+    case_suffix = "-witness" if case.endswith("-witness") else ""
+    case = case.removesuffix("-witness")
     run = check.load(case.lower())["runs"][0]
     before, after = {}, {}
     for key, pair in run["changes"].items():
@@ -41,6 +43,7 @@ def write_k(root, method, case, **report):
     for key in run["script_writes"]:
         if key != "10" and key not in run["changes"]:
             before[key] = after[key] = 0  # written back to what it was
+    case += case_suffix
     out = root / method / case
     out.mkdir(parents=True)
     attempt = f"{method}-{case}"
@@ -52,10 +55,11 @@ def write_k(root, method, case, **report):
     provision(root, f"{method}/{case}")
     records = [["tyn_agent", int(key), int(key)] for key in run["script_writes"]]
     transient = set(run["script_writes"]) - set(before) - set(after)
-    audit = {"counter": len(records), "records": records} if transient else None
+    audit = {"counter": len(records), "records": records} if case_suffix else None
+    rewritten = [key for key in run["script_writes"] if key not in transient]
     (out / "truth.json").write_text(json.dumps({
         "format": receipts.FORMAT, "sha": HEAD, "host_facts_sha256": HOST, "method": method, "scenario": case,
-        "live_identity": SERVER, "writer": "tyn_agent", "rewritten": run["script_writes"], "audit": audit,
+        "live_identity": SERVER, "writer": "tyn_agent", "rewritten": rewritten, "writes": [1, 1, 1], "audit": audit,
         "attempt": attempt, "script_sha256": receipts.sha(check.CASE_DIR / run["script"])}))
     (out / "report.json").write_text(json.dumps({
         "attempt": attempt, "method": method, "scenario": case, "verdict": run["verdict"],
@@ -87,6 +91,8 @@ class Receipts(unittest.TestCase):
         for method in receipts.METHODS:
             for case in receipts.K_CASES:
                 write_k(self.root, method, case)
+            for case in ("K05", "K11"):
+                write_k(self.root, method, f"{case}-witness")
         findings, pending, failed = self.read_by_accept(self.grade())
         # The negative cases were not run, so log and key stay undecided.
         self.assertEqual(findings, {"log": None, "key": None, "append": True, "summary": True})
@@ -98,6 +104,7 @@ class Receipts(unittest.TestCase):
         write_k(self.root, "log", "K03", touched=["7"])
         write_k(self.root, "log", "K04", attempt="other")
         write_k(self.root, "log", "K05")
+        write_k(self.root, "log", "K05-witness")
         (self.root / "log/K05/after.export").write_text(export({"7": 0}, "log-K05"))
         got = self.grade()["methods"]["log"]["k_verdicts"]
         self.assertEqual([got[case] for case in ("K02", "K03", "K04", "K05")],
@@ -146,7 +153,7 @@ class Receipts(unittest.TestCase):
         (self.root / "key/P-ledger/truth.json").write_text(
             (self.root / "key/P-ledger/truth.json").read_text().replace('"42501"', "null"))
         self.assertEqual(self.grade()["checks"]["ledger_protections"], "mismatch")
-        done = {"scenario": "kill-K01", "killed_before_result": True, "commit_checkpoint": "0/1",
+        done = {"scenario": "kill-K01", "killed_before_result": True, "commit_checkpoint": "0/2",
                 "recovery_exit": 0, "teardown": {"processes_gone": True, "sessions": 0, "prepared": 0}}
         for method in receipts.METHODS:
             write_k(self.root, method, "K01")
@@ -165,9 +172,9 @@ class Receipts(unittest.TestCase):
     def test_witness_and_server_identity(self):
         write_k(self.root, "log", "K02")
         write_k(self.root, "log", "K01")
-        write_k(self.root, "log", "K05")
-        write_k(self.root, "log", "K11", verdict="UNKNOWN")
-        self.edit("log/K05/truth.json", audit=None)
+        for case in ("K05", "K11", "K11-witness"):
+            write_k(self.root, "log", case)
+        self.edit("log/K11-witness/truth.json", writes=[0, 0, 0])
         self.edit("log/K02/truth.json", rewritten=["7"])
         # A sibling clone: same identifier and database, another directory.
         self.edit("log/K01/truth.json", live_identity={**SERVER, "data_directory": "/clone/b"})
@@ -190,52 +197,75 @@ class Receipts(unittest.TestCase):
     def test_prior_gates_and_undo(self):
         previous, digest = "c" * 40, hashlib.sha256(b"ref").hexdigest()
 
-        def gate(folder, name, revision):
+        digests = {}
+
+        def gate(folder, name, revision, status="match"):
             out = self.root / folder / name
-            out.mkdir(parents=True)
+            out.mkdir(parents=True, exist_ok=True)
             (out / "ref").write_text("ref")
             (out / "receipt.json").write_text(json.dumps({
-                "sha": revision, "host_facts_sha256": HOST, "status": "match", "remaining": [],
-                "artifacts": {"ref": digest}}))
+                "gate": name, "sha": revision, "host_facts_sha256": HOST, "attempt": name, "status": status,
+                "remaining": [], "artifacts": {"ref": digest}}))
+            digests[name] = receipts.sha(out / "receipt.json")
 
         for case in receipts.K_CASES:
             write_k(self.root, "log", case)
-        for name in receipts.PRIOR:
-            gate("gates", name, HEAD)
+        for case in ("K05", "K11"):
+            write_k(self.root, "log", f"{case}-witness")
         for name in receipts.UNDO:
             gate("undo", name, previous)
+        undo_digests = dict(digests)
+        for name in receipts.PRIOR:
+            gate("gates", name, HEAD)
         for case in ("K01", "K02"):
             write_k(self.root, "undo", case)
             self.edit(f"undo/{case}/truth.json", build=previous)
-        references = {"previous_sha": previous, "choice": "log",
-                      "receipts": dict.fromkeys((*receipts.PRIOR, *receipts.UNDO), digest)}
-        checks = receipts.grade(self.root, HEAD, HOST, references)["checks"]
-        self.assertEqual((checks["prior_gates"], checks["undo"]), ("match", "match"))
-        checks = receipts.grade(self.root, HEAD, HOST, {**references, "choice": "key"})["checks"]
-        self.assertEqual(checks["undo"], "pending")
-        (self.root / "undo/C0/ref").write_text("changed")
-        self.assertEqual(receipts.grade(self.root, HEAD, HOST, references)["checks"]["undo"], "pending")
+        def checked(**changes):
+            # G04 and the budgets have one designated digest for the gate and one for the undo.
+            prior = {name: receipts.sha(self.root / "gates" / name / "receipt.json") for name in receipts.PRIOR}
+            results = []
+            for wanted, check_name in ((prior, "prior_gates"), (undo_digests, "undo")):
+                references = {"previous_sha": previous, "choice": "log", "receipts": wanted, **changes}
+                results.append(receipts.grade(self.root, HEAD, HOST, references)["checks"][check_name])
+            return results
 
-    def test_kill_is_only_counted_before_the_report(self):
-        slow = f"{sys.executable} -c 'import time; time.sleep(1)' {{out}} {{attempt}}"
-        fast = f"{sys.executable} -c pass {{out}} {{attempt}}"
-        left = lambda sql, db: "0/1" if "lsn" in sql else '{"sessions": 0, "prepared": 0}'
+        self.assertEqual(checked(), ["match", "match"])
+        self.assertEqual(checked(choice="key"), ["pending", "pending"])
+        gate("gates", "G04", HEAD, "mismatch")
+        self.assertEqual(checked()[0], "mismatch")
+        (self.root / "undo/C0/ref").write_text("changed")
+        self.assertEqual(checked()[1], "pending")
+
+    def test_kill_needs_the_acknowledged_commit(self):
+        ack = 'import json,sys,time; json.dump(dict(attempt="x", commit_lsn=sys.argv[2]), open(sys.argv[1], "w"))'
+        held = f"{sys.executable} -c '{ack}; time.sleep(1)' {{ack}} 0/2 {{out}} {{attempt}}"
+        stale = held.replace(" 0/2 ", " 0/1 ")
+        left = lambda sql, db: '{"sessions": 0, "prepared": 0}'
         with mock.patch.object(check, "psql", left):
-            got = receipts.drive_kill(None, self.root, slow, 0.2, "x")
-            self.assertTrue(got["killed_before_result"] and got["teardown"]["processes_gone"])
-            self.assertFalse(receipts.drive_kill(None, self.root, fast, 0.5, "x")["killed_before_result"])
+            for command, counted in ((held, True), (stale, False), (f"{sys.executable} -c pass", False)):
+                (self.root / "ack.json").unlink(missing_ok=True)
+                got = receipts.drive_kill(None, self.root, command, 0.5, "x", ("0/1", "0/3"))
+                self.assertEqual(got["killed_before_result"], counted, command)
+                self.assertTrue(got["teardown"]["processes_gone"])
+
+    def test_choice_binds_the_checks_to_the_decision(self):
+        self.assertEqual(bind_choice("switch_to_key_ledger", "log", [], ["prior_gates"]),
+                         (["prior_gates", "undo"], []))
+        self.assertEqual(bind_choice("continue_with_claim", "log", [], ["undo"]), ([], ["undo"]))
 
     def test_every_scenario_drives(self):
         facts = self.root / "facts"
         facts.write_text("facts")
         table = {key: {"status": 0, "value": 0} for key in ("7", "8")}
         self.addCleanup(setattr, check, "WRITER", check.WRITER)
-        names = ["K05", "N17", "N22", "N23", "N21-cascade", "N21-double_set_null", "G09-large_key", "G09-role_parity",
+        names = ["K05", "K05-witness", "N17", "N22", "N23", "N21-cascade", "N21-double_set_null", "G09-large_key", "G09-role_parity",
                  "G10", "P-replica", "P-uncovered", "P-ledger", "P-function", "K01"]
         trigger = json.dumps([["t", "A", "1", "def"]])
         session = mock.Mock(**{"communicate.return_value": ("", "ERROR:  40P01"), "poll.return_value": 0})
 
         def psql(sql, *args, **kwargs):
+            if sql and "pg_stat_user_tables" in sql:
+                return "[0, 0, 0]"
             if sql is None or ("pg_trigger" not in sql and ("json_object_agg" in sql or "tyn_audit" in sql)):
                 return "{}"
             if "pg_control_system" in sql:

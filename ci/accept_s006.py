@@ -206,6 +206,15 @@ def verdicts(path, head, host_key):
     return findings, pending, failed
 
 
+def bind_choice(decision, choice, pending, failed):
+    """prior_gates and undo were judged for one ledger. They say nothing about another."""
+    if decision and choice != ("key" if decision == "switch_to_key_ledger" else "log"):
+        other = {"prior_gates", "undo"}
+        pending = [*pending, *sorted(other - set(pending))]
+        failed = [check for check in failed if check not in other]
+    return pending, failed
+
+
 def upper(value, maximum):
     low, high = bounds(value, 0)
     return "match" if high <= maximum else "mismatch" if low > maximum else "inconclusive"
@@ -402,6 +411,8 @@ def main(args):
         correct, pending, failed = verdicts(oracle, head, common["host_facts_sha256"])
         target = {"measured_alias": options.measured, "remote_root": str(options.remote_root), "pg_bin": options.pg_bin}
         result = measure(driver, folder, {**common, "target": target}, correct, options.seal_pairs, 18 * 3600, report)
+        pending, failed = bind_choice(result.get("provisional_decision"),
+                                      json.loads(oracle.read_text()).get("choice"), pending, failed)
         result.update(pending_checks=pending, failed_checks=failed)
         if failed and result["status"] in ("match", "inconclusive"):
             result.update(status="mismatch", reason="an independent S006 check failed")
