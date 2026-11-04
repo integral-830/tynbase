@@ -13,13 +13,13 @@ import receipts  # noqa: E402
 from accept_s006 import verdicts  # noqa: E402  (ci is on the path through receipts)
 
 HEAD, HOST = "a" * 40, "b" * 64
-SERVER = {"system_identifier": "1", "database": "d"}
+SERVER = {"system_identifier": 1, "database": "d", "data_directory": "/clone/a", "server_start_us": 2}
 
 
 def provision(root, key):
-    path = root / "trials.json"
-    trials = json.loads(path.read_text()) if path.exists() else {}
-    path.write_text(json.dumps({**trials, key: SERVER}))
+    path = root / "provisions" / f"{key}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"provision": {"identity": SERVER}}))
 
 
 def export(statuses, attempt, pads={}):
@@ -55,7 +55,7 @@ def write_k(root, method, case, **report):
     audit = {"counter": len(records), "records": records} if transient else None
     (out / "truth.json").write_text(json.dumps({
         "format": receipts.FORMAT, "sha": HEAD, "host_facts_sha256": HOST, "method": method, "scenario": case,
-        "server": SERVER, "writer": "tyn_agent", "rewritten": run["script_writes"], "audit": audit,
+        "live_identity": SERVER, "writer": "tyn_agent", "rewritten": run["script_writes"], "audit": audit,
         "attempt": attempt, "script_sha256": receipts.sha(check.CASE_DIR / run["script"])}))
     (out / "report.json").write_text(json.dumps({
         "attempt": attempt, "method": method, "scenario": case, "verdict": run["verdict"],
@@ -112,7 +112,7 @@ class Receipts(unittest.TestCase):
         attempt = hashlib.sha256(f"{method}{name}".encode()).hexdigest()
         (out / "truth.json").write_text(json.dumps({
             "format": receipts.FORMAT, "sha": HEAD, "host_facts_sha256": HOST, "method": method,
-            "scenario": name, "attempt": attempt, "server": SERVER, **truth}))
+            "scenario": name, "attempt": attempt, "live_identity": SERVER, **truth}))
         if report:
             (out / "report.json").write_text(json.dumps(
                 {"attempt": attempt, "method": method, "scenario": name, **report}))
@@ -169,7 +169,8 @@ class Receipts(unittest.TestCase):
         write_k(self.root, "log", "K11", verdict="UNKNOWN")
         self.edit("log/K05/truth.json", audit=None)
         self.edit("log/K02/truth.json", rewritten=["7"])
-        self.edit("log/K01/truth.json", server={"system_identifier": "2", "database": "d"})
+        # A sibling clone: same identifier and database, another directory.
+        self.edit("log/K01/truth.json", live_identity={**SERVER, "data_directory": "/clone/b"})
         got = self.grade()["methods"]["log"]["k_verdicts"]
         self.assertEqual([got[case] for case in ("K01", "K02", "K05", "K11")], ["pending"] * 4)
 
@@ -248,8 +249,12 @@ class Receipts(unittest.TestCase):
                 mock.patch.object(receipts.subprocess, "run", return_value=mock.Mock(returncode=1)), \
                 mock.patch("builtins.print"):
             for name in names:
-                self.assertEqual(receipts.main(["drive", "key", name, str(self.root), "--db", "d", "--host-facts",
-                                                str(facts), "--ledger", "s.t", "--function", "s.f"]), 0, name)
+                argv = ["drive", "key", name, str(self.root), "--db", "d", "--host-facts", str(facts),
+                        "--ledger", "s.t", "--function", "s.f"]
+                self.assertEqual(receipts.main(argv), 4, f"{name} without a marker")
+                self.assertFalse((self.root / "key" / name).exists())
+                provision(self.root, f"key/{name}")
+                self.assertEqual(receipts.main(argv), 0, name)
 
 
 if __name__ == "__main__":

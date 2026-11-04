@@ -16,12 +16,14 @@ of table to list of keys. build grades truth and report against the fixtures. Wh
 cannot verify is "pending", which accept_s006 never counts as a pass.
 
 Provisioning: drive creates DIR/METHOD/SCENARIO itself and fails if it exists, so the
-provisioner must not create it. The provisioner's only marker is the entry in
-DIR/trials.json, {"METHOD/SCENARIO": {"system_identifier": "...", "database": "..."}},
-written before the run; a run whose queried identity differs, or is not listed, stays
-pending. Each database is a fresh, started trial. drive connects as the owner (PGUSER,
-tyn_control on the product cell) and as --writer (default tyn_agent, the one other login
-the cell enables), which therefore needs peer or password-less access.
+provisioner must not create it. The provisioner's only marker is
+DIR/provisions/METHOD/SCENARIO.json with provision.identity = {"system_identifier",
+"database", "data_directory", "server_start_us"}. Sibling clones share the first two, so
+drive compares all four with what its own connection reports (the identifier unsigned, the
+start as epoch microseconds). On a mismatch or a missing marker it touches nothing and the
+case stays pending. Each database is a fresh, started trial. drive connects as the owner
+(PGUSER, tyn_control on the product cell) and as --writer (default tyn_agent, the one other
+login the cell enables), which therefore needs peer or password-less access.
 
 Seed: the K cases use the ordinary orders seed. N21 needs fixtures/ncases/N21/setup.sql,
 N23, G09 large_key and G10 their setup.sql, all loaded before the seed is set up. drive
@@ -88,14 +90,28 @@ SCRIPTS = {
 TRIGGERS = """SELECT coalesce(json_agg(json_build_array(tgname, tgenabled, xmin::text, pg_get_triggerdef(oid))
     ORDER BY tgname), '[]') FROM pg_trigger WHERE tgrelid = 'public.orders'::regclass AND NOT tgisinternal AND tgname <> 'tyn_audit';"""
 XMINS = "SELECT coalesce(json_object_agg(id, xmin::text), '{}') FROM public.orders;"
-SERVER = """SELECT json_build_object('system_identifier', system_identifier::text,
-    'database', current_database()) FROM pg_control_system();"""
+# pg_control_system gives the unsigned identifier as a signed bigint.
+IDENTITY = """SELECT json_build_object(
+    'system_identifier', system_identifier::numeric + CASE WHEN system_identifier < 0
+        THEN 18446744073709551616 ELSE 0 END,
+    'database', current_database(),
+    'data_directory', current_setting('data_directory'),
+    'server_start_us', (extract(epoch FROM pg_postmaster_start_time()) * 1000000)::bigint)
+FROM pg_control_system();"""
 NAME = re.compile(r"[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*")
 
 
 def facts_digest(path):
     # accept_s006 rewrites the facts as text and hashes that copy.
     return hashlib.sha256(path.read_text().encode()).hexdigest()
+
+
+def provisioned(directory, method, name, live):
+    """Is this exactly the clone the provisioner made for this case?"""
+    marker = load(directory / "provisions" / method / f"{name}.json") or {}
+    wanted = (marker.get("provision") or {}).get("identity")
+    return (isinstance(wanted, dict) and isinstance(live, dict) and wanted.keys() == live.keys()
+            and all(str(wanted[key]) == str(live[key]) for key in live))
 
 
 def rows(db, table):
@@ -251,10 +267,13 @@ def drive(options):
         raise check.UsageError("the writer is a plain role name")
     check.WRITER = options.writer  # the reused script runner and its session waits read this
     head, host = clean_head(), facts_digest(options.host_facts)
+    live = json.loads(check.psql(IDENTITY, db))
+    if not provisioned(options.dir, method, name, live):
+        raise RuntimeError(f"{method}/{name}: this is not the provisioned clone, or its marker is missing")
     out = options.dir / method / name
     out.mkdir(parents=True)  # a second try needs a new directory: no attempt overwrites another
     truth = {"format": FORMAT, "sha": head, "host_facts_sha256": host, "method": method, "scenario": name,
-             "attempt": secrets.token_hex(16), "server": json.loads(check.psql(SERVER, db)), "build": options.build}
+             "attempt": secrets.token_hex(16), "live_identity": live, "build": options.build}
     if name in K_CASES:
         truth.update(drive_k(db, name, out))
     elif name == "kill-K01":
@@ -338,9 +357,8 @@ class Run:
         if (truth.get("format"), truth.get("sha"), truth.get("host_facts_sha256"), truth.get("method"),
                 truth.get("scenario")) != (FORMAT, self.head, self.host, method, name):
             raise ValueError(f"{method}/{name}: truth belongs to another run, host or revision")
-        provisioned = (load(self.directory / "trials.json") or {}).get(f"{method}/{name}")
-        if provisioned is None or truth.get("server") != provisioned:
-            self.notes.append(f"{method}/{name}: the server is not the provisioned trial")
+        if not provisioned(self.directory, method, name, truth.get("live_identity")):
+            self.notes.append(f"{method}/{name}: the server is not the provisioned clone")
             return None
         return truth
 
