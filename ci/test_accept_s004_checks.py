@@ -158,29 +158,67 @@ class Checks(unittest.TestCase):
         with self.assertRaises(ValueError):
             observed_interval([1] * 9, 200000, True)
 
-    def test_prior_oracle_receipt_must_be_sealed_same_revision_and_teardown_complete(self):
+    def test_prior_oracle_receipt_must_include_its_sealed_transcript(self):
         import hashlib
+        from accept import seal
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "cases.json"
+            run_id = "b" * 32
+            root = Path(tmp) / run_id
+            root.mkdir()
+            path = root / "cases.json"
             teardown = {}
+            databases = []
             for n in range(1, 21):
                 case = f"K{n:02}"
-                receipt = {"status": "match", "database_present": False, "roles_remaining": [],
-                           "processes_reaped": True, "errors": []}
-                teardown[case] = [receipt] * (2 if n in (16, 17) else 1)
-            raw = {"sha": "a" * 40, "host": "H1-S", "run_id": "b" * 32,
-                   "build": {"sha": "a" * 40, "profile": "release", "binary_sha256": "c" * 64},
-                   "versions": {"versions_sha256": hashlib.sha256((ROOT / "versions.toml").read_bytes()).hexdigest()},
-                   "stock_oracle": {"status": "match", "correct": 20, "false_passes": 0,
-                                    "cases": dict.fromkeys(teardown, "match"), "teardown": teardown}}
-            path.write_text(json.dumps(raw))
-            (path.parent / "SHA256SUMS").write_text(hashlib.sha256(path.read_bytes()).hexdigest() + "  cases.json\n")
-            self.assertEqual(prior_stock_receipt(path, raw["sha"], raw["host"])["cases"], 20)
+                teardown[case] = []
+                for _ in range(2 if n in (16, 17) else 1):
+                    database = f"tyn_oracle_{len(databases):012x}"
+                    databases.append(database)
+                    teardown[case].append({"status": "match", "database": database, "database_present": False,
+                                           "roles_remaining": [], "processes_reaped": True, "errors": []})
+            observed = {"tool": "tyn-oracle/1", "case": "all", "status": "match",
+                        "cases": dict.fromkeys(teardown, "match"), "teardown": teardown}
+            record = {"sha": "a" * 40, "host": "H1-S", "run_id": run_id,
+                      "build": {"sha": "a" * 40, "profile": "release", "binary_sha256": "c" * 64},
+                      "versions": {"versions_sha256": hashlib.sha256((ROOT / "versions.toml").read_bytes()).hexdigest()},
+                      "stock_oracle": {**observed, "correct": 20, "false_passes": 0,
+                                       "transcript_directory": f"/measured/tynbase/tests/results/S003/{run_id}/raw/stock-oracle"}}
+            path.write_text(json.dumps(record))
+            seal(root)
+            # A summary copied and resealed by itself must never satisfy the stock gate.
             with self.assertRaises(ValueError):
-                prior_stock_receipt(path, "c" * 40, raw["host"])
-            path.write_text("{}")
+                prior_stock_receipt(path, record["sha"], record["host"])
+            transcript = root / "raw/stock-oracle"
+            transcript.mkdir(parents=True)
+            stdout, stderr = transcript / "stdout.log", transcript / "stderr.log"
+            stdout.write_text(json.dumps(observed) + "\n")
+            stderr.write_text("".join(f"check.py: scratch database {database}\n" for database in databases)
+                              + "".join(f"check.py: k{n:02} match\n" for n in range(1, 21)))
+            seal(root)
+            valid = prior_stock_receipt(path, record["sha"], record["host"])
+            self.assertEqual(valid["cases"], 20)
+            self.assertEqual(set(valid["transcript_sha256"]), {"raw/stock-oracle/stdout.log", "raw/stock-oracle/stderr.log"})
             with self.assertRaises(ValueError):
-                prior_stock_receipt(path, raw["sha"], raw["host"])
+                prior_stock_receipt(path, "c" * 40, record["host"])
+            # A transcript modified after sealing, a missing file, and a different
+            # transcript that was resealed with the summary cannot establish the gate.
+            original = stderr.read_text()
+            stderr.write_text(original + "modified\n")
+            with self.assertRaises(ValueError):
+                prior_stock_receipt(path, record["sha"], record["host"])
+            stderr.unlink()
+            with self.assertRaises(ValueError):
+                prior_stock_receipt(path, record["sha"], record["host"])
+            stderr.write_text(original)
+            stdout.write_text(json.dumps({**observed, "case": "K01"}))
+            seal(root)
+            with self.assertRaises(ValueError):
+                prior_stock_receipt(path, record["sha"], record["host"])
+            stdout.write_text(json.dumps(observed))
+            stderr.write_text(original.replace(databases[0], "tyn_oracle_ffffffffffff", 1))
+            seal(root)
+            with self.assertRaises(ValueError):
+                prior_stock_receipt(path, record["sha"], record["host"])
 
 
 if __name__ == "__main__":

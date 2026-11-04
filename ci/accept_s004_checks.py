@@ -596,26 +596,60 @@ def run_components(directory, target, version, checks, bench, head, host, run_id
         entry["receipt_sha256"] = sha(bench / "component.json")
 
 
-def prior_stock_receipt(path, head, host):
-    """Use only a sealed same-revision S003 oracle rerun, never a synthetic grade."""
+def sealed_artifact(root, relative, sums):
+    path = root / relative
+    # A copied run may have a different parent on the collecting host, but its artifacts
+    # must be regular files inside this run directory, never links to another attempt.
+    if not path.is_file() or path.is_symlink() or path.resolve() != root.resolve() / relative:
+        raise ValueError(f"missing or foreign sealed artifact: {relative}")
     checksum = sha(path)
-    sums = (path.parent / "SHA256SUMS").read_text().splitlines()
-    if sums.count(f"{checksum}  {path.name}") != 1:
-        raise ValueError("unsealed prior receipt")
+    entries = [line for line in sums if line.partition("  ")[2] == relative]
+    if entries != [f"{checksum}  {relative}"]:
+        raise ValueError(f"unsealed prior artifact: {relative}")
+    return checksum
+
+
+def prior_stock_receipt(path, head, host):
+    """Use the sealed transcript of the same S003 attempt, not just its summary."""
+    root = path.parent
+    sums = (root / "SHA256SUMS").read_text().splitlines()
+    if path.name != "cases.json":
+        raise ValueError("expected the S003 cases receipt")
+    checksum = sealed_artifact(root, path.name, sums)
     record = json.loads(path.read_text())
     oracle = record.get("stock_oracle", {})
     build = record.get("build", {})
     versions = record.get("versions", {})
-    if (record.get("sha") != head or record.get("host") != host or not re.fullmatch(r"[0-9a-f]{32}", record.get("run_id", ""))
-            or build.get("sha") != head or build.get("profile") != "release"
+    run_id = record.get("run_id", "")
+    if (record.get("sha") != head or record.get("host") != host or not re.fullmatch(r"[0-9a-f]{32}", run_id)
+            or root.name != run_id or build.get("sha") != head or build.get("profile") != "release"
             or not re.fullmatch(r"[0-9a-f]{64}", build.get("binary_sha256", ""))
             or versions.get("versions_sha256") != sha(ROOT / "versions.toml")
             or oracle.get("status") != "match" or oracle.get("correct") != 20 or oracle.get("false_passes") != 0
             or oracle.get("cases") != {f"K{n:02}": "match" for n in range(1, 21)}
             or not oracle_cleanup_complete(oracle)):
         raise ValueError("prior oracle receipt is incomplete or belongs to another revision/host class")
-    return {"status": "match", "run_id": record["run_id"], "receipt_sha256": checksum,
-            "cases": 20, "false_passes": 0}
+    transcript = Path(oracle.get("transcript_directory", ""))
+    if (not transcript.is_absolute()
+            or transcript.parts[-6:] != ("tests", "results", "S003", run_id, "raw", "stock-oracle")):
+        raise ValueError("stock transcript was not recorded for this S003 run")
+    files = ("raw/stock-oracle/stdout.log", "raw/stock-oracle/stderr.log")
+    checksums = {relative: sealed_artifact(root, relative, sums) for relative in files}
+    observed = json.loads((root / files[0]).read_text())
+    # The measured runner adds these three summary fields after parsing stdout.
+    submitted = {key: value for key, value in oracle.items()
+                 if key not in ("transcript_directory", "correct", "false_passes")}
+    if observed != submitted or observed.get("tool") != "tyn-oracle/1" or observed.get("case") != "all":
+        raise ValueError("stock transcript does not supply the recorded oracle result")
+    stderr = (root / files[1]).read_text()
+    databases = [receipt["database"] for n in range(1, 21) for receipt in oracle["teardown"][f"K{n:02}"]]
+    if (len(set(databases)) != len(databases)
+            or any(not re.fullmatch(r"tyn_oracle_[0-9a-f]{12}", database) for database in databases)
+            or re.findall(r"^check.py: scratch database (tyn_oracle_[0-9a-f]{12})$", stderr, re.M) != databases
+            or re.findall(r"^check.py: (k\d{2}) match$", stderr, re.M) != [f"k{n:02}" for n in range(1, 21)]):
+        raise ValueError("stock transcript does not identify the recorded scratch attempts and verdicts")
+    return {"status": "match", "run_id": run_id, "receipt_sha256": checksum,
+            "transcript_sha256": checksums, "cases": 20, "false_passes": 0}
 
 
 if __name__ == "__main__":
