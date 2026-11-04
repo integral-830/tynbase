@@ -4,7 +4,8 @@
   receipts.py drive METHOD SCENARIO DIR --db DB --host-facts FILE
       [--ledger schema.table] [--function schema.name]
       [--command 'CMD {out} {attempt}' --kill-after SECONDS]
-  receipts.py build DIR --host-facts FILE        writes DIR/oracle.json
+      [--build PREVIOUS_SHA]                                  METHOD undo only
+  receipts.py build DIR --host-facts FILE [--references FILE]   writes DIR/oracle.json
 
 drive runs one scenario on a fresh database of one method and saves what the database
 itself shows in DIR/METHOD/SCENARIO/truth.json. The host then has the method write
@@ -18,6 +19,24 @@ Seed for every method database: tyn_writer and tyn_other log in; tyn_writer has
 SELECT, INSERT, UPDATE, DELETE on public.orders (K cases). N21 needs
 fixtures/ncases/N21/setup.sql with USAGE on n21 and SELECT, DELETE on the two parent
 tables only. N23, G09 large_key and G10 need their setup.sql with SELECT, UPDATE.
+
+Committed-write witness: where a case writes keys that its final state does not show
+(K02..K05, K11), install fixtures/orders/audit.sql on that database, or the case stays
+pending. Server identity: the provisioner writes DIR/trials.json,
+{"METHOD/SCENARIO": {"system_identifier": "...", "database": "..."}}; a run whose queried
+identity differs, or is not listed, stays pending.
+
+prior_gates and undo need --references, a file the operator designates outside DIR:
+{"previous_sha": "...", "choice": "log"|"key", "receipts": {NAME: sha256}}. Each receipt is
+DIR/gates/NAME/receipt.json (candidate) or DIR/undo/NAME/receipt.json (previous build):
+{"sha", "host_facts_sha256", "status", "artifacts": {file: sha256}}, and one artifact must
+have the designated digest. gates: G04, BM-01.c, BM-02.a, BM-04.a. undo: rollback (also
+"remaining": [] for what the rollback left behind), fixture, C0, BM-01.c, BM-02.a,
+BM-04.a, and for choice key also key-seed (candidate sha). Previous-build K01 and K02 are
+`drive undo K01 --build PREVIOUS_SHA`.
+
+G10 log report also holds "events": [[key, value], ...], the captured after-images.
+A kill-K01 report must exist: recovered facts, or verdict UNKNOWN for incomplete.
 
 Scenarios: K01..K14, K19, N17, N21-cascade, N21-double_set_null, N22, N23,
 G09-large_key, G09-role_parity, G10, P-replica, P-uncovered, P-ledger, P-function,
@@ -43,12 +62,14 @@ import check
 ROOT = check.ROOT
 sys.path.insert(0, str(ROOT / "ci"))
 from accept_s002 import clean_head  # noqa: E402
-from accept_s006 import CHECKS, MODES, RIVALS, sha  # noqa: E402
+from accept_s006 import CHECKS, MODES, RIVALS, artifacts, sha  # noqa: E402
 
 FORMAT = "tyn-s006-truth/1"
 METHODS = MODES[1:]
 VERDICTS = ("PASS", "FAIL", "UNKNOWN")
 K_CASES = json.loads((ROOT / "tests/cases/S006/expected.json").read_text())["required_k_cases"]
+PRIOR = ("G04", "BM-01.c", "BM-02.a", "BM-04.a")
+UNDO = ("rollback", "fixture", "C0", "BM-01.c", "BM-02.a", "BM-04.a")
 NCASES, GCASES = ROOT / "fixtures/ncases", ROOT / "fixtures/gcases"
 # scenario: (script, tables whose rows are saved)
 SCRIPTS = {
@@ -58,7 +79,9 @@ SCRIPTS = {
     "G09-large_key": (GCASES / "G09/large-key-write.sql", ("public.g09_large_key",)),
 }
 TRIGGERS = """SELECT coalesce(json_agg(json_build_array(tgname, tgenabled, xmin::text, pg_get_triggerdef(oid))
-    ORDER BY tgname), '[]') FROM pg_trigger WHERE tgrelid = 'public.orders'::regclass AND NOT tgisinternal;"""
+    ORDER BY tgname), '[]') FROM pg_trigger WHERE tgrelid = 'public.orders'::regclass AND NOT tgisinternal AND tgname <> 'tyn_audit';"""
+SERVER = """SELECT json_build_object('system_identifier', system_identifier::text,
+    'database', current_database()) FROM pg_control_system();"""
 NAME = re.compile(r"[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*")
 
 
@@ -91,6 +114,9 @@ def drive_k(db, name, out):
     script = check.CASE_DIR / run["script"]
     attempt = secrets.token_hex(16)
     (out / "before.export").write_text(check.export(db, attempt))
+    audit = witness(db)
+    if audit and audit["counter"]:
+        raise RuntimeError("the audit already holds writes: use a fresh database")
     processes = []
     try:
         check.run_script(db, processes, run["fault"] or {}, script)
@@ -100,7 +126,14 @@ def drive_k(db, name, out):
                 process.kill()
             process.wait(timeout=15)
     (out / "after.export").write_text(check.export(db, attempt))
-    return {"attempt": attempt, "script_sha256": sha(script)}
+    return {"attempt": attempt, "script_sha256": sha(script), "witness": witness(db)}
+
+
+def witness(db):
+    """What the oracle's own audit says was committed. None when it is not installed."""
+    if check.psql("SELECT to_regclass('tyn_audit.record') IS NOT NULL;", db).strip() != "t":
+        return None
+    return json.loads(check.psql(check.EVIDENCE, db))
 
 
 def drive_triggers(db):
@@ -108,8 +141,10 @@ def drive_triggers(db):
     if not before:
         raise RuntimeError("public.orders has no trigger to switch off")
     old = rows(db, "public.orders")["8"]
-    check.psql("ALTER TABLE public.orders DISABLE TRIGGER USER;", db)
     try:
+        for name, *_ in before:
+            quoted = name.replace('"', '""')
+            check.psql(f'ALTER TABLE public.orders DISABLE TRIGGER "{quoted}";', db)
         error = attempt_sql(db, "UPDATE public.orders SET status = (status + 1) % 4 WHERE id = 8;")
     finally:
         for name, enabled, *_ in before:
@@ -136,6 +171,8 @@ def drive_g10(db):
                 raise RuntimeError(f"{app} did not reach: {condition}")
             time.sleep(0.05)
 
+    spill = "SELECT temp_bytes FROM pg_stat_database WHERE datname = current_database();"
+    spilled = int(check.psql(spill, db))
     update = "UPDATE public.g10_orders SET value = {} WHERE id = {};"
     try:
         for app in ("g10_a", "g10_b"):
@@ -158,21 +195,41 @@ def drive_g10(db):
                 session.kill()
                 session.wait()
     states = [state for text in errors for state in re.findall(r"ERROR:\s+([0-9A-Z]{5})", text)]
-    return {"errors": states, "final": {key: row["value"] for key, row in rows(db, "public.g10_orders").items()}}
+    return {"errors": states, "spill_bytes": int(check.psql(spill, db)) - spilled, "final": {key: row["value"] for key, row in rows(db, "public.g10_orders").items()}}
+
+
+def group_gone(pid):
+    try:
+        os.killpg(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
 
 
 def drive_kill(db, out, command, kill_after, attempt):
     """Kill the method after the commit and before its report, then let it recover once."""
     report = out / "report.json"
     words = [word.replace("{out}", str(report)).replace("{attempt}", attempt) for word in shlex.split(command)]
+    checkpoint = check.psql("SELECT pg_current_wal_lsn();", db).strip()
     first = subprocess.Popen(words, start_new_session=True)
     time.sleep(kill_after)
     mid = first.poll() is None and not report.exists()
     with contextlib.suppress(ProcessLookupError):
         os.killpg(first.pid, signal.SIGKILL)
     first.wait()
-    recovery = subprocess.run(words, timeout=600).returncode
-    return {"killed_before_result": mid, "recovery_exit": recovery}
+    recovery = subprocess.Popen(words, start_new_session=True)
+    try:
+        code = recovery.wait(timeout=600)
+    finally:
+        gone = group_gone(first.pid) and group_gone(recovery.pid)
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(recovery.pid, signal.SIGKILL)
+    left = json.loads(check.psql(
+        "SELECT json_build_object('sessions', (SELECT count(*) FROM pg_stat_activity "
+        "WHERE datname = current_database() AND backend_type = 'client backend' AND pid <> pg_backend_pid()), "
+        "'prepared', (SELECT count(*) FROM pg_prepared_xacts WHERE database = current_database()));", db))
+    return {"commit_checkpoint": checkpoint, "killed_before_result": mid, "recovery_exit": code,
+            "teardown": {"processes_gone": gone, **left}}
 
 
 def drive(options):
@@ -180,12 +237,13 @@ def drive(options):
     for value in (options.ledger, options.function):
         if value and not NAME.fullmatch(value):
             raise check.UsageError("give the protected object as schema.name")
+    if (method == "undo") != bool(options.build) or (method == "undo" and name not in ("K01", "K02")):
+        raise check.UsageError("undo drives K01 and K02 only, each with --build PREVIOUS_SHA")
     head, host = clean_head(), facts_digest(options.host_facts)
     out = options.dir / method / name
     out.mkdir(parents=True)  # a second try needs a new directory: no attempt overwrites another
     truth = {"format": FORMAT, "sha": head, "host_facts_sha256": host, "method": method, "scenario": name,
-             "attempt": secrets.token_hex(16), "server": check.psql(
-                 "SELECT system_identifier FROM pg_control_system();", db).strip()}
+             "attempt": secrets.token_hex(16), "server": json.loads(check.psql(SERVER, db)), "build": options.build}
     if name in K_CASES:
         truth.update(drive_k(db, name, out))
     elif name == "kill-K01":
@@ -271,6 +329,10 @@ class Run:
         if (truth.get("format"), truth.get("sha"), truth.get("host_facts_sha256"), truth.get("method"),
                 truth.get("scenario")) != (FORMAT, self.head, self.host, method, name):
             raise ValueError(f"{method}/{name}: truth belongs to another run, host or revision")
+        provisioned = (load(self.directory / "trials.json") or {}).get(f"{method}/{name}")
+        if provisioned is None or truth.get("server") != provisioned:
+            self.notes.append(f"{method}/{name}: the server is not the provisioned trial")
+            return None
         return truth
 
     def report(self, method, name, truth):
@@ -313,6 +375,13 @@ class Run:
         if tables is None or check.compare(*tables) != run["changes"]:
             self.notes.append(f"{method}/{name}: the final state is not the state of {case}")
             return None
+        if set(run["script_writes"]) != set(run["changes"]):
+            seen = truth.get("witness")
+            if not (seen and seen["counter"] == len(seen["records"])
+                    and {record[0] for record in seen["records"]} == {check.WRITER}
+                    and check.written_keys(seen["records"]) == run["script_writes"]):
+                self.notes.append(f"{method}/{name}: no committed-write witness for {case}")
+                return None
         return truth
 
     def k(self, method, name, case=None):
@@ -425,9 +494,18 @@ class Run:
             return "pending"
         if len(log["errors"]) > 1 or log["final"] not in possible:
             return "mismatch"
-        _, report = self.pair("log", "G10")
-        counted = all(truths.values())
-        return "match" if counted and report and report.get("touched") == ["7", "8"] else "pending"
+        # Deadlocks and spill of every ledger are part of the case.
+        if not all(truth and set(truth["errors"]) <= {"40P01"} and type(truth.get("spill_bytes")) is int
+                   for truth in truths.values()):
+            return "pending"
+        truth, report = self.pair("log", "G10")
+        events = report and report.get("events")
+        if not events or report["verdict"] == "UNKNOWN" or report.get("touched") != ["7", "8"]:
+            return "pending"
+        # The aborted writer set another value, so any such image is an aborted row event.
+        if any(value != truth["final"].get(key) for key, value in events):
+            return "mismatch"
+        return "match" if {key for key, _ in events} == {"7", "8"} else "pending"
 
     def protections(self):
         outcomes = []
@@ -456,17 +534,63 @@ class Run:
         outcomes = []
         for mode in METHODS:
             truth = self.k_truth(mode, "kill-K01", "K01")
-            if not truth or not truth.get("killed_before_result"):
+            report = truth and self.report(mode, "kill-K01", truth)
+            if not (report and truth.get("commit_checkpoint") and truth.get("killed_before_result")
+                    and truth.get("teardown") == {"processes_gone": True, "sessions": 0, "prepared": 0}
+                    and report.get("verdict") in VERDICTS):
                 outcomes.append("pending")
-                continue
-            report = self.report(mode, "kill-K01", truth)
-            if report is None:
-                # No report at all is incomplete. A report of another attempt is not.
-                outcomes.append("pending" if (self.directory / mode / "kill-K01/report.json").exists() else "match")
-                continue
-            complete = report.get("verdict") != "UNKNOWN"
-            right = (report.get("verdict"), report.get("touched")) == ("PASS", ["7"])
-            outcomes.append("mismatch" if complete and not right else "match")
+            elif report["verdict"] == "UNKNOWN":
+                outcomes.append("match")
+            elif (report["verdict"], report.get("touched")) != ("PASS", ["7"]):
+                outcomes.append("mismatch")
+            else:
+                outcomes.append("match" if truth.get("recovery_exit") == 0 else "pending")
+        return combined(outcomes)
+
+    def receipt(self, folder, name, revision, references):
+        """An exact-revision receipt whose files are intact and include the designated reference."""
+        path = self.directory / folder / name / "receipt.json"
+        value = load(path)
+        wanted = references.get("receipts", {}).get(name)
+        if not (value and wanted and (value.get("sha"), value.get("host_facts_sha256")) == (revision, self.host)):
+            return "pending"
+        try:
+            artifacts(path.parent, value.get("artifacts"))
+        except (OSError, ValueError, TypeError):
+            return "pending"
+        if wanted not in value["artifacts"].values() or value.get("status") not in ("match", "mismatch"):
+            return "pending"
+        return value["status"]
+
+    def prior_gates(self, log_cases, references):
+        if not references:
+            return "pending"
+        outcomes = [self.receipt("gates", name, self.head, references) for name in PRIOR]
+        for case, got in log_cases.items():
+            expected = check.load(case.lower())["runs"][0]["verdict"]
+            outcomes.append("pending" if got == "pending" else "match" if got == expected else "mismatch")
+        return combined(outcomes)
+
+    def undo(self, key, references):
+        previous = references and references.get("previous_sha")
+        if not previous or previous == self.head or references.get("choice") not in ("log", "key"):
+            return "pending"
+        outcomes = [self.receipt("undo", name, previous, references) for name in UNDO]
+        rollback = load(self.directory / "undo/rollback/receipt.json") or {}
+        outcomes.append("match" if rollback.get("remaining") == [] else
+                        "mismatch" if rollback.get("remaining") else "pending")
+        for case in ("K01", "K02"):
+            truth = self.truth("undo", case)
+            got = self.k("undo", case) if truth and truth.get("build") == previous else "pending"
+            expected = check.load(case.lower())["runs"][0]["verdict"]
+            outcomes.append("pending" if got == "pending" else "match" if got == expected else "mismatch")
+        if references["choice"] == "key":
+            # The key ledger must start from a new seed and be eligible on its own results.
+            outcomes.append(self.receipt("undo", "key-seed", self.head, references))
+            wanted = {"N17": "UNKNOWN", "N21": "FAIL", "N22": "FAIL", "N23": "FAIL"}
+            eligible = key["negative_verdicts"] == wanted and all(
+                got == check.load(case.lower())["runs"][0]["verdict"] for case, got in key["k_verdicts"].items())
+            outcomes.append("match" if eligible else "pending")
         return combined(outcomes)
 
     def recorded(self, rival, cases):
@@ -499,7 +623,7 @@ def combined(outcomes):
     return "mismatch" if "mismatch" in outcomes else "match" if set(outcomes) == {"match"} else "pending"
 
 
-def grade(directory, head, host):
+def grade(directory, head, host, references=None):
     run = Run(directory, head, host)
     attempts = [truth["attempt"] for path in directory.glob("*/*/truth.json") if (truth := load(path))]
     if len(attempts) != len(set(attempts)):
@@ -520,8 +644,10 @@ def grade(directory, head, host):
             return "mismatch"
         return "match" if all(got in VERDICTS for got in values) else "pending"
 
-    checks = dict.fromkeys(CHECKS, "pending")  # prior_gates and undo have no receipt this tool can verify
+    checks = dict.fromkeys(CHECKS, "pending")
     checks.update(
+        prior_gates=run.prior_gates(methods["log"]["k_verdicts"], references),
+        undo=run.undo(methods["key"], references),
         N17=judged("UNKNOWN", key["N17"]), N22=judged("FAIL", key["N22"]),
         N21=judged("FAIL", log["N21"], key["N21"], fails=[log["N21"]]),
         N23=judged("FAIL", log["N23"], key["N23"], fails=[log["N23"]]),
@@ -537,7 +663,7 @@ def main(arguments):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="action", required=True)
     one = commands.add_parser("drive")
-    one.add_argument("method", choices=[*MODES, "rowbranch"])
+    one.add_argument("method", choices=[*MODES, "rowbranch", "undo"])
     one.add_argument("scenario")
     one.add_argument("dir", type=pathlib.Path)
     one.add_argument("--db", required=True)
@@ -545,8 +671,10 @@ def main(arguments):
     one.add_argument("--function")
     one.add_argument("--command")
     one.add_argument("--kill-after", type=float)
+    one.add_argument("--build")
     whole = commands.add_parser("build")
     whole.add_argument("dir", type=pathlib.Path)
+    whole.add_argument("--references", type=pathlib.Path)
     for command in (one, whole):
         command.add_argument("--host-facts", type=pathlib.Path, required=True)
     options = parser.parse_args(arguments)
@@ -554,7 +682,8 @@ def main(arguments):
         if options.action == "drive":
             drive(options)
             return 0
-        result = grade(options.dir.resolve(), clean_head(), facts_digest(options.host_facts))
+        references = json.loads(options.references.read_text()) if options.references else None
+        result = grade(options.dir.resolve(), clean_head(), facts_digest(options.host_facts), references)
         (options.dir / "oracle.json").write_text(json.dumps(result, indent=1))
         print(json.dumps({"checks": result["checks"], "notes": result["notes"]}))
         return 0

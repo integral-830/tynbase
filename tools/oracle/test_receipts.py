@@ -13,6 +13,13 @@ import receipts  # noqa: E402
 from accept_s006 import verdicts  # noqa: E402  (ci is on the path through receipts)
 
 HEAD, HOST = "a" * 40, "b" * 64
+SERVER = {"system_identifier": "1", "database": "d"}
+
+
+def provision(root, key):
+    path = root / "trials.json"
+    trials = json.loads(path.read_text()) if path.exists() else {}
+    path.write_text(json.dumps({**trials, key: SERVER}))
 
 
 def export(statuses, attempt, pads={}):
@@ -39,8 +46,11 @@ def write_k(root, method, case, **report):
     gone = [f"p{key}" for key in before if key not in after]
     pads = {key: gone[0] for key in after if key not in before}
     (out / "after.export").write_text(export(after, attempt, pads))
+    provision(root, f"{method}/{case}")
+    records = [["tyn_writer", int(key), int(key)] for key in run["script_writes"]]
     (out / "truth.json").write_text(json.dumps({
         "format": receipts.FORMAT, "sha": HEAD, "host_facts_sha256": HOST, "method": method, "scenario": case,
+        "server": SERVER, "witness": {"counter": len(records), "records": records},
         "attempt": attempt, "script_sha256": receipts.sha(check.CASE_DIR / run["script"])}))
     (out / "report.json").write_text(json.dumps({
         "attempt": attempt, "method": method, "scenario": case, "verdict": run["verdict"],
@@ -93,10 +103,11 @@ class Receipts(unittest.TestCase):
     def write(self, method, name, truth, report=None):
         out = self.root / method / name
         out.mkdir(parents=True)
+        provision(self.root, f"{method}/{name}")
         attempt = hashlib.sha256(f"{method}{name}".encode()).hexdigest()
         (out / "truth.json").write_text(json.dumps({
             "format": receipts.FORMAT, "sha": HEAD, "host_facts_sha256": HOST, "method": method,
-            "scenario": name, "attempt": attempt, **truth}))
+            "scenario": name, "attempt": attempt, "server": SERVER, **truth}))
         if report:
             (out / "report.json").write_text(json.dumps(
                 {"attempt": attempt, "method": method, "scenario": name, **report}))
@@ -130,21 +141,80 @@ class Receipts(unittest.TestCase):
         (self.root / "key/P-ledger/truth.json").write_text(
             (self.root / "key/P-ledger/truth.json").read_text().replace('"42501"', "null"))
         self.assertEqual(self.grade()["checks"]["ledger_protections"], "mismatch")
+        done = {"scenario": "kill-K01", "killed_before_result": True, "commit_checkpoint": "0/1",
+                "recovery_exit": 0, "teardown": {"processes_gone": True, "sessions": 0, "prepared": 0}}
         for method in receipts.METHODS:
             write_k(self.root, method, "K01")
             (self.root / method / "K01").rename(self.root / method / "kill-K01")
-            for name in ("truth.json", "report.json"):
-                path = self.root / method / "kill-K01" / name
-                value = json.loads(path.read_text())
-                path.write_text(json.dumps({**value, "scenario": "kill-K01", "killed_before_result": True}))
+            provision(self.root, f"{method}/kill-K01")
+            self.edit(f"{method}/kill-K01/truth.json", **done)
+            self.edit(f"{method}/kill-K01/report.json", scenario="kill-K01")
         self.assertEqual(self.grade()["checks"]["commit_before_result"], "match")
+        (self.root / "log/kill-K01/report.json").unlink()
+        self.assertEqual(self.grade()["checks"]["commit_before_result"], "pending")
+
+    def edit(self, name, **changes):
+        path = self.root / name
+        path.write_text(json.dumps({**json.loads(path.read_text()), **changes}))
+
+    def test_witness_and_server_identity(self):
+        write_k(self.root, "log", "K02")
+        write_k(self.root, "log", "K01")
+        self.edit("log/K02/truth.json", witness=None)
+        self.edit("log/K01/truth.json", server={"system_identifier": "2", "database": "d"})
+        got = self.grade()["methods"]["log"]["k_verdicts"]
+        self.assertEqual((got["K01"], got["K02"]), ("pending", "pending"))
+
+    def test_g10_needs_surviving_events_and_every_ledger(self):
+        seen = {"errors": ["40P01"], "final": {"7": 1, "8": 1}, "spill_bytes": 0}
+        report = {"verdict": "FAIL", "touched": ["7", "8"], "events": [["7", 1], ["8", 1]]}
+        for mode in receipts.MODES:
+            self.write(mode, "G10", seen, report if mode == "log" else None)
+        self.assertEqual(self.grade()["checks"]["G10"], "match")
+        for changes, status in (({"verdict": "UNKNOWN"}, "pending"), ({"events": [["7", 2], ["8", 1]]}, "mismatch")):
+            self.edit("log/G10/report.json", **{**report, **changes})
+            self.assertEqual(self.grade()["checks"]["G10"], status)
+        self.edit("log/G10/report.json", **report)
+        (self.root / "append/G10/truth.json").unlink()
+        self.assertEqual(self.grade()["checks"]["G10"], "pending")
+
+    def test_prior_gates_and_undo(self):
+        previous, digest = "c" * 40, hashlib.sha256(b"ref").hexdigest()
+
+        def gate(folder, name, revision):
+            out = self.root / folder / name
+            out.mkdir(parents=True)
+            (out / "ref").write_text("ref")
+            (out / "receipt.json").write_text(json.dumps({
+                "sha": revision, "host_facts_sha256": HOST, "status": "match", "remaining": [],
+                "artifacts": {"ref": digest}}))
+
+        for case in receipts.K_CASES:
+            write_k(self.root, "log", case)
+        for name in receipts.PRIOR:
+            gate("gates", name, HEAD)
+        for name in receipts.UNDO:
+            gate("undo", name, previous)
+        for case in ("K01", "K02"):
+            write_k(self.root, "undo", case)
+            self.edit(f"undo/{case}/truth.json", build=previous)
+        references = {"previous_sha": previous, "choice": "log",
+                      "receipts": dict.fromkeys((*receipts.PRIOR, *receipts.UNDO), digest)}
+        checks = receipts.grade(self.root, HEAD, HOST, references)["checks"]
+        self.assertEqual((checks["prior_gates"], checks["undo"]), ("match", "match"))
+        checks = receipts.grade(self.root, HEAD, HOST, {**references, "choice": "key"})["checks"]
+        self.assertEqual(checks["undo"], "pending")
+        (self.root / "undo/C0/ref").write_text("changed")
+        self.assertEqual(receipts.grade(self.root, HEAD, HOST, references)["checks"]["undo"], "pending")
 
     def test_kill_is_only_counted_before_the_report(self):
         slow = f"{sys.executable} -c 'import time; time.sleep(1)' {{out}} {{attempt}}"
-        self.assertTrue(receipts.drive_kill(None, self.root, slow, 0.2, "x")["killed_before_result"])
         fast = f"{sys.executable} -c pass {{out}} {{attempt}}"
-        self.assertFalse(receipts.drive_kill(None, self.root, fast, 0.5, "x")["killed_before_result"])
-
+        left = lambda sql, db: "0/1" if "lsn" in sql else '{"sessions": 0, "prepared": 0}'
+        with mock.patch.object(check, "psql", left):
+            got = receipts.drive_kill(None, self.root, slow, 0.2, "x")
+            self.assertTrue(got["killed_before_result"] and got["teardown"]["processes_gone"])
+            self.assertFalse(receipts.drive_kill(None, self.root, fast, 0.5, "x")["killed_before_result"])
 
     def test_every_scenario_drives(self):
         facts = self.root / "facts"
@@ -156,6 +226,8 @@ class Receipts(unittest.TestCase):
         session = mock.Mock(**{"communicate.return_value": ("", "ERROR:  40P01"), "poll.return_value": 0})
 
         def psql(sql, *args, **kwargs):
+            if "pg_control_system" in sql:
+                return json.dumps(SERVER)
             return trigger if "pg_trigger" in sql else "f" if "has_table_privilege" in sql else "1"
 
         with mock.patch.multiple(check, psql=psql, export=lambda *a: "x", run_script=mock.DEFAULT), \
