@@ -409,8 +409,8 @@ def main(args):
             result.update(status="inconclusive", reason="independent S006 checks remain pending")
         if (clean_head() != head or sha(driver) != common["driver_sha256"]
                 or sha(oracle) != common["oracle_sha256"]
-                or measured_host(remote, options.pg_bin, options.host) != measured):
-            raise Stop("mismatch", "the measured host, revision, driver or oracle evidence changed")
+                or measured_host(remote, options.pg_bin, options.host) != measured or not latency_held()):
+            raise Stop("mismatch", "a host, the revision, driver or oracle evidence changed")
     except Stop as error:
         result = {"status": error.status, "reason": str(error), "provisional_decision": None}
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError,

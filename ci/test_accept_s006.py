@@ -235,6 +235,32 @@ class Runner(unittest.TestCase):
             report, = (root / "bench/results/S006").glob("*/run.json")
             self.assertEqual(json.loads(report.read_text())["status"], "inconclusive")
 
+    def test_load_host_losing_the_latency_hold_during_the_run_cannot_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "versions.toml").write_text('[python]\nversion = "3"\n')
+            facts, driver, oracle = root / "host.txt", root / "driver", root / "oracle.json"
+            facts.write_text("full host\n")
+            driver.write_text("x")
+            driver.chmod(0o755)
+            oracle.write_text("{}")
+            host = {"sha": "a" * 40, "boot": "0" * 32, "latency_held": True, "versions": {}}
+            with (patch("accept_s006.ROOT", root), patch("accept_s006.clean_head", return_value="a" * 40),
+                  patch("accept_s006.signal.signal"), patch("accept_s006.Remote"),
+                  patch("accept_s006.platform.system", return_value="Linux"),
+                  patch("accept_s006.platform.python_version", return_value="3"),
+                  patch("accept_s006.Path.read_text", autospec=True,
+                        side_effect=lambda p, *a, **k: "1" * 32 if str(p).startswith("/proc") else
+                        p.read_bytes().decode()),
+                  patch("accept_s006.latency_held", side_effect=[True, False]),
+                  patch("accept_s006.measured_host", return_value=host),
+                  patch("accept_s006.verdicts", return_value=({}, [], [])),
+                  patch("accept_s006.measure", return_value={"status": "match"}),
+                  redirect_stdout(io.StringIO())):
+                code = main(["--host", "H1", "--host-facts", str(facts), "--measured", "m", "--remote-root", "/r",
+                             "--driver", str(driver), "--oracle-evidence", str(oracle)])
+            self.assertEqual(code, EXIT["mismatch"])
+
     def test_ancillary_oracle_observations_do_not_turn_into_passes(self):
         case_root = ROOT / "tests/cases/S006/expected.json"
         cases = json.loads(case_root.read_text())["required_k_cases"]
