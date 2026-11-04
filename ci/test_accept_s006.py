@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from accept import EXIT
 from accept_s003 import Remote
-from accept_s006 import (measured_host, CHECKS, FORMAT, MODES, RIVALS, ROOT, decide, effect, main,
+from accept_s006 import (latency_held, measured_host, CHECKS, FORMAT, MODES, RIVALS, ROOT, decide, effect, main,
                          measure, schedule, selection, sha, verdicts)
 
 
@@ -77,6 +77,11 @@ class Runner(unittest.TestCase):
         with patch("accept_s006.checked", return_value='{"boot": "b"}') as sent:
             self.assertEqual(measured_host(remote, "/pg"), {"boot": "b"})
         self.assertIn("ci/accept_s006.py _host /pg H1", sent.call_args.args[-1])
+
+    def test_latency_hold_is_read_from_the_kernel_value(self):
+        for output, code, held in ((" 00 00 00 00\n", 0, True), (" 00 94 35 77\n", 0, False), ("", 1, False)):
+            with patch("accept_s006.subprocess.run", return_value=SimpleNamespace(returncode=code, stdout=output)):
+                self.assertEqual(latency_held(), held)
 
     def test_schedule_is_balanced_and_repeatable(self):
         planned = schedule(4)

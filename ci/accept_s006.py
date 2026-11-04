@@ -30,6 +30,7 @@ from pathlib import Path
 from accept import EXIT, REDUCED_MARK, REHEARSAL_MARK, ROOT, SMALL, Stop
 from accept_s002 import clean_head, measured_versions, stop_group
 from accept_s003 import Remote, checked, write
+from host_setup import CPU_LATENCY_CHECK, cpu_latency_is_zero
 
 MODES = ("off", "log", "key", "append", "summary")
 RIVALS = MODES[2:]
@@ -331,6 +332,12 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
     return result
 
 
+def latency_held():
+    """True when this host holds the zero CPU wake-up latency request that timing runs need."""
+    done = subprocess.run(CPU_LATENCY_CHECK, capture_output=True, text=True, timeout=10)
+    return done.returncode == 0 and cpu_latency_is_zero(done.stdout)
+
+
 def measured_host(remote, pg_bin, host="H1"):
     # Remote.helper runs accept_s003.py, which has no _host mode.
     return json.loads(checked(*remote.command("target/pins/python/bin/python3", "-B", "ci/accept_s006.py",
@@ -340,7 +347,8 @@ def measured_host(remote, pg_bin, host="H1"):
 def main(args):
     if args[:1] == ["_host"]:
         boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        print(json.dumps({"boot": boot, "sha": clean_head(), "versions": measured_versions(args[1], args[2])}))
+        print(json.dumps({"boot": boot, "sha": clean_head(), "versions": measured_versions(args[1], args[2]),
+                          "latency_held": latency_held()}))
         return 0
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--host", choices=[SMALL, "H1"], required=True)
@@ -383,6 +391,8 @@ def main(args):
         if (measured["sha"] != head or uuid.UUID(measured["boot"]) ==
                 uuid.UUID(Path("/proc/sys/kernel/random/boot_id").read_text().strip())):
             raise Stop("usage", "load and measured hosts must run the same revision on separate boots")
+        if not (latency_held() and measured.get("latency_held")):
+            raise Stop("usage", "both hosts must hold the zero CPU latency request")
         driver = options.driver.resolve(strict=True)
         if not driver.is_file() or not os.access(driver, os.X_OK):
             raise Stop("usage", "the workload driver must be executable")
