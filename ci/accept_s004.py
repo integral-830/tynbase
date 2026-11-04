@@ -569,6 +569,8 @@ def main(args):
         if options.s003_receipt is not None:
             try:
                 checks["stock_oracle_regression"] = prior_stock_receipt(options.s003_receipt, head, options.host)
+                if options.step == "S004":
+                    checks["BM-01.c"] = {**checks["stock_oracle_regression"], "source": "stock_oracle_regression"}
             except (OSError, ValueError, KeyError, TypeError):
                 checks["stock_oracle_regression"]["reason"] = "supplied S003 stock-oracle receipt is incomplete, unsealed or from a different revision/host class"
         version = result["build"]["rust"].split()[1]

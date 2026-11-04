@@ -20,12 +20,11 @@ from accept_s004 import (capture_case, full_trace, observed_trace, position, pro
 # The card's due conditions are distinct from cases due at later steps.
 COMMON = {
     "stock_oracle_regression": "needs a sealed S003 stock-oracle receipt from this exact revision and host class",
-    "branch_policy_verdicts": "the log path does not prove writer identity, exclusion and fencing over the entire interval",
-    "BM-01.c": "requires independently graded due branch verdicts, including zero false passes",
     "BM-04.a": "requires a complete accepted S003 timing comparison with the earlier-build baseline",
     "earlier_build_rerun": "requires the accepted previous-build identity and K01/K02/K15 where due plus earlier budgets",
 }
 S004 = {
+    "BM-01.c": "requires exact-revision stock oracle correct verdicts for all 20 K cases and zero false passes",
     "decoder_contract": "pinned host executable has not completed the parser conformance tests",
     "marker_contract": "pinned host executable has not completed the boundary and warning refusal tests",
     "live_server_warning": "server warning with otherwise complete committed boundaries has not been injected",
@@ -52,6 +51,8 @@ S004 = {
     "capture_off_undo": "requires a replica-WAL seed without a slot and a verified branch path for that mode",
 }
 S005 = {
+    "branch_policy_verdicts": "the log path does not prove writer identity, exclusion and fencing over the entire interval",
+    "BM-01.c": "requires independently graded product verdicts for the 15 due K cases, including zero false passes",
     "reducer_contract": "pinned host executable has not exercised cut/reordered/TRUNCATE and TOAST/key-move refusal tests",
     "generated_histories": "100000 independent model histories must run in the pinned host executable",
     "G04_log": "live G04 log capture, independent table comparison and WAL counts have not run",
@@ -131,7 +132,8 @@ def run_conformance(directory, target, version, step, checks):
         entry.pop("reason", None)
         if step == "S005":
             checks["generated_histories"] = {"status": "match", "histories": 100000,
-                                             "evidence": name, "test": required[-1]}
+                                             "evidence": name, "test": required[-1],
+                                             "source_sha256": sha(ROOT / "crates/tyn-core/tests/reduce_cases.rs")}
 
 
 def check_g04(receipt, capture, verification, wal, oid, initial, unaffected, manifest, record):
@@ -608,11 +610,12 @@ def prior_stock_receipt(path, head, host):
             or build.get("sha") != head or build.get("profile") != "release"
             or not re.fullmatch(r"[0-9a-f]{64}", build.get("binary_sha256", ""))
             or versions.get("versions_sha256") != sha(ROOT / "versions.toml")
-            or oracle.get("status") != "match"
+            or oracle.get("status") != "match" or oracle.get("correct") != 20 or oracle.get("false_passes") != 0
             or oracle.get("cases") != {f"K{n:02}": "match" for n in range(1, 21)}
             or not oracle_cleanup_complete(oracle)):
         raise ValueError("prior oracle receipt is incomplete or belongs to another revision/host class")
-    return {"status": "match", "run_id": record["run_id"], "receipt_sha256": checksum, "cases": 20}
+    return {"status": "match", "run_id": record["run_id"], "receipt_sha256": checksum,
+            "cases": 20, "false_passes": 0}
 
 
 if __name__ == "__main__":

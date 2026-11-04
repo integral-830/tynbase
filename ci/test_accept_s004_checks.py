@@ -30,6 +30,8 @@ class Checks(unittest.TestCase):
     def test_due_checks_are_independent_of_future_cases(self):
         s004, s005 = conditions("S004"), conditions("S005")
         self.assertNotIn("G04_log", s004)
+        self.assertNotIn("branch_policy_verdicts", s004)
+        self.assertIn("branch_policy_verdicts", s005)
         self.assertNotIn("quota_during_read", s005)
         self.assertEqual(set(FUTURE), {"K15", "K16", "K17", "K18", "K20"})
         cases = [{"status": "match"} for _ in CASES]
@@ -169,7 +171,8 @@ class Checks(unittest.TestCase):
             raw = {"sha": "a" * 40, "host": "H1-S", "run_id": "b" * 32,
                    "build": {"sha": "a" * 40, "profile": "release", "binary_sha256": "c" * 64},
                    "versions": {"versions_sha256": hashlib.sha256((ROOT / "versions.toml").read_bytes()).hexdigest()},
-                   "stock_oracle": {"status": "match", "cases": dict.fromkeys(teardown, "match"), "teardown": teardown}}
+                   "stock_oracle": {"status": "match", "correct": 20, "false_passes": 0,
+                                    "cases": dict.fromkeys(teardown, "match"), "teardown": teardown}}
             path.write_text(json.dumps(raw))
             (path.parent / "SHA256SUMS").write_text(hashlib.sha256(path.read_bytes()).hexdigest() + "  cases.json\n")
             self.assertEqual(prior_stock_receipt(path, raw["sha"], raw["host"])["cases"], 20)
