@@ -28,13 +28,6 @@ from generate import CHECKSUM
 
 CASES = [f"K{n:02}" for n in (*range(1, 15), 19)]
 FAULTS = {"K13", "K14"}
-PENDING = {
-    "S004": ["decoder warning on a live branch", "quota during read and concurrent trial",
-             "postmaster crash after commit before SEAL", "trigger control coverage and parity",
-             "stock oracle regression for all K cases", "capture resource and timing budgets"],
-    "S005": ["K15-K18 and K20", "G04 and 100000 independent histories", "one million writes to one key",
-             "capture-mode parity and undo", "BM-07.a", "BM-07.b", "BM-01.c", "BM-02.a", "BM-04.a"],
-}
 MAX_EVIDENCE = 64 * 1024 * 1024
 
 
@@ -385,8 +378,9 @@ def supports_capture(binary):
     return code == 2 and "tynbase cell capture --seed" in output + errors
 
 
-def capture_case(binary, options, script, verify, timed, receipt, seen):
-    command = [binary, "cell", "capture", "--seed", options.seed, "--script", script, "--verify", verify]
+def capture_case(binary, options, script, verify, timed, receipt, seen, diagnostic=None):
+    command = [binary, "cell", *(["drill", diagnostic] if diagnostic else ["capture"]),
+               "--seed", options.seed, "--script", script, "--verify", verify]
     if timed:
         command += ["--timeout-ms", "5000"]
     env = {**os.environ, "PGDATABASE": options.database, "TYN_PG_BIN": options.pg_bin}
@@ -400,6 +394,7 @@ def capture_case(binary, options, script, verify, timed, receipt, seen):
     except BaseException:
         recovery_receipt(receipt, transcript_text(transcript / "stdout.log"), transcript_text(transcript / "stderr.log"))
         raise
+    receipt["exit_code"] = code
     directory = recovery_receipt(receipt, output, errors)
     attempt = receipt.get("attempt")
     if attempt is not None:
@@ -425,6 +420,9 @@ def capture_case(binary, options, script, verify, timed, receipt, seen):
     if (capture["format"] != "tyn-capture/1" or capture["attempt"] != attempt
             or capture["script_status"] != ("client_timeout" if timed else "completed")):
         raise ValueError("capture receipt differs from the requested trial")
+    decoded_us = capture.get("submission_to_decoded_us")
+    if type(decoded_us) is int and decoded_us > 0:
+        receipt["submission_to_decoded_us"] = decoded_us
     verification = private_read(directory / "verify.log")
     receipt["verification_sha256"] = hashlib.sha256(verification.encode()).hexdigest()
     wal = None
@@ -483,6 +481,7 @@ def main(args):
     parser.add_argument("--pg-bin", default="/usr/lib/postgresql/18/bin")
     parser.add_argument("--seed", required=True)
     parser.add_argument("--database", default="tyn_orders")
+    parser.add_argument("--s003-receipt", type=Path, help="sealed same-revision S003 cases.json containing stock-oracle teardown evidence")
     options = parser.parse_args(args)
     if not re.fullmatch(r"[a-zA-Z0-9_]+", options.database):
         parser.error("--database must be a plain database name")
@@ -512,10 +511,15 @@ def main(args):
     directory.mkdir(mode=0o700)
     (directory / "host-facts.txt").write_text(facts)
     receipts = [{"case": label, "status": "pending"} for label in CASES]
-    pending = PENDING["S004"] + PENDING["S005"]
+    from accept_s004_checks import (FUTURE, check_status, conditions, pending_checks, prior_stock_receipt,
+                                    run_all_cuts, run_capture_crash, run_components, run_conformance, run_g04,
+                                    run_read_fault, run_reducer_undo)
+    checks = conditions(options.step)
     result = {"step": options.step, "host": options.host, "sha": head, "run_id": run_id,
               "host_facts_sha256": hashlib.sha256(facts.encode()).hexdigest(),
-              "cases": receipts, "pending_checks": pending, "status": "unfinished"}
+              "cases": receipts, "conditions": checks, "pending_checks": pending_checks(checks), "status": "unfinished"}
+    if options.step == "S005":
+        result["future_cases"] = {case: {"status": "pending", "due_step": when} for case, when in FUTURE.items()}
     status = "unfinished"
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(EXIT["unfinished"]))
     try:
@@ -524,7 +528,7 @@ def main(args):
         result["build"] = release_build(directory, head, path)
         binary = directory / "tynbase"
         if not supports_capture(binary):
-            result["pending_checks"] = [*pending, "capture CLI unavailable"]
+            result["capture_cli"] = "pending"
             raise Stop("inconclusive", "capture CLI unavailable")
         expected_fixture = fixture("S002")["fixture"]
         traces = fixture("S004")["application_transactions"]["expected"]
@@ -556,9 +560,47 @@ def main(args):
                                                       verify, label in FAULTS, receipt, seen)
             check_case(receipt, capture, verification, wal, oid, traces, reduced, initial, unaffected, manifest)
             write(folder / "cases.json", result)
+        if options.step == "S004":
+            times = [receipt.get("submission_to_decoded_us") for receipt in receipts]
+            if all(type(value) is int and value > 0 for value in times):
+                checks["submission_to_decoded_output"] = {"status": "match", "cases": len(times),
+                                                          "min_us": min(times), "max_us": max(times),
+                                                          "clock": "measured cell CLI entry to verified decode return"}
+        if options.s003_receipt is not None:
+            try:
+                checks["stock_oracle_regression"] = prior_stock_receipt(options.s003_receipt, head, options.host)
+            except (OSError, ValueError, KeyError, TypeError):
+                checks["stock_oracle_regression"]["reason"] = "supplied S003 stock-oracle receipt is incomplete, unsealed or from a different revision/host class"
+        version = result["build"]["rust"].split()[1]
+        target = directory / "proof-target"
+        run_conformance(directory, target, version, options.step, checks)
+        diagnostic_dir = directory / "diagnostic-build"
+        diagnostic_dir.mkdir(mode=0o700)
+        result["diagnostic_build"] = release_build(diagnostic_dir, head, path, features=("tyn-cli/acceptance-drills",))
+        diagnostic = diagnostic_dir / "tynbase"
+        if options.step == "S004":
+            for mode, label in (("warning", "live_server_warning"), ("publication", "live_publication_warning"),
+                                ("unknown", "live_unknown_record"), ("nonce", "live_marker_nonce"),
+                                ("host", "live_marker_host"), ("pool", "live_marker_pool"),
+                                ("attempt", "live_marker_attempt"), ("epoch", "live_marker_epoch"),
+                                ("remove-seal", "live_marker_missing"), ("misorder", "live_marker_order")):
+                run_read_fault(binary, options, directory, verify, seen, mode, checks[label])
+                write(folder / "cases.json", result)
+            run_all_cuts(binary, options, directory, verify, seen, checks["live_message_boundary_cuts"])
+            write(folder / "cases.json", result)
+            run_capture_crash(diagnostic, options, directory, oid, initial, unaffected, manifest, traces["K01"],
+                              checks["crash_before_seal"])
+            write(folder / "cases.json", result)
+        else:
+            run_g04(binary, options, verify, seen, oid, initial, unaffected, manifest, checks["G04_log"])
+            write(folder / "cases.json", result)
+            run_reducer_undo(diagnostic, options, verify, seen, oid, initial, unaffected, manifest, traces, checks["reducer_undo"])
+            write(folder / "cases.json", result)
+            bench = ROOT / "bench/results/S005" / run_id
+            run_components(directory, target, version, checks, bench, head, options.host, run_id)
         if clean_head(path) != head or sha(ROOT / path) != result["seed"]["file_sha256"]:
             raise Stop("mismatch", "revision or seed manifest changed during run")
-        status = step_status(receipts, pending)
+        status = check_status(receipts, checks)
     except Stop as error:
         status = error.status
         result["reason"] = str(error)
@@ -566,6 +608,7 @@ def main(args):
         result["reason"] = f"incomplete run ({type(error).__name__})"
     finally:
         result["status"] = status
+        result["pending_checks"] = pending_checks(checks)
         write(folder / "cases.json", result)
         seal(folder)
     print(json.dumps({"status": status, "host": options.host, "results": str(folder)}))

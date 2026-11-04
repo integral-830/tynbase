@@ -128,7 +128,7 @@ def owned_postmaster(process, directory, data, ready, pg_bin):
         os.close(fd)
 
 
-def manual_recovery(directory, data, port, database, pg_bin, old_pid):
+def manual_recovery(directory, data, port, database, pg_bin, old_pid, diagnose=None):
     """Start the same dataset directly, outside the cell, after its original process ended."""
     socket = directory / "socket"
     config = directory / "postgresql.conf"
@@ -160,6 +160,8 @@ def manual_recovery(directory, data, port, database, pg_bin, old_pid):
                                      "-c", "SELECT status FROM public.orders WHERE id=7", env={}, timeout=10)
                     if result.strip() != "1":
                         raise Stop("mismatch", "acknowledged synchronous commit did not recover")
+                    if diagnose is not None:
+                        diagnose(directory, port)
                     process.send_signal(signal.SIGQUIT)
                     if process.wait(timeout=30):
                         raise ValueError("manual recovery shutdown failed")
@@ -170,7 +172,7 @@ def manual_recovery(directory, data, port, database, pg_bin, old_pid):
             stop_group(process)
 
 
-def run_drill(binary, seed, database, pg_bin, script, kind, receipt):
+def run_drill(binary, seed, database, pg_bin, script, kind, receipt, diagnose=None):
     transcript = Path(receipt["transcript_directory"]) if "transcript_directory" in receipt else Path(tempfile.mkdtemp(prefix=f"drill-{kind}-", dir=binary.parent))
     info = transcript.stat(follow_symlinks=False)
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
@@ -193,7 +195,7 @@ def run_drill(binary, seed, database, pg_bin, script, kind, receipt):
             if receipt.get("attempt") != attempt or receipt["recovery"].get("identity_conflict"):
                 raise ValueError("drill checkpoint identity differs from its attempt record")
             directory = attempt_path(attempt)
-            port = first.get("port") if kind == "sync-crash" else None
+            port = first.get("port") if kind in ("sync-crash", "capture-crash") else None
             identity = clone_identity(directory, attempt, manifest)
             data = identity[-1]
             if kind == "before-start":
@@ -215,12 +217,16 @@ def run_drill(binary, seed, database, pg_bin, script, kind, receipt):
                 errors = transcript_text(transcript / "stderr.log")
                 if process.returncode != EXIT["unfinished"] or "server_restarted" not in errors:
                     raise Stop("mismatch", "the original cell did not end as server_restarted")
+                if kind == "capture-crash":
+                    if "evidence SEAL incomplete after crash" not in errors or (directory / "evidence/capture.json").exists():
+                        raise Stop("mismatch", "original crash attempt did not remain incomplete before SEAL")
+                    receipt["original_capture_incomplete"] = True
                 if (data / "postmaster.pid").read_text().splitlines()[0] != str(old_pid):
                     raise Stop("mismatch", "original attempt restarted automatically")
                 receipt["automatic_restart"] = False
                 if clone_identity(directory, attempt, manifest) != identity:
                     raise ValueError("clone identity changed before manual recovery")
-                receipt["recovered_commit"] = manual_recovery(directory, data, port, database, pg_bin, old_pid)
+                receipt["recovered_commit"] = manual_recovery(directory, data, port, database, pg_bin, old_pid, diagnose)
             receipt["cleanup"] = destroy_drill(directory, attempt, manifest, identity, port)
             cleaned = True
             receipt["recovery"]["status"] = "confirmed_clean"

@@ -120,6 +120,7 @@ def check(suite, _out):
     suite.run("cargo", "clippy", "--workspace", "--all-targets", "--all-features", "--locked", "--", "-D", "warnings")
     suite.run("cargo", "test", "--workspace", "--locked")
     suite.run("cargo", "test", "-p", "tyn-cli", "--features", "acceptance-drills", "--locked")
+    suite.run("cargo", "test", "-p", "tyn-core", "--example", "reducer_component", "--locked")
     suite.tests("test_*.py")
     # Each of these must exist by name: other test files would hide their removal.
     suite.require("tests/cases/S001/test_compare.py", "tests/cases/S001/test_fixtures.py")

@@ -71,17 +71,56 @@ pub fn capture(args: &[&str]) -> Result<String, (u8, String)> {
 
 #[cfg(feature = "acceptance-drills")]
 pub fn drill(args: &[&str]) -> Result<String, (u8, String)> {
-    let usage = "usage: tynbase cell drill <before-start|sync-crash> --seed <id> --script <file>";
-    let Some((fault @ ("before-start" | "sync-crash"), args)) =
+    if let ["decode-recovery", directory] = args {
+        return decode_recovery(Path::new(directory)).map_err(|why| (4, why));
+    }
+    let usage = "usage: tynbase cell drill <before-start|sync-crash|capture-crash|capture-only> --seed <id> --script <file> [--verify <file>]";
+    let Some((fault @ ("before-start" | "sync-crash" | "capture-crash" | "capture-only"), args)) =
         args.split_first().map(|(fault, args)| (*fault, args))
     else {
         return Err((2, usage.into()));
     };
     let (manifest, script, verify) = parse(args).map_err(|why| (2, format!("{why}\n{usage}")))?;
-    if verify.is_some() {
+    if verify.is_some() && fault != "capture-only" {
         return Err((2, usage.into()));
     }
-    execute(&manifest, script, None, Instant::now(), None, Some(fault)).map_err(|why| (4, why))
+    execute(&manifest, script, verify, Instant::now(), None, Some(fault)).map_err(|why| (4, why))
+}
+
+#[cfg(feature = "acceptance-drills")]
+fn decode_recovery(directory: &Path) -> Result<String, String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let metadata = directory
+        .symlink_metadata()
+        .map_err(|_| "missing diagnostic directory")?;
+    if !metadata.is_dir() || metadata.mode() & 0o077 != 0 {
+        return Err("diagnostic directory is not private".into());
+    }
+    let source = directory.join("recovery.copy");
+    let metadata = source
+        .symlink_metadata()
+        .map_err(|_| "missing recovery COPY")?;
+    if !metadata.is_file() || metadata.len() > EVIDENCE_LIMIT as u64 {
+        return Err("invalid recovery COPY".into());
+    }
+    let input = fs::read(source).map_err(|_| "read recovery COPY")?;
+    let frames = tyn_core::pgoutput::decode_copy(
+        &input,
+        DecodeLimits {
+            max_copy_bytes: EVIDENCE_LIMIT,
+            max_frames: 1_000_000,
+        },
+    )
+    .map_err(|_| "diagnostic decode incomplete")?;
+    let output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(directory.join("diagnostic-frames.json"))
+        .map_err(|_| "create diagnostic frame file")?;
+    serde_json::to_writer(output, &frames.iter().map(frame).collect::<Vec<_>>())
+        .map_err(|_| "write diagnostic frames")?;
+    Ok("diagnostic frames written; capture coverage remains incomplete".into())
 }
 
 // The host supervisor drives these test-only checkpoints, with a bounded wait.
@@ -239,7 +278,28 @@ fn execute(
                 (to_ready, phases) = (Some(submitted.elapsed()), Some(timings));
                 write_ready(io::stdout().lock(), &attempt.id, port)
                     .map_err(|e| format!("write ready event: {e}"))?;
-                if let Some(timed) = capture {
+                if drill == Some("capture-crash") {
+                    let mut evidence = LocalEvidence;
+                    let opened = evidence
+                        .open(
+                            &branch,
+                            &seed,
+                            &options,
+                            Instant::now() + Duration::from_secs(30),
+                        )
+                        .map_err(|_| "evidence OPEN incomplete")?;
+                    run_script(&options, &script, &script_log, false)?;
+                    drill_checkpoint("commit_ack", &attempt.id)?;
+                    if evidence
+                        .seal(opened, Instant::now() + Duration::from_secs(10))
+                        .is_ok()
+                    {
+                        return Err("crash drill unexpectedly sealed".into());
+                    }
+                    return Err("evidence SEAL incomplete after crash".into());
+                } else if let Some(timed) =
+                    capture.or((drill == Some("capture-only")).then_some(false))
+                {
                     captured = Some(capture_trial(
                         &branch,
                         &seed,
@@ -247,7 +307,11 @@ fn execute(
                         &script,
                         verify.as_deref(),
                         &work_dir,
-                        timed,
+                        CaptureMode {
+                            timed,
+                            reduce: drill != Some("capture-only"),
+                            submitted,
+                        },
                     )?);
                 } else {
                     run_script(&options, &script, &script_log, false)?;
@@ -264,8 +328,11 @@ fn execute(
         let stopped = cell
             .stop(&mut postmaster)
             .map_err(|e| cell_error("stop", e));
-        retained_for_recovery = drill == Some("sync-crash")
-            && trial.is_ok()
+        retained_for_recovery = ((drill == Some("sync-crash") && trial.is_ok())
+            || (drill == Some("capture-crash")
+                && trial
+                    .as_ref()
+                    .is_err_and(|error| error == "evidence SEAL incomplete after crash")))
             && stopped
                 .as_ref()
                 .is_err_and(|error| error == "stop: server_restarted");
@@ -416,6 +483,12 @@ fn frame(frame: &Frame) -> Json {
     }
 }
 
+struct CaptureMode {
+    timed: bool,
+    reduce: bool,
+    submitted: Instant,
+}
+
 fn capture_trial(
     branch: &Branch,
     seed: &Manifest,
@@ -423,7 +496,7 @@ fn capture_trial(
     script: &Path,
     verify: Option<&Path>,
     directory: &Path,
-    timed: bool,
+    mode: CaptureMode,
 ) -> Result<Json, String> {
     DirBuilder::new()
         .mode(0o700)
@@ -434,7 +507,13 @@ fn capture_trial(
     let opened = capture
         .open(branch, seed, options, deadline())
         .map_err(|_| "evidence OPEN incomplete")?;
-    script_client(options, script, &directory.join("script.log"), false, timed)?;
+    script_client(
+        options,
+        script,
+        &directory.join("script.log"),
+        false,
+        mode.timed,
+    )?;
     let inactive = || {
         control(
             options,
@@ -461,30 +540,26 @@ fn capture_trial(
             deadline(),
         )
         .map_err(|_| "evidence read incomplete")?;
+    let submission_to_decoded_us = mode.submitted.elapsed().as_micros();
     // The hosted K fixtures use FULL images; missing seed images fail closed.
-    let reduced = reduce::reduce(
-        &evidence.frames,
-        &seed.tables,
-        &|_| None,
-        ReduceLimits {
-            max_state_bytes: reduce::MAX_STATE_BYTES,
-        },
-    )
-    .map_err(|_| "evidence reduction incomplete")?;
+    let reduced = if mode.reduce {
+        Some(
+            reduce::reduce(
+                &evidence.frames,
+                &seed.tables,
+                &|_| None,
+                ReduceLimits {
+                    max_state_bytes: reduce::MAX_STATE_BYTES,
+                },
+            )
+            .map_err(|_| "evidence reduction incomplete")?,
+        )
+    } else {
+        None
+    };
     if let Some(verify) = verify {
         run_script(options, verify, &directory.join("verify.log"), true)?;
     }
-    let keys = reduced.keys.iter().map(|state| {
-        let image = |row: &reduce::Row<'_>| row.iter().map(|v| value(v)).collect::<Vec<_>>();
-        json!({"relation":state.key.relation,"key":hex(&state.key.encoded),"first":state.first.as_ref().map(image),"last":state.last.as_ref().map(image)})
-    }).collect::<Vec<_>>();
-    let key = |key: &reduce::RowKey| json!({"relation": key.relation, "key": hex(&key.encoded)});
-    let differences = reduced
-        .differences()
-        .map(|state| key(&state.key))
-        .collect::<Vec<_>>();
-    let touched = reduced.touched().map(key).collect::<Vec<_>>();
-    let unchanged_touched = reduced.unchanged_touched().map(key).collect::<Vec<_>>();
     let relation_ids = seed
         .tables
         .iter()
@@ -503,14 +578,32 @@ fn capture_trial(
     )
     .ok()
     .and_then(|text| u32::from_str_radix(&text, 16).ok());
-    Ok(
-        json!({"format":"tyn-capture/1","attempt":branch.attempt.id,"seed_id":seed.seed_id,"manifest_digest":seed.manifest_digest,
-        "c0":lsn(evidence.c0),"seal_end":lsn(evidence.seal_end),"script_status":if timed {"client_timeout"} else {"completed"},
-        "frames":evidence.frames.iter().map(frame).collect::<Vec<_>>(),"keys":keys,
-        "differences":differences,"touched":touched,"unchanged_touched":unchanged_touched,
+    let mut result = json!({"format":"tyn-capture/1","attempt":branch.attempt.id,"seed_id":seed.seed_id,"manifest_digest":seed.manifest_digest,
+        "c0":lsn(evidence.c0),"seal_end":lsn(evidence.seal_end),"script_status":if mode.timed {"client_timeout"} else {"completed"},
+        "frames":evidence.frames.iter().map(frame).collect::<Vec<_>>(),
+        "submission_to_decoded_us":submission_to_decoded_us,
         "agent_sessions_gone_at_seal":true,"prepared_empty_at_seal":true,
-        "wal_relations":locator,"timeline":timeline}),
-    )
+        "wal_relations":locator,"timeline":timeline});
+    if let Some(reduced) = reduced {
+        let key =
+            |key: &reduce::RowKey| json!({"relation": key.relation, "key": hex(&key.encoded)});
+        result["keys"] = json!(reduced.keys.iter().map(|state| {
+            let image = |row: &reduce::Row<'_>| row.iter().map(|v| value(v)).collect::<Vec<_>>();
+            json!({"relation":state.key.relation,"key":hex(&state.key.encoded),"first":state.first.as_ref().map(image),"last":state.last.as_ref().map(image)})
+        }).collect::<Vec<_>>());
+        result["differences"] = json!(
+            reduced
+                .differences()
+                .map(|state| key(&state.key))
+                .collect::<Vec<_>>()
+        );
+        result["touched"] = json!(reduced.touched().map(key).collect::<Vec<_>>());
+        result["unchanged_touched"] =
+            json!(reduced.unchanged_touched().map(key).collect::<Vec<_>>());
+    } else {
+        result["reducer_status"] = json!("not_run");
+    }
+    Ok(result)
 }
 
 fn export_wal(
@@ -841,6 +934,20 @@ mod tests {
         ] {
             assert_eq!(drill(&args).err().map(|error| error.0), Some(2));
         }
+    }
+
+    #[cfg(feature = "acceptance-drills")]
+    #[test]
+    fn diagnostic_decode_refuses_non_copy_without_a_frame_file() {
+        let base = std::env::temp_dir().join(format!("tyn-diag-decode-{}", std::process::id()));
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&base)
+            .expect("private test directory");
+        fs::write(base.join("recovery.copy"), b"not a binary COPY").expect("test COPY");
+        assert!(decode_recovery(&base).is_err());
+        assert!(!base.join("diagnostic-frames.json").exists());
+        fs::remove_dir_all(base).expect("test cleanup");
     }
 
     #[test]
