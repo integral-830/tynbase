@@ -94,6 +94,10 @@ def parse(arguments):
     server.add_argument("--disk", required=True)
     server.add_argument("--listen", required=True, type=address)
     server.add_argument("--load", required=True, type=address)
+    server.add_argument("--disk-write-bytes-per-second", type=int, metavar="BYTES_PER_SECOND",
+                        help="measured sustained disk write rate, used to set zfs_dirty_data_max")
+    server.add_argument("--zfs-txg-timeout", type=int, metavar="SECONDS",
+                        help="ZFS transaction group timeout, using the module default when omitted")
     # A small spare disk is enough to try the setup. Every other disk check stays.
     size = server.add_mutually_exclusive_group()
     size.add_argument("--rehearsal", action="store_true")
@@ -102,7 +106,13 @@ def parse(arguments):
     beside = roles.add_parser("beside")
     beside.add_argument("--listen", required=True, type=address)
     beside.add_argument("--load", required=True, type=address)
-    return parser.parse_args(arguments)
+    options = parser.parse_args(arguments)
+    if options.role == "server":
+        if options.disk_write_bytes_per_second is not None and not 2 <= options.disk_write_bytes_per_second < 2**64:
+            server.error("--disk-write-bytes-per-second must be an integer from 2 to 2^64 - 1")
+        if options.zfs_txg_timeout is not None and not 0 < options.zfs_txg_timeout < 2**32:
+            server.error("--zfs-txg-timeout must be a positive unsigned 32-bit integer")
+    return options
 
 
 def login_rules(load):
@@ -219,12 +229,26 @@ def setup(options, run=system, check=device.check, fetch=install_pins.fetch, mou
     run(["ldconfig"])
     # The Ubuntu kernel ships its own, older ZFS module. The built one must win.
     write(etc / "depmod.d" / "tyn-zfs.conf", "override zfs * extra\noverride spl * extra\n")
-    write(etc / "modprobe.d" / "tyn-zfs.conf", f"options zfs zfs_arc_max={arc_bytes()} zfs_bclone_enabled=0\n")
+    write_rate = options.disk_write_bytes_per_second
+    tuning = {"zfs_dirty_data_max": write_rate // 2 if write_rate is not None else None,
+              "zfs_txg_timeout": options.zfs_txg_timeout}
+    module_options = [f"zfs_arc_max={arc_bytes()}", "zfs_bclone_enabled=0"]
+    module_options.extend(f"{name}={value}" for name, value in tuning.items() if value is not None)
+    write(etc / "modprobe.d" / "tyn-zfs.conf", f"options zfs {' '.join(module_options)}\n")
     run(["depmod", "-a", release])
     run(["modprobe", "zfs"])
     have = loaded.read_text().strip()
     if have.split("-")[0] != zfs["version"]:
         raise device.Refused(f"the loaded ZFS module is {have}, not {zfs['version']}")
+    live_tuning = {}
+    for name, requested in tuning.items():
+        try:
+            value = int((loaded.parent / "parameters" / name).read_text())
+        except (OSError, ValueError) as error:
+            raise device.Refused(f"cannot read live {name}") from error
+        if value <= 0 or (requested is not None and value != requested):
+            raise device.Refused(f"live {name}={value} does not match setup (requested {requested})")
+        live_tuning[name] = value
 
     floor = (device.REHEARSAL_BYTES if options.rehearsal else
              device.REDUCED_BYTES if options.reduced else device.MIN_BYTES)
@@ -251,6 +275,10 @@ def setup(options, run=system, check=device.check, fetch=install_pins.fetch, mou
     facts.parent.mkdir(parents=True, exist_ok=True)
     with open(facts, "w", encoding="utf-8") as out:
         out.write(f"{CPU_LATENCY_FACT}\n")
+        if write_rate is not None:
+            out.write(f"disk_write_bytes_per_second={write_rate}\n")
+        for name, value in live_tuning.items():
+            out.write(f"{name}={value}\n")
         if options.rehearsal:
             out.write(f"{device.REHEARSAL_MARK}: set up with a small disk, never evidence\n")
         if options.reduced:

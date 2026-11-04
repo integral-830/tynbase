@@ -22,6 +22,12 @@ sudo python3 ci/host_setup.py load
 
 The server setup builds the pinned OpenZFS from source, checks the disk with `ci/device.py` and only then creates the pool `tyn` on it. A disk with a signature is never touched, so the setup does not repair or repeat itself. `ci/device.py` only reads and can be run again by hand.
 
+### ZFS transaction group tuning
+
+When a sustained write rate has been measured for the selected data disk, pass it to `server` as `--disk-write-bytes-per-second <bytes-per-second>`. Setup sets `zfs_dirty_data_max` to half that rate, rounded down to whole bytes. For example, `--disk-write-bytes-per-second 600000000` sets `zfs_dirty_data_max=300000000`. Supply a measurement from an approved host run. Omitting the option leaves the ZFS default in effect.
+
+Use `--zfs-txg-timeout <seconds>` to override the transaction group timeout for a profiling window. Omitting it leaves the ZFS timeout default in effect. Setup records the live dirty-data limit and timeout in the measured host's `target/host-facts.txt`, along with the write rate when supplied. If the loaded module differs from a requested value, setup refuses before creating the pool.
+
 ### CPU idle latency
 
 Both `server` and `load` enable `tyn-cpu-latency.service`. The service writes a zero-microsecond request to `/dev/cpu_dma_latency` and keeps the device open while it runs. Setup verifies the effective value and records `cpu_dma_latency_us=0` in each host's `target/host-facts.txt`. The service enables read access so the acceptance process and the measured PostgreSQL backend can verify the kernel value. [Linux CPU latency QoS documentation](https://docs.kernel.org/power/pm_qos_interface.html)

@@ -104,9 +104,13 @@ class Setup(Fake):
     PINS = tomllib.loads((host_setup.ROOT / "versions.toml").read_text())
 
     def setup_with(self, arguments=ARGS, user=None, release=None, module=None, check=None, unified=True,
-                   latency=" 00 00 00 00\n"):
+                   latency=" 00 00 00 00\n", dirty_bytes=4 * 2**30, txg_seconds=5):
         self.ran, self.inputs, self.fetched = [], [], []
         (self.tmp / "zfs-version").write_text((module or self.PINS["zfs"]["version"] + "-1") + "\n")
+        parameters = self.tmp / "parameters"
+        parameters.mkdir(exist_ok=True)
+        (parameters / "zfs_dirty_data_max").write_text(f"{dirty_bytes}\n")
+        (parameters / "zfs_txg_timeout").write_text(f"{txg_seconds}\n")
         if unified:
             (self.tmp / "cgroup.controllers").touch()
 
@@ -145,7 +149,28 @@ class Setup(Fake):
              "-o", "direct=disabled", "-o", "sync=disabled", "-o", "atime=off", "tyn/workers"]])
         self.assertEqual((self.tmp / "etc" / "modprobe.d" / "tyn-zfs.conf").read_text(),
                          "options zfs zfs_arc_max=68719476736 zfs_bclone_enabled=0\n")
+        facts = (self.tmp / "facts.txt").read_text()
+        self.assertIn("zfs_dirty_data_max=4294967296\n", facts)
+        self.assertIn("zfs_txg_timeout=5\n", facts)
         self.assertEqual(self.fetched, [(self.PINS["zfs"]["url"], self.PINS["zfs"]["sha256"])])
+
+    def test_tunes_dirty_data_from_measured_write_rate_and_records_live_zfs_values(self):
+        arguments = [*self.ARGS, "--disk-write-bytes-per-second", "1200000001", "--zfs-txg-timeout", "2"]
+        self.setup_with(arguments, dirty_bytes=600_000_000, txg_seconds=2)
+        modprobe = (self.tmp / "etc" / "modprobe.d" / "tyn-zfs.conf").read_text().split()
+        self.assertIn("zfs_dirty_data_max=600000000", modprobe)
+        self.assertIn("zfs_txg_timeout=2", modprobe)
+        facts = (self.tmp / "facts.txt").read_text()
+        self.assertIn("disk_write_bytes_per_second=1200000001\n", facts)
+        self.assertIn("zfs_dirty_data_max=600000000\n", facts)
+        self.assertIn("zfs_txg_timeout=2\n", facts)
+
+    def test_refuses_to_format_when_the_loaded_zfs_tunables_disagree(self):
+        for option, value, parameter in (("--disk-write-bytes-per-second", "1200000000", "zfs_dirty_data_max"),
+                                          ("--zfs-txg-timeout", "2", "zfs_txg_timeout")):
+            with self.subTest(option=option), self.assertRaisesRegex(device.Refused, parameter):
+                self.setup_with([*self.ARGS, option, value])
+            self.assertEqual(self.destructive(), [])
 
     def test_the_cache_is_half_the_memory_of_a_small_host_and_at_most_64_gib(self):
         for memory, limit in ((32 * 2**30, 16 * 2**30), (256 * 2**30, host_setup.ARC_BYTES)):
@@ -261,7 +286,10 @@ class Setup(Fake):
     def test_a_disk_name_and_private_addresses_are_needed(self):
         for arguments in (["server", "--listen", "10.0.0.1", "--load", "10.0.0.2"],
                           [*self.ARGS[:4], "0.0.0.0", "--load", "10.0.0.2"],
-                          [*self.ARGS[:6], "8.8.8.8"]):
+                          [*self.ARGS[:6], "8.8.8.8"],
+                          [*self.ARGS, "--disk-write-bytes-per-second", "1"],
+                          [*self.ARGS, "--zfs-txg-timeout", "0"],
+                          [*self.ARGS, "--zfs-txg-timeout", str(2**32)]):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as said:
                 host_setup.parse(arguments)
             print(f"  setup refused: {said.getvalue().strip().splitlines()[-1]}")
