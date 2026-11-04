@@ -38,6 +38,9 @@ def write_k(root, method, case, **report):
         for table, value in zip((before, after), pair):
             if value != "absent":
                 table[key] = None if value == "null" else int(value.split(":")[1])
+    for key in run["script_writes"]:
+        if key != "10" and key not in run["changes"]:
+            before[key] = after[key] = 0  # written back to what it was
     out = root / method / case
     out.mkdir(parents=True)
     attempt = f"{method}-{case}"
@@ -47,10 +50,12 @@ def write_k(root, method, case, **report):
     pads = {key: gone[0] for key in after if key not in before}
     (out / "after.export").write_text(export(after, attempt, pads))
     provision(root, f"{method}/{case}")
-    records = [["tyn_writer", int(key), int(key)] for key in run["script_writes"]]
+    records = [["tyn_agent", int(key), int(key)] for key in run["script_writes"]]
+    transient = set(run["script_writes"]) - set(before) - set(after)
+    audit = {"counter": len(records), "records": records} if transient else None
     (out / "truth.json").write_text(json.dumps({
         "format": receipts.FORMAT, "sha": HEAD, "host_facts_sha256": HOST, "method": method, "scenario": case,
-        "server": SERVER, "witness": {"counter": len(records), "records": records},
+        "server": SERVER, "writer": "tyn_agent", "rewritten": run["script_writes"], "audit": audit,
         "attempt": attempt, "script_sha256": receipts.sha(check.CASE_DIR / run["script"])}))
     (out / "report.json").write_text(json.dumps({
         "attempt": attempt, "method": method, "scenario": case, "verdict": run["verdict"],
@@ -160,10 +165,13 @@ class Receipts(unittest.TestCase):
     def test_witness_and_server_identity(self):
         write_k(self.root, "log", "K02")
         write_k(self.root, "log", "K01")
-        self.edit("log/K02/truth.json", witness=None)
+        write_k(self.root, "log", "K05")
+        write_k(self.root, "log", "K11", verdict="UNKNOWN")
+        self.edit("log/K05/truth.json", audit=None)
+        self.edit("log/K02/truth.json", rewritten=["7"])
         self.edit("log/K01/truth.json", server={"system_identifier": "2", "database": "d"})
         got = self.grade()["methods"]["log"]["k_verdicts"]
-        self.assertEqual((got["K01"], got["K02"]), ("pending", "pending"))
+        self.assertEqual([got[case] for case in ("K01", "K02", "K05", "K11")], ["pending"] * 4)
 
     def test_g10_needs_surviving_events_and_every_ledger(self):
         seen = {"errors": ["40P01"], "final": {"7": 1, "8": 1}, "spill_bytes": 0}
@@ -220,12 +228,15 @@ class Receipts(unittest.TestCase):
         facts = self.root / "facts"
         facts.write_text("facts")
         table = {key: {"status": 0, "value": 0} for key in ("7", "8")}
-        names = ["N17", "N22", "N23", "N21-cascade", "N21-double_set_null", "G09-large_key", "G09-role_parity",
+        self.addCleanup(setattr, check, "WRITER", check.WRITER)
+        names = ["K05", "N17", "N22", "N23", "N21-cascade", "N21-double_set_null", "G09-large_key", "G09-role_parity",
                  "G10", "P-replica", "P-uncovered", "P-ledger", "P-function", "K01"]
         trigger = json.dumps([["t", "A", "1", "def"]])
         session = mock.Mock(**{"communicate.return_value": ("", "ERROR:  40P01"), "poll.return_value": 0})
 
         def psql(sql, *args, **kwargs):
+            if sql is None or ("pg_trigger" not in sql and ("json_object_agg" in sql or "tyn_audit" in sql)):
+                return "{}"
             if "pg_control_system" in sql:
                 return json.dumps(SERVER)
             return trigger if "pg_trigger" in sql else "f" if "has_table_privilege" in sql else "1"

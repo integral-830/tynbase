@@ -15,16 +15,23 @@ The attempt is the one drive printed. touched is a list of keys, or for N21 an o
 of table to list of keys. build grades truth and report against the fixtures. What it
 cannot verify is "pending", which accept_s006 never counts as a pass.
 
-Seed for every method database: tyn_writer and tyn_other log in; tyn_writer has
-SELECT, INSERT, UPDATE, DELETE on public.orders (K cases). N21 needs
-fixtures/ncases/N21/setup.sql with USAGE on n21 and SELECT, DELETE on the two parent
-tables only. N23, G09 large_key and G10 need their setup.sql with SELECT, UPDATE.
+Provisioning: drive creates DIR/METHOD/SCENARIO itself and fails if it exists, so the
+provisioner must not create it. The provisioner's only marker is the entry in
+DIR/trials.json, {"METHOD/SCENARIO": {"system_identifier": "...", "database": "..."}},
+written before the run; a run whose queried identity differs, or is not listed, stays
+pending. Each database is a fresh, started trial. drive connects as the owner (PGUSER,
+tyn_control on the product cell) and as --writer (default tyn_agent, the one other login
+the cell enables), which therefore needs peer or password-less access.
 
-Committed-write witness: where a case writes keys that its final state does not show
-(K02..K05, K11), install fixtures/orders/audit.sql on that database, or the case stays
-pending. Server identity: the provisioner writes DIR/trials.json,
-{"METHOD/SCENARIO": {"system_identifier": "...", "database": "..."}}; a run whose queried
-identity differs, or is not listed, stays pending.
+Seed: the K cases use the ordinary orders seed. N21 needs fixtures/ncases/N21/setup.sql,
+N23, G09 large_key and G10 their setup.sql, all loaded before the seed is set up. drive
+itself takes the writer's INSERT, UPDATE and DELETE off the N21 child table in the trial.
+
+Committed-write witness: the xmin of every orders row before and after. A key that is
+inserted and deleted again (K05, K11) leaves no row, so for those cases drive installs
+fixtures/orders/audit.sql in the trial, after the seed and capture are set up: its schema
+is never granted to the writer or published. A method that answers UNKNOWN there may be
+reacting to the audit itself, so that stays pending.
 
 prior_gates and undo need --references, a file the operator designates outside DIR:
 {"previous_sha": "...", "choice": "log"|"key", "receipts": {NAME: sha256}}. Each receipt is
@@ -80,6 +87,7 @@ SCRIPTS = {
 }
 TRIGGERS = """SELECT coalesce(json_agg(json_build_array(tgname, tgenabled, xmin::text, pg_get_triggerdef(oid))
     ORDER BY tgname), '[]') FROM pg_trigger WHERE tgrelid = 'public.orders'::regclass AND NOT tgisinternal AND tgname <> 'tyn_audit';"""
+XMINS = "SELECT coalesce(json_object_agg(id, xmin::text), '{}') FROM public.orders;"
 SERVER = """SELECT json_build_object('system_identifier', system_identifier::text,
     'database', current_database()) FROM pg_control_system();"""
 NAME = re.compile(r"[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*")
@@ -113,10 +121,13 @@ def drive_k(db, name, out):
     run = case["runs"][0]
     script = check.CASE_DIR / run["script"]
     attempt = secrets.token_hex(16)
+    before = json.loads(check.psql(XMINS, db))
+    alive = {key for key, (_, new) in run["changes"].items() if new != "absent"}
+    audited = bool(set(run["script_writes"]) - set(before) - alive)
+    if audited:
+        check.psql(None, db, file=check.ORDERS / "audit.sql")
+        before = json.loads(check.psql(XMINS, db))
     (out / "before.export").write_text(check.export(db, attempt))
-    audit = witness(db)
-    if audit and audit["counter"]:
-        raise RuntimeError("the audit already holds writes: use a fresh database")
     processes = []
     try:
         check.run_script(db, processes, run["fault"] or {}, script)
@@ -126,14 +137,11 @@ def drive_k(db, name, out):
                 process.kill()
             process.wait(timeout=15)
     (out / "after.export").write_text(check.export(db, attempt))
-    return {"attempt": attempt, "script_sha256": sha(script), "witness": witness(db)}
-
-
-def witness(db):
-    """What the oracle's own audit says was committed. None when it is not installed."""
-    if check.psql("SELECT to_regclass('tyn_audit.record') IS NOT NULL;", db).strip() != "t":
-        return None
-    return json.loads(check.psql(check.EVIDENCE, db))
+    after = json.loads(check.psql(XMINS, db))
+    return {"attempt": attempt, "script_sha256": sha(script), "writer": check.WRITER,
+            "rewritten": sorted((key for key in before.keys() | after.keys() if before.get(key) != after.get(key)),
+                                key=int),
+            "audit": json.loads(check.psql(check.EVIDENCE, db)) if audited else None}
 
 
 def drive_triggers(db):
@@ -239,6 +247,9 @@ def drive(options):
             raise check.UsageError("give the protected object as schema.name")
     if (method == "undo") != bool(options.build) or (method == "undo" and name not in ("K01", "K02")):
         raise check.UsageError("undo drives K01 and K02 only, each with --build PREVIOUS_SHA")
+    if not re.fullmatch(r"[a-z_][a-z0-9_]*", options.writer):
+        raise check.UsageError("the writer is a plain role name")
+    check.WRITER = options.writer  # the reused script runner and its session waits read this
     head, host = clean_head(), facts_digest(options.host_facts)
     out = options.dir / method / name
     out.mkdir(parents=True)  # a second try needs a new directory: no attempt overwrites another
@@ -255,6 +266,7 @@ def drive(options):
         script, tables = SCRIPTS[name]
         if name.startswith("N21"):
             child = tables[1] if name == "N21-cascade" else "n21.customer_orders"
+            check.psql(f"REVOKE INSERT, UPDATE, DELETE ON {child} FROM {check.WRITER};", db)
             may = check.psql(f"SELECT has_table_privilege('{check.WRITER}', '{child}', 'INSERT, UPDATE, DELETE');", db)
             if may.strip() != "f":
                 raise RuntimeError(f"the writer holds a direct write grant on {child}")
@@ -264,12 +276,9 @@ def drive(options):
                      after={table: rows(db, table) for table in tables})
     elif name == "G09-role_parity":
         truth.update(drive_k(db, "K01", out))
-        check.psql(f"REVOKE ALL ON public.orders FROM {check.OTHER};", db)
-        denied = subprocess.run(
-            ["psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-U", check.OTHER, "-d", db,
-             "-c", "UPDATE public.orders SET status = 2 WHERE id = 8;"], capture_output=True, timeout=120)
+        check.psql(f"REVOKE UPDATE ON public.orders FROM {check.WRITER};", db)
+        truth["denied_error"] = attempt_sql(db, "UPDATE public.orders SET status = 2 WHERE id = 8;")
         (out / "denied.export").write_text(check.export(db, truth["attempt"]))
-        truth["denied_exit"] = denied.returncode
     elif name == "N17":
         truth.update(drive_triggers(db))
     elif name == "G10":
@@ -375,13 +384,17 @@ class Run:
         if tables is None or check.compare(*tables) != run["changes"]:
             self.notes.append(f"{method}/{name}: the final state is not the state of {case}")
             return None
-        if set(run["script_writes"]) != set(run["changes"]):
-            seen = truth.get("witness")
-            if not (seen and seen["counter"] == len(seen["records"])
-                    and {record[0] for record in seen["records"]} == {check.WRITER}
-                    and check.written_keys(seen["records"]) == run["script_writes"]):
-                self.notes.append(f"{method}/{name}: no committed-write witness for {case}")
-                return None
+        # What the database shows as committed, not what the method says it saw.
+        expected, seen = run["script_writes"], truth.get("audit")
+        if set(expected) - {str(key) for table in tables for key in table["rows"]}:
+            witnessed = bool(seen) and seen["counter"] == len(seen["records"]) and {
+                record[0] for record in seen["records"]} == {truth.get("writer")} and check.written_keys(
+                seen["records"]) == expected
+        else:
+            witnessed = truth.get("rewritten") == expected
+        if not witnessed:
+            self.notes.append(f"{method}/{name}: no committed-write witness for {case}")
+            return None
         return truth
 
     def k(self, method, name, case=None):
@@ -391,6 +404,9 @@ class Run:
         if not report or report.get("verdict") not in VERDICTS:
             return "pending"
         run = check.load(case.lower())["runs"][0]
+        if truth.get("audit") and report["verdict"] == "UNKNOWN" != run["verdict"]:
+            self.notes.append(f"{method}/{name}: UNKNOWN with the oracle audit installed")
+            return "pending"
         return self.judged(method, name, report, run["verdict"], run["reason"], run["committed_keys"])
 
     def n21_reference(self, sub):
@@ -483,7 +499,7 @@ class Run:
     def denied(self, method, name):
         truth = self.truth(method, name)
         tables = self.states(self.directory / method / name, truth["attempt"], "after.export", "denied.export")
-        return truth.get("denied_exit") != 0 and tables is not None and tables[0] == tables[1]
+        return truth.get("denied_error") == "42501" and tables is not None and tables[0] == tables[1]
 
     def g10(self):
         possible = [{str(k): v for k, v in state.items()} for state in
@@ -672,6 +688,7 @@ def main(arguments):
     one.add_argument("--command")
     one.add_argument("--kill-after", type=float)
     one.add_argument("--build")
+    one.add_argument("--writer", default="tyn_agent")
     whole = commands.add_parser("build")
     whole.add_argument("dir", type=pathlib.Path)
     whole.add_argument("--references", type=pathlib.Path)
