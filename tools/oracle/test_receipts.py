@@ -1,0 +1,173 @@
+"""Grading of S006 receipts on fabricated observations. No server."""
+import hashlib
+import json
+import pathlib
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(pathlib.Path(__file__).parent))
+import check  # noqa: E402
+import receipts  # noqa: E402
+from accept_s006 import verdicts  # noqa: E402  (ci is on the path through receipts)
+
+HEAD, HOST = "a" * 40, "b" * 64
+
+
+def export(statuses, attempt, pads={}):
+    lines = [json.dumps({"id": int(key), "status": status, "pad": pads.get(key, f"p{key}")}, separators=(",", ":"))
+             for key, status in sorted(statuses.items(), key=lambda item: int(item[0]))]
+    body = "".join(line + "\n" for line in lines)
+    head = {"attempt": attempt, "type": "int4", "rows": len(lines), "bytes": len(body),
+            "sha256": check.digest(lines)}
+    return json.dumps(head) + "\n" + body
+
+
+def write_k(root, method, case, **report):
+    run = check.load(case.lower())["runs"][0]
+    before, after = {}, {}
+    for key, pair in run["changes"].items():
+        for table, value in zip((before, after), pair):
+            if value != "absent":
+                table[key] = None if value == "null" else int(value.split(":")[1])
+    out = root / method / case
+    out.mkdir(parents=True)
+    attempt = f"{method}-{case}"
+    (out / "before.export").write_text(export(before, attempt))
+    # A new key is a moved row: it brings the pad of the row that left.
+    gone = [f"p{key}" for key in before if key not in after]
+    pads = {key: gone[0] for key in after if key not in before}
+    (out / "after.export").write_text(export(after, attempt, pads))
+    (out / "truth.json").write_text(json.dumps({
+        "format": receipts.FORMAT, "sha": HEAD, "host_facts_sha256": HOST, "method": method, "scenario": case,
+        "attempt": attempt, "script_sha256": receipts.sha(check.CASE_DIR / run["script"])}))
+    (out / "report.json").write_text(json.dumps({
+        "attempt": attempt, "method": method, "scenario": case, "verdict": run["verdict"],
+        "reason": run["reason"], "touched": run["committed_keys"], **report}))
+
+
+class Receipts(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = pathlib.Path(folder.name).resolve()
+
+    def grade(self):
+        return receipts.grade(self.root, HEAD, HOST)
+
+    def read_by_accept(self, result):
+        path = self.root / "oracle.json"
+        path.write_text(json.dumps(result))
+        return verdicts(path, HEAD, HOST)
+
+    def test_nothing_observed_is_never_a_pass(self):
+        (self.root / "empty.txt").write_text("")
+        result = self.grade()
+        self.assertEqual(set(result["checks"].values()), {"pending"})
+        with self.assertRaisesRegex(Exception, "incomplete"):
+            self.read_by_accept(result)
+
+    def test_accept_reads_complete_k_receipts(self):
+        for method in receipts.METHODS:
+            for case in receipts.K_CASES:
+                write_k(self.root, method, case)
+        findings, pending, failed = self.read_by_accept(self.grade())
+        # The negative cases were not run, so log and key stay undecided.
+        self.assertEqual(findings, {"log": None, "key": None, "append": True, "summary": True})
+        self.assertIn("undo", pending)
+        self.assertEqual(failed, [])
+
+    def test_wrong_or_foreign_evidence(self):
+        write_k(self.root, "log", "K02", verdict="PASS", reason=None)
+        write_k(self.root, "log", "K03", touched=["7"])
+        write_k(self.root, "log", "K04", attempt="other")
+        write_k(self.root, "log", "K05")
+        (self.root / "log/K05/after.export").write_text(export({"7": 0}, "log-K05"))
+        got = self.grade()["methods"]["log"]["k_verdicts"]
+        self.assertEqual([got[case] for case in ("K02", "K03", "K04", "K05")],
+                         ["PASS", "pending", "pending", "pending"])
+        with self.assertRaisesRegex(ValueError, "another run"):
+            receipts.grade(self.root, "c" * 40, HOST)
+
+    def write(self, method, name, truth, report=None):
+        out = self.root / method / name
+        out.mkdir(parents=True)
+        attempt = hashlib.sha256(f"{method}{name}".encode()).hexdigest()
+        (out / "truth.json").write_text(json.dumps({
+            "format": receipts.FORMAT, "sha": HEAD, "host_facts_sha256": HOST, "method": method,
+            "scenario": name, "attempt": attempt, **truth}))
+        if report:
+            (out / "report.json").write_text(json.dumps(
+                {"attempt": attempt, "method": method, "scenario": name, **report}))
+
+    def test_negative_cases(self):
+        trigger = ["t", "O", "1", "def"]
+        self.write("key", "N17", {"error": None, "row_changed": True, "triggers_before": [trigger],
+                                  "triggers_after": [["t", "O", "2", "def"]]},
+                   {"verdict": "UNKNOWN", "reason": "trigger_gap"})
+        self.write("key", "N22", {"error": None, "row_changed": True},
+                   {"verdict": "FAIL", "reason": "key_not_allowed", "touched": ["8"]})
+        self.write("log", "N23", {"error": None, "after": {"public.n23_orders": {"7": {"value": 2}}}},
+                   {"verdict": "PASS", "touched": ["7"]})
+        for sub, state in (("cascade", {"n21.orders": {}, "n21.items": {}}), ("double_set_null", {
+                "n21.customers": {}, "n21.customer_orders": {"7": {"billing_id": None, "shipping_id": None}}})):
+            self.write("off", f"N21-{sub}", {"error": None, "after": state})
+            self.write("log", f"N21-{sub}", {"error": "23503", "after": state})
+        result = self.grade()
+        self.assertEqual(result["methods"]["key"]["negative_verdicts"],
+                         {"N21": "pending", "N23": "pending", "N17": "UNKNOWN", "N22": "FAIL"})
+        self.assertEqual(result["methods"]["log"]["negative_verdicts"], {"N21": "UNKNOWN", "N23": "PASS"})
+        self.assertEqual((result["checks"]["N17"], result["checks"]["N23"]), ("match", "mismatch"))
+
+    def test_protection_and_kill(self):
+        for mode in receipts.RIVALS:
+            for name in ("P-ledger", "P-function"):
+                self.write(mode, name, {"error": "42501"})
+            self.write(mode, "P-replica", {"error": "42501", "row_changed": False})
+            self.write(mode, "P-uncovered", {"error": None}, {"verdict": "UNKNOWN"})
+        self.assertEqual(self.grade()["checks"]["ledger_protections"], "match")
+        (self.root / "key/P-ledger/truth.json").write_text(
+            (self.root / "key/P-ledger/truth.json").read_text().replace('"42501"', "null"))
+        self.assertEqual(self.grade()["checks"]["ledger_protections"], "mismatch")
+        for method in receipts.METHODS:
+            write_k(self.root, method, "K01")
+            (self.root / method / "K01").rename(self.root / method / "kill-K01")
+            for name in ("truth.json", "report.json"):
+                path = self.root / method / "kill-K01" / name
+                value = json.loads(path.read_text())
+                path.write_text(json.dumps({**value, "scenario": "kill-K01", "killed_before_result": True}))
+        self.assertEqual(self.grade()["checks"]["commit_before_result"], "match")
+
+    def test_kill_is_only_counted_before_the_report(self):
+        slow = f"{sys.executable} -c 'import time; time.sleep(1)' {{out}} {{attempt}}"
+        self.assertTrue(receipts.drive_kill(None, self.root, slow, 0.2, "x")["killed_before_result"])
+        fast = f"{sys.executable} -c pass {{out}} {{attempt}}"
+        self.assertFalse(receipts.drive_kill(None, self.root, fast, 0.5, "x")["killed_before_result"])
+
+
+    def test_every_scenario_drives(self):
+        facts = self.root / "facts"
+        facts.write_text("facts")
+        table = {key: {"status": 0, "value": 0} for key in ("7", "8")}
+        names = ["N17", "N22", "N23", "N21-cascade", "N21-double_set_null", "G09-large_key", "G09-role_parity",
+                 "G10", "P-replica", "P-uncovered", "P-ledger", "P-function", "K01"]
+        trigger = json.dumps([["t", "A", "1", "def"]])
+        session = mock.Mock(**{"communicate.return_value": ("", "ERROR:  40P01"), "poll.return_value": 0})
+
+        def psql(sql, *args, **kwargs):
+            return trigger if "pg_trigger" in sql else "f" if "has_table_privilege" in sql else "1"
+
+        with mock.patch.multiple(check, psql=psql, export=lambda *a: "x", run_script=mock.DEFAULT), \
+                mock.patch.multiple(receipts, rows=lambda *a: table, attempt_sql=lambda *a: None,
+                                    clean_head=lambda: HEAD), \
+                mock.patch.object(receipts.subprocess, "Popen", return_value=session), \
+                mock.patch.object(receipts.subprocess, "run", return_value=mock.Mock(returncode=1)), \
+                mock.patch("builtins.print"):
+            for name in names:
+                self.assertEqual(receipts.main(["drive", "key", name, str(self.root), "--db", "d", "--host-facts",
+                                                str(facts), "--ledger", "s.t", "--function", "s.f"]), 0, name)
+
+
+if __name__ == "__main__":
+    unittest.main()

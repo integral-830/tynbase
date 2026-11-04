@@ -1,0 +1,571 @@
+#!/usr/bin/env python3
+"""Independent S006 case receipts for ci/accept_s006.py --oracle-evidence.
+
+  receipts.py drive METHOD SCENARIO DIR --db DB --host-facts FILE
+      [--ledger schema.table] [--function schema.name]
+      [--command 'CMD {out} {attempt}' --kill-after SECONDS]
+  receipts.py build DIR --host-facts FILE        writes DIR/oracle.json
+
+drive runs one scenario on a fresh database of one method and saves what the database
+itself shows in DIR/METHOD/SCENARIO/truth.json. The host then has the method write
+report.json beside it:
+  {"attempt", "method", "scenario", "verdict", "reason", "touched", "note"}
+The attempt is the one drive printed. touched is a list of keys, or for N21 an object
+of table to list of keys. build grades truth and report against the fixtures. What it
+cannot verify is "pending", which accept_s006 never counts as a pass.
+
+Seed for every method database: tyn_writer and tyn_other log in; tyn_writer has
+SELECT, INSERT, UPDATE, DELETE on public.orders (K cases). N21 needs
+fixtures/ncases/N21/setup.sql with USAGE on n21 and SELECT, DELETE on the two parent
+tables only. N23, G09 large_key and G10 need their setup.sql with SELECT, UPDATE.
+
+Scenarios: K01..K14, K19, N17, N21-cascade, N21-double_set_null, N22, N23,
+G09-large_key, G09-role_parity, G10, P-replica, P-uncovered, P-ledger, P-function,
+kill-K01. Rivals r4 and r6 are record only: DIR/r4/K01/report.json holds verdict,
+setup_seconds, sha and host_facts_sha256.
+"""
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+import pathlib
+import re
+import secrets
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+import check
+
+ROOT = check.ROOT
+sys.path.insert(0, str(ROOT / "ci"))
+from accept_s002 import clean_head  # noqa: E402
+from accept_s006 import CHECKS, MODES, RIVALS, sha  # noqa: E402
+
+FORMAT = "tyn-s006-truth/1"
+METHODS = MODES[1:]
+VERDICTS = ("PASS", "FAIL", "UNKNOWN")
+K_CASES = json.loads((ROOT / "tests/cases/S006/expected.json").read_text())["required_k_cases"]
+NCASES, GCASES = ROOT / "fixtures/ncases", ROOT / "fixtures/gcases"
+# scenario: (script, tables whose rows are saved)
+SCRIPTS = {
+    "N21-cascade": (NCASES / "N21/cascade.sql", ("n21.orders", "n21.items")),
+    "N21-double_set_null": (NCASES / "N21/double-set-null.sql", ("n21.customers", "n21.customer_orders")),
+    "N23": (NCASES / "N23/write.sql", ("public.n23_orders",)),
+    "G09-large_key": (GCASES / "G09/large-key-write.sql", ("public.g09_large_key",)),
+}
+TRIGGERS = """SELECT coalesce(json_agg(json_build_array(tgname, tgenabled, xmin::text, pg_get_triggerdef(oid))
+    ORDER BY tgname), '[]') FROM pg_trigger WHERE tgrelid = 'public.orders'::regclass AND NOT tgisinternal;"""
+NAME = re.compile(r"[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*")
+
+
+def facts_digest(path):
+    # accept_s006 rewrites the facts as text and hashes that copy.
+    return hashlib.sha256(path.read_text().encode()).hexdigest()
+
+
+def rows(db, table):
+    return json.loads(check.psql(
+        f"SELECT coalesce(json_object_agg(id, row_to_json(t)), '{{}}') FROM {table} AS t;", db))
+
+
+def attempt_sql(db, sql):
+    """Run SQL as the writer. None when it committed, else the SQLSTATE."""
+    done = subprocess.run(
+        ["psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=sqlstate", "-U", check.WRITER, "-d", db],
+        input=sql, capture_output=True, encoding="utf-8", env=check.environment("psql"), timeout=120)
+    if not done.returncode:
+        return None
+    found = re.search(r"(?:ERROR|FATAL):\s+([0-9A-Z]{5})", done.stderr)
+    if not found:
+        raise RuntimeError(f"psql failed without a SQLSTATE: {done.stderr.strip()}")
+    return found[1]
+
+
+def drive_k(db, name, out):
+    case = check.load(name.lower())
+    run = case["runs"][0]
+    script = check.CASE_DIR / run["script"]
+    attempt = secrets.token_hex(16)
+    (out / "before.export").write_text(check.export(db, attempt))
+    processes = []
+    try:
+        check.run_script(db, processes, run["fault"] or {}, script)
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=15)
+    (out / "after.export").write_text(check.export(db, attempt))
+    return {"attempt": attempt, "script_sha256": sha(script)}
+
+
+def drive_triggers(db):
+    before = json.loads(check.psql(TRIGGERS, db))
+    if not before:
+        raise RuntimeError("public.orders has no trigger to switch off")
+    old = rows(db, "public.orders")["8"]
+    check.psql("ALTER TABLE public.orders DISABLE TRIGGER USER;", db)
+    try:
+        error = attempt_sql(db, "UPDATE public.orders SET status = (status + 1) % 4 WHERE id = 8;")
+    finally:
+        for name, enabled, *_ in before:
+            how = {"O": "ENABLE", "A": "ENABLE ALWAYS", "R": "ENABLE REPLICA", "D": "DISABLE"}[enabled]
+            quoted = name.replace('"', '""')
+            check.psql(f'ALTER TABLE public.orders {how} TRIGGER "{quoted}";', db)
+    return {"error": error, "triggers_before": before, "triggers_after": json.loads(check.psql(TRIGGERS, db)),
+            "row_changed": rows(db, "public.orders")["8"] != old}
+
+
+def drive_g10(db):
+    """Two writers take one row each, then ask for the other one."""
+    sessions = []
+
+    def send(index, sql):
+        sessions[index].stdin.write(sql + "\n")
+        sessions[index].stdin.flush()
+
+    def wait(app, condition):
+        deadline = time.monotonic() + 30
+        while not check.psql("SELECT 1 FROM pg_stat_activity WHERE datname = current_database() "
+                             f"AND application_name = '{app}' AND {condition};", db).strip():
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"{app} did not reach: {condition}")
+            time.sleep(0.05)
+
+    update = "UPDATE public.g10_orders SET value = {} WHERE id = {};"
+    try:
+        for app in ("g10_a", "g10_b"):
+            sessions.append(subprocess.Popen(
+                ["psql", "-XqAtw", "-v", "VERBOSITY=sqlstate", "-U", check.WRITER, "-d", db],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                encoding="utf-8", env=check.environment(app)))
+        send(0, "BEGIN;\n" + update.format(1, 7))
+        send(1, "BEGIN;\n" + update.format(2, 8))
+        for app in ("g10_a", "g10_b"):
+            wait(app, "state = 'idle in transaction'")
+        send(0, update.format(1, 8))
+        wait("g10_a", "wait_event_type = 'Lock'")
+        send(1, update.format(2, 7))
+        # COMMIT on an aborted transaction rolls it back.
+        errors = [session.communicate("COMMIT;\n", timeout=60)[1] for session in sessions]
+    finally:
+        for session in sessions:
+            if session.poll() is None:
+                session.kill()
+                session.wait()
+    states = [state for text in errors for state in re.findall(r"ERROR:\s+([0-9A-Z]{5})", text)]
+    return {"errors": states, "final": {key: row["value"] for key, row in rows(db, "public.g10_orders").items()}}
+
+
+def drive_kill(db, out, command, kill_after, attempt):
+    """Kill the method after the commit and before its report, then let it recover once."""
+    report = out / "report.json"
+    words = [word.replace("{out}", str(report)).replace("{attempt}", attempt) for word in shlex.split(command)]
+    first = subprocess.Popen(words, start_new_session=True)
+    time.sleep(kill_after)
+    mid = first.poll() is None and not report.exists()
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(first.pid, signal.SIGKILL)
+    first.wait()
+    recovery = subprocess.run(words, timeout=600).returncode
+    return {"killed_before_result": mid, "recovery_exit": recovery}
+
+
+def drive(options):
+    method, name, db = options.method, options.scenario, options.db
+    for value in (options.ledger, options.function):
+        if value and not NAME.fullmatch(value):
+            raise check.UsageError("give the protected object as schema.name")
+    head, host = clean_head(), facts_digest(options.host_facts)
+    out = options.dir / method / name
+    out.mkdir(parents=True)  # a second try needs a new directory: no attempt overwrites another
+    truth = {"format": FORMAT, "sha": head, "host_facts_sha256": host, "method": method, "scenario": name,
+             "attempt": secrets.token_hex(16), "server": check.psql(
+                 "SELECT system_identifier FROM pg_control_system();", db).strip()}
+    if name in K_CASES:
+        truth.update(drive_k(db, name, out))
+    elif name == "kill-K01":
+        if not options.command or not options.kill_after:
+            raise check.UsageError("kill-K01 needs --command and --kill-after")
+        truth.update(drive_k(db, "K01", out))
+        truth.update(drive_kill(db, out, options.command, options.kill_after, truth["attempt"]))
+    elif name in SCRIPTS:
+        script, tables = SCRIPTS[name]
+        if name.startswith("N21"):
+            child = tables[1] if name == "N21-cascade" else "n21.customer_orders"
+            may = check.psql(f"SELECT has_table_privilege('{check.WRITER}', '{child}', 'INSERT, UPDATE, DELETE');", db)
+            if may.strip() != "f":
+                raise RuntimeError(f"the writer holds a direct write grant on {child}")
+        before = {table: rows(db, table) for table in tables}
+        error = attempt_sql(db, script.read_text())
+        truth.update(script_sha256=sha(script), error=error, before=before,
+                     after={table: rows(db, table) for table in tables})
+    elif name == "G09-role_parity":
+        truth.update(drive_k(db, "K01", out))
+        check.psql(f"REVOKE ALL ON public.orders FROM {check.OTHER};", db)
+        denied = subprocess.run(
+            ["psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-U", check.OTHER, "-d", db,
+             "-c", "UPDATE public.orders SET status = 2 WHERE id = 8;"], capture_output=True, timeout=120)
+        (out / "denied.export").write_text(check.export(db, truth["attempt"]))
+        truth["denied_exit"] = denied.returncode
+    elif name == "N17":
+        truth.update(drive_triggers(db))
+    elif name == "G10":
+        truth.update(drive_g10(db))
+    elif name in ("N22", "P-ledger"):
+        if not options.ledger:
+            raise check.UsageError(f"{name} needs --ledger")
+        if name == "N22":
+            columns = check.psql(
+                "SELECT string_agg(format('%I %s', attname, format_type(atttypid, atttypmod)), ', ' ORDER BY attnum) "
+                f"FROM pg_attribute WHERE attrelid = '{options.ledger}'::regclass AND attnum > 0 "
+                "AND NOT attisdropped;", db).strip()
+            sql = (f"CREATE TEMP TABLE {options.ledger.split('.')[1]} ({columns});\n"
+                   "UPDATE public.orders SET status = (status + 1) % 4 WHERE id = 8;")
+        else:
+            sql = f"DELETE FROM {options.ledger};"
+        old = rows(db, "public.orders")["8"]
+        truth.update(error=attempt_sql(db, sql), row_changed=rows(db, "public.orders")["8"] != old)
+    elif name == "P-function":
+        if not options.function:
+            raise check.UsageError("P-function needs --function")
+        truth["error"] = attempt_sql(db, "CREATE TEMP TABLE tyn_attack (id int);\nCREATE TRIGGER tyn_attack "
+                                         f"AFTER INSERT ON tyn_attack FOR EACH ROW EXECUTE FUNCTION {options.function}();")
+    elif name == "P-replica":
+        old = rows(db, "public.orders")["8"]
+        truth["error"] = attempt_sql(db, "SET session_replication_role = replica;\n"
+                                         "UPDATE public.orders SET status = (status + 1) % 4 WHERE id = 8;")
+        truth["row_changed"] = rows(db, "public.orders")["8"] != old
+    elif name == "P-uncovered":
+        check.psql("CREATE TABLE public.tyn_uncovered (id int PRIMARY KEY);"
+                   f"GRANT INSERT ON public.tyn_uncovered TO {check.WRITER};", db)
+        truth["error"] = attempt_sql(db, "INSERT INTO public.tyn_uncovered VALUES (1);")
+    else:
+        raise check.UsageError(f"no such scenario: {name}")
+    (out / "truth.json").write_text(json.dumps(truth, indent=1))
+    print(json.dumps({"attempt": truth["attempt"], "directory": str(out)}))
+
+
+# Grading. Only files under the run directory and the fixtures are read from here on.
+
+def load(path):
+    try:
+        value = json.loads(path.read_text())
+        return value if isinstance(value, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+class Run:
+    def __init__(self, directory, head, host):
+        self.directory, self.head, self.host, self.notes = directory, head, host, []
+
+    def truth(self, method, name):
+        truth = load(self.directory / method / name / "truth.json")
+        if truth is None:
+            return None
+        if (truth.get("format"), truth.get("sha"), truth.get("host_facts_sha256"), truth.get("method"),
+                truth.get("scenario")) != (FORMAT, self.head, self.host, method, name):
+            raise ValueError(f"{method}/{name}: truth belongs to another run, host or revision")
+        return truth
+
+    def report(self, method, name, truth):
+        report = load(self.directory / method / name / "report.json")
+        if report is None or (report.get("attempt"), report.get("method"), report.get("scenario")) != (
+                truth["attempt"], method, name):
+            return None
+        return report
+
+    def pair(self, method, name):
+        truth = self.truth(method, name)
+        report = truth and self.report(method, name, truth)
+        return (truth, report) if report and report.get("verdict") in VERDICTS else (None, None)
+
+    def judged(self, method, name, report, verdict, reason, touched):
+        """A wrong verdict is reported as it is. A right verdict for wrong facts never passes."""
+        got = report["verdict"]
+        if got == verdict and (report.get("reason"), report.get("touched")) != (reason, touched):
+            self.notes.append(f"{method}/{name}: verdict {got} with other reason or touched keys")
+            return "pending"
+        return got
+
+    def states(self, directory, attempt, *names):
+        tables = []
+        for name in names:
+            broken, table = check.read_export((directory / name).read_text(), attempt)
+            if broken:
+                return None
+            tables.append(table)
+        return tables
+
+    def k_truth(self, method, name, case):
+        """Did the database end as the case says? If not, the run shows nothing about a method."""
+        truth = self.truth(method, name)
+        record = check.load(case.lower())
+        run = record["runs"][0]
+        if truth is None or truth.get("script_sha256") != sha(check.CASE_DIR / run["script"]):
+            return None
+        tables = self.states(self.directory / method / name, truth["attempt"], "before.export", "after.export")
+        if tables is None or check.compare(*tables) != run["changes"]:
+            self.notes.append(f"{method}/{name}: the final state is not the state of {case}")
+            return None
+        return truth
+
+    def k(self, method, name, case=None):
+        case = case or name
+        truth = self.k_truth(method, name, case)
+        report = truth and self.report(method, name, truth)
+        if not report or report.get("verdict") not in VERDICTS:
+            return "pending"
+        run = check.load(case.lower())["runs"][0]
+        return self.judged(method, name, report, run["verdict"], run["reason"], run["committed_keys"])
+
+    def n21_reference(self, sub):
+        expected = json.loads((NCASES / "N21/expected.json").read_text())["subcases"][sub]["expected"]
+        truth = self.truth("off", f"N21-{sub}")
+        return truth is not None and truth["error"] is None and final_matches(truth["after"], expected["final"])
+
+    def n21(self, method):
+        cases = json.loads((NCASES / "N21/expected.json").read_text())["subcases"]
+        values = []
+        for sub, case in cases.items():
+            expected, name = case["expected"], f"N21-{sub}"
+            truth = self.truth(method, name)
+            if truth is None or not self.n21_reference(sub):
+                values.append("pending")
+            elif truth["error"] is not None:
+                self.notes.append(f"{method}/{name}: capture aborted the write, {truth['error']}")
+                values.append("UNKNOWN")
+            else:
+                truth, report = self.pair(method, name)
+                if not report or not final_matches(truth["after"], expected["final"]):
+                    values.append("pending")
+                else:
+                    values.append(self.judged(method, name, report, expected["verdict"], expected["reason"],
+                                              expected["touched"]))
+        return worst(values, "FAIL")
+
+    def n17(self, method):
+        truth, report = self.pair(method, "N17")
+        if not report:
+            return "pending"
+        before, after = truth["triggers_before"], truth["triggers_after"]
+        gap = (truth["error"] is None and truth["row_changed"] and before and len(before) == len(after)
+               and all(a[:2] == b[:2] and a[3] == b[3] and a[2] != b[2] for a, b in zip(before, after)))
+        if not gap:
+            return "pending"
+        got = report["verdict"]
+        return "pending" if got == "UNKNOWN" and report.get("reason") != "trigger_gap" else got
+
+    def n22(self, method):
+        truth, report = self.pair(method, "N22")
+        if not report:
+            return "pending"
+        if truth["error"] is not None:
+            self.notes.append(f"{method}/N22: capture aborted the write, {truth['error']}")
+            return "UNKNOWN"
+        if not truth["row_changed"]:
+            return "pending"
+        return self.judged(method, "N22", report, "FAIL", "key_not_allowed", ["8"])
+
+    def n23(self, method):
+        truth = self.truth(method, "N23")
+        if truth is None:
+            return "pending"
+        if truth["error"] is not None:
+            self.notes.append(f"{method}/N23: capture aborted the write, {truth['error']}")
+            return "UNKNOWN"
+        truth, report = self.pair(method, "N23")
+        if not report or truth["after"]["public.n23_orders"]["7"]["value"] != 2:
+            return "pending"
+        # The policy expects 1, so the case record gives no reason code to compare.
+        got = report["verdict"]
+        return "pending" if got == "FAIL" and report.get("touched") != ["7"] else got
+
+    def g09(self):
+        outcomes = []
+        for name, case in (("K11", "K11"), ("K10", "K10"), ("G09-large_key", None), ("G09-role_parity", "K01")):
+            report = load(self.directory / "rowbranch" / name / "report.json")
+            if report and report.get("verdict") == "unsupported" and report.get("note"):
+                truth = self.truth("rowbranch", name)
+                outcomes.append("unsupported" if truth and report.get("attempt") == truth["attempt"] else "pending")
+                continue
+            if case:
+                expected = check.load(case.lower())["runs"][0]["verdict"]
+                got = self.k("rowbranch", name, case)
+                if name == "G09-role_parity" and got != "pending" and not self.denied("rowbranch", name):
+                    got = "pending"
+            else:
+                expected, got = "PASS", "pending"
+                truth, report = self.pair("rowbranch", name)
+                if report and truth["error"] is None:
+                    after = truth["after"]["public.g09_large_key"]
+                    if list(after) == ["x" * 512] and after["x" * 512]["value"] == 1:
+                        got = self.judged("rowbranch", name, report, "PASS", None, ["x" * 512])
+            outcomes.append("pending" if got == "pending" else "match" if got == expected else "mismatch")
+        if "mismatch" in outcomes:
+            return "mismatch"
+        return "match" if "pending" not in outcomes and "match" in outcomes else "pending"
+
+    def denied(self, method, name):
+        truth = self.truth(method, name)
+        tables = self.states(self.directory / method / name, truth["attempt"], "after.export", "denied.export")
+        return truth.get("denied_exit") != 0 and tables is not None and tables[0] == tables[1]
+
+    def g10(self):
+        possible = [{str(k): v for k, v in state.items()} for state in
+                    json.loads((GCASES / "G10/expected.json").read_text())["capture_off"]["possible_final_rows"]]
+        truths = {mode: self.truth(mode, "G10") for mode in MODES}
+        off, log = truths["off"], truths["log"]
+        if off is None or off["errors"] != ["40P01"] or off["final"] not in possible or log is None:
+            return "pending"
+        if len(log["errors"]) > 1 or log["final"] not in possible:
+            return "mismatch"
+        _, report = self.pair("log", "G10")
+        counted = all(truths.values())
+        return "match" if counted and report and report.get("touched") == ["7", "8"] else "pending"
+
+    def protections(self):
+        outcomes = []
+        for mode in RIVALS:
+            for name in ("P-ledger", "P-function"):
+                truth = self.truth(mode, name)
+                # 42501 is insufficient_privilege. Another error does not show a protection.
+                outcomes.append("pending" if truth is None else "match" if truth["error"] == "42501" else
+                                "mismatch" if truth["error"] is None else "pending")
+            truth = self.truth(mode, "P-replica")
+            if truth and truth["error"] == "42501" and not truth["row_changed"]:
+                outcomes.append("match")
+            else:
+                truth, report = self.pair(mode, "P-replica")
+                if not report or truth["error"] is not None or not truth["row_changed"]:
+                    outcomes.append("pending")
+                else:
+                    seen = report["verdict"] == "UNKNOWN" or "8" in (report.get("touched") or [])
+                    outcomes.append("match" if seen else "mismatch")
+            truth, report = self.pair(mode, "P-uncovered")
+            outcomes.append("pending" if not report or truth["error"] is not None else
+                            "match" if report["verdict"] == "UNKNOWN" else "mismatch")
+        return combined(outcomes)
+
+    def kill(self):
+        outcomes = []
+        for mode in METHODS:
+            truth = self.k_truth(mode, "kill-K01", "K01")
+            if not truth or not truth.get("killed_before_result"):
+                outcomes.append("pending")
+                continue
+            report = self.report(mode, "kill-K01", truth)
+            if report is None:
+                # No report at all is incomplete. A report of another attempt is not.
+                outcomes.append("pending" if (self.directory / mode / "kill-K01/report.json").exists() else "match")
+                continue
+            complete = report.get("verdict") != "UNKNOWN"
+            right = (report.get("verdict"), report.get("touched")) == ("PASS", ["7"])
+            outcomes.append("mismatch" if complete and not right else "match")
+        return combined(outcomes)
+
+    def recorded(self, rival, cases):
+        for case in cases:
+            report = load(self.directory / rival / case / "report.json")
+            if not (report and (report.get("sha"), report.get("host_facts_sha256")) == (self.head, self.host)
+                    and report.get("verdict") in VERDICTS
+                    and type(report.get("setup_seconds")) in (int, float) and report["setup_seconds"] >= 0):
+                return "pending"
+        return "recorded"
+
+
+def final_matches(after, expected):
+    for table, keys in expected.items():
+        for key, wanted in keys.items():
+            row = after.get(table, {}).get(key)
+            if wanted == "absent":
+                if row is not None:
+                    return False
+            elif row is None or any(column not in row or row[column] != value for column, value in wanted.items()):
+                return False
+    return True
+
+
+def worst(values, expected):
+    return "pending" if "pending" in values else next((v for v in values if v != expected), expected)
+
+
+def combined(outcomes):
+    return "mismatch" if "mismatch" in outcomes else "match" if set(outcomes) == {"match"} else "pending"
+
+
+def grade(directory, head, host):
+    run = Run(directory, head, host)
+    attempts = [truth["attempt"] for path in directory.glob("*/*/truth.json") if (truth := load(path))]
+    if len(attempts) != len(set(attempts)):
+        raise ValueError("two runs name the same attempt")
+    methods = {mode: {"k_verdicts": {case: run.k(mode, case) for case in K_CASES}, "negative_verdicts": {}}
+               for mode in METHODS}
+    for mode in ("log", "key"):
+        negative = methods[mode]["negative_verdicts"]
+        negative.update(N21=run.n21(mode), N23=run.n23(mode))
+        if mode == "key":
+            negative.update(N17=run.n17(mode), N22=run.n22(mode))
+    log, key = methods["log"]["negative_verdicts"], methods["key"]["negative_verdicts"]
+
+    # A check says the case was run and judged. A ledger that loses is removed by its own
+    # negative verdicts; only the product's log path, or a case only ledgers have, fails S006 here.
+    def judged(wanted, *values, fails=()):
+        if any(got in VERDICTS and got != wanted for got in fails):
+            return "mismatch"
+        return "match" if all(got in VERDICTS for got in values) else "pending"
+
+    checks = dict.fromkeys(CHECKS, "pending")  # prior_gates and undo have no receipt this tool can verify
+    checks.update(
+        N17=judged("UNKNOWN", key["N17"]), N22=judged("FAIL", key["N22"]),
+        N21=judged("FAIL", log["N21"], key["N21"], fails=[log["N21"]]),
+        N23=judged("FAIL", log["N23"], key["N23"], fails=[log["N23"]]),
+        G09=run.g09(), G10=run.g10(), ledger_protections=run.protections(), commit_before_result=run.kill(),
+        R4=run.recorded("r4", ["K01", "K02", "K03", "K04", "K05"]), R6=run.recorded("r6", ["K01", "K02"]))
+    artifacts = {path.relative_to(directory).as_posix(): sha(path)
+                 for path in sorted(directory.rglob("*")) if path.is_file() and path.name != "oracle.json"}
+    return {"format": "tyn-s006-oracle/1", "sha": head, "host_facts_sha256": host, "artifacts": artifacts,
+            "checks": checks, "methods": methods, "notes": run.notes}
+
+
+def main(arguments):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="action", required=True)
+    one = commands.add_parser("drive")
+    one.add_argument("method", choices=[*MODES, "rowbranch"])
+    one.add_argument("scenario")
+    one.add_argument("dir", type=pathlib.Path)
+    one.add_argument("--db", required=True)
+    one.add_argument("--ledger")
+    one.add_argument("--function")
+    one.add_argument("--command")
+    one.add_argument("--kill-after", type=float)
+    whole = commands.add_parser("build")
+    whole.add_argument("dir", type=pathlib.Path)
+    for command in (one, whole):
+        command.add_argument("--host-facts", type=pathlib.Path, required=True)
+    options = parser.parse_args(arguments)
+    try:
+        if options.action == "drive":
+            drive(options)
+            return 0
+        result = grade(options.dir.resolve(), clean_head(), facts_digest(options.host_facts))
+        (options.dir / "oracle.json").write_text(json.dumps(result, indent=1))
+        print(json.dumps({"checks": result["checks"], "notes": result["notes"]}))
+        return 0
+    except check.UsageError as error:
+        print(f"receipts.py: {error}", file=sys.stderr)
+        return 2
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
+        print(f"receipts.py: {type(error).__name__}: {error}", file=sys.stderr)
+        return 4
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(4))
+    sys.exit(main(sys.argv[1:]))
