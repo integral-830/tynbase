@@ -89,13 +89,15 @@ class Runners(unittest.TestCase):
                     path.write_bytes(raw)
                     path.with_name("SHA256SUMS").write_text(f"{sha256(raw).hexdigest()}  paired.json\n")
 
-                def run(host="H1", baseline=path):
+                accepted = ("b" * 40, "d" * 64)
+
+                def run(host="H1", baseline=path, accepted_baseline=accepted):
                     record = {
                         **candidate, "host": host,
                         "pending_checks": ["relative baseline", "another check"],
                         "samples": [{key: 100, "status": "match"} for _ in range(count)],
                     }
-                    status = measure(record, baseline)
+                    status = measure(record, baseline, accepted_baseline)
                     return status, record
 
                 for baseline in (None, path):
@@ -106,6 +108,10 @@ class Runners(unittest.TestCase):
                 save({**candidate, "status": "match", "samples": [{key: 100}] * count})
                 self.assertEqual(run()[1]["relative_baseline"]["status"], "pending")
                 save(paired([105] * count))
+                for designation in (None, ("e" * 40, accepted[1]), (accepted[0], "f" * 64)):
+                    status, record = run(accepted_baseline=designation)
+                    self.assertEqual((status, record["relative_baseline"]["status"]), ("inconclusive", "pending"))
+                    self.assertIn("relative baseline", record["pending_checks"])
                 status, record = run()
                 comparison = record["relative_baseline"]
                 self.assertEqual((status, comparison["status"], comparison["limit_ratio"]), ("inconclusive", "match", 1.05))

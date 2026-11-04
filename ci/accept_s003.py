@@ -430,12 +430,12 @@ def failure_reason(error):
     return str(error)
 
 
-def timing_result(timing, baseline=None):
+def timing_result(timing, baseline=None, accepted_baseline=None):
     timing.update(ranks([sample["client_ready_ns"] for sample in timing["samples"]]))
     outcome = ("match" if timing["upper_ns"] <= LIMIT_NS else
                "mismatch" if timing["host"] == "H1" and timing["lower_ns"] > LIMIT_NS else "inconclusive")
     timing.update(absolute_outcome=outcome, status="inconclusive")
-    relative = compare(timing, baseline, STARTS)
+    relative = compare(timing, baseline, STARTS, accepted_baseline)
     return "mismatch" if "mismatch" in (outcome, relative) else "inconclusive"
 
 
@@ -549,6 +549,8 @@ def main(args):
     parser.add_argument("--host", choices=["H1", SMALL], required=True)
     parser.add_argument("--host-facts", type=Path, required=True)
     parser.add_argument("--baseline", type=Path, help="sealed BM-04.a paired timing receipt on the same host type")
+    parser.add_argument("--accepted-baseline", nargs=2, metavar=("SHA", "BINARY_SHA256"),
+                        help="approved reference revision and binary digest for --baseline")
     parser.add_argument("--measured", required=True, help="SSH alias of the measured host")
     parser.add_argument("--remote-root", required=True)
     parser.add_argument("--pg-bin", default="/usr/lib/postgresql/18/bin")
@@ -675,7 +677,7 @@ def main(args):
                 write(bench / "run.json", timing)
         if remote.helper("_manifest", options.seed).strip() != receipt["seed"]["file_sha256"]:
             raise Stop("mismatch", "the seed manifest changed during the run")
-        status = timing_result(timing, options.baseline)
+        status = timing_result(timing, options.baseline, options.accepted_baseline)
     except Stop as error:
         status = error.status
         correctness["reason"] = str(error)

@@ -326,10 +326,10 @@ def stock_regression(suite, directory, version):
     return receipt
 
 
-def timing_result(result, baseline=None):
+def timing_result(result, baseline=None, accepted_baseline=None):
     result["maximum_ns"] = max(sample["prepare_ns"] for sample in result["samples"])
     result["absolute_outcome"] = "within_limit" if result["maximum_ns"] <= LIMIT_NS else "over_limit"
-    relative = compare(result, baseline, BUILDS)
+    relative = compare(result, baseline, BUILDS, accepted_baseline)
     return "mismatch" if relative == "mismatch" else "inconclusive"
 
 
@@ -359,6 +359,8 @@ def main(args):
     parser.add_argument("--host-facts", type=Path, required=True)
     parser.add_argument("--pg-bin", type=lambda path: Path(path).resolve(), default=Path("/usr/lib/postgresql/18/bin"))
     parser.add_argument("--baseline", type=Path, help="sealed BM-12.b paired timing receipt on the same host type")
+    parser.add_argument("--accepted-baseline", nargs=2, metavar=("SHA", "BINARY_SHA256"),
+                        help="approved reference revision and binary digest for --baseline")
     parser.add_argument("--pg-regress-build", type=Path,
                         help="configured, built stock PostgreSQL source tree at the pinned release")
     options = parser.parse_args(args)
@@ -419,7 +421,7 @@ def main(args):
             if not interrupt and sample["cleanup"] == "destroyed" and sample["status"] == "match":
                 result["undo"] = {"status": "match", "dataset": dataset,
                                   "snapshot": f"{dataset}@seed", "dependent_clones": 0, "both_absent": True}
-        status = timing_result(result, options.baseline)
+        status = timing_result(result, options.baseline, options.accepted_baseline)
         result["reason"] = ("the relative seed-build limit was exceeded" if status == "mismatch"
                             else "S002 has outstanding checks and review")
         if suite is not None:

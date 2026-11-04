@@ -5,7 +5,8 @@ The record includes benchmark, profile, host, versions, run_id, status
 Its pairs are two-leg arrays in execution order on one monotonic clock.
 Each leg has side ("candidate" or "baseline"), attempt, status, start_ns
 and end_ns. Use the benchmark's own endpoints and reverse every second
-pair's order. SHA256SUMS beside the record seals its bytes.
+pair's order. SHA256SUMS beside the record seals its bytes. The operator
+designates the accepted reference SHA and binary digest separately.
 """
 
 import hashlib
@@ -50,7 +51,7 @@ def paired_durations(pairs, count):
     return durations
 
 
-def read_baseline(path, candidate):
+def read_baseline(path, candidate, accepted_baseline):
     raw = path.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     if f"{digest}  {path.name}" not in path.with_name("SHA256SUMS").read_text().splitlines():
@@ -69,6 +70,8 @@ def read_baseline(path, candidate):
             or not re.fullmatch(r"[0-9a-f]{32}", baseline["run_id"])
             or reference["sha"] == candidate["sha"]):
         raise ValueError("the paired receipt identifies different builds")
+    if (reference["sha"], reference["binary_sha256"]) != tuple(accepted_baseline):
+        raise ValueError("the paired receipt does not use the designated accepted reference build")
     provenance = {"sha": reference["sha"], "binary_sha256": reference["binary_sha256"],
                   "run_id": baseline["run_id"], "host": baseline["host"], "record_sha256": digest}
     return baseline["pairs"], provenance
@@ -93,14 +96,17 @@ def ratio_interval(durations):
     return p95_ratio(durations), resampled[249], resampled[9749]
 
 
-def compare(record, path, count):
+def compare(record, path, count, accepted_baseline=None):
     comparison = {"status": "pending"}
     record["relative_baseline"] = comparison
     if path is None:
         comparison["reason"] = "no baseline record supplied"
         return "pending"
+    if accepted_baseline is None:
+        comparison["reason"] = "no accepted baseline build designated"
+        return "pending"
     try:
-        pairs, provenance = read_baseline(path, record)
+        pairs, provenance = read_baseline(path, record, accepted_baseline)
         durations = paired_durations(pairs, count)
     except (OSError, ValueError, KeyError, TypeError):
         comparison["reason"] = "paired baseline evidence is missing, invalid or incompatible"
