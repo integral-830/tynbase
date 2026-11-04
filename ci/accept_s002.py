@@ -9,6 +9,7 @@ import os
 import platform
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -19,6 +20,7 @@ import uuid
 from pathlib import Path
 
 from accept import EXIT, REDUCED_MARK, REHEARSAL_MARK, ROOT, SMALL, Stop, seal, small_host_size
+from accept_baseline import compare
 from device import MIN_BYTES, REDUCED_BYTES
 from host_setup import arc_bytes
 
@@ -267,6 +269,70 @@ def cleanup(dataset):
     return "destroyed"
 
 
+def stock_suite(build, version):
+    source = build / "src"
+    regress = source / "test/regress"
+    configured = (source / "Makefile.global").read_text()
+    if not re.search(rf"^VERSION\s*=\s*{re.escape(version)}[ \t]*$", configured, re.M):
+        raise ValueError("the configured stock PostgreSQL tree must match the pinned release")
+    schedule = (regress / "parallel_schedule").read_bytes()
+    count = sum(len(line.split()) - 1 for line in schedule.splitlines() if line.startswith(b"test:"))
+    if not count or not (regress / "GNUmakefile").is_file():
+        raise ValueError("the configured stock tree must contain the core regression suite")
+    if not all(path.is_file() and os.access(path, os.X_OK)
+               for path in (source / "backend/postgres", regress / "pg_regress")):
+        raise ValueError("build the stock PostgreSQL server and pg_regress before acceptance")
+    if invoke(source / "backend/postgres", "--version").strip() != f"postgres (PostgreSQL) {version}":
+        raise ValueError("the prebuilt stock PostgreSQL binary must match the pinned release")
+    return regress, count, hashlib.sha256(schedule).hexdigest()
+
+
+def stock_regression(suite, directory, version):
+    """Run the upstream core schedule in the configured stock tree's temporary installation."""
+    regress, count, schedule_digest = suite
+    directory.mkdir(mode=0o700)
+    transcript = directory / "stdout.log"
+    temporary = Path(tempfile.mkdtemp(prefix="tyn-pg-regress-", dir="/tmp"))
+    instance = temporary / "instance"
+    extra = shlex.join([f"--outputdir={directory}", f"--temp-instance={instance}"]).replace("$", "$$")
+    receipt = {"status": "unfinished", "postgresql": version, "scheduled_tests": count,
+               "schedule_sha256": schedule_digest, "log": f"{directory.name}/stdout.log"}
+    env = {"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C"}
+    try:
+        with transcript.open("xb") as log:
+            process = subprocess.Popen(["make", "-C", str(regress), "check", "EXTRA_TESTS=",
+                                        f"EXTRA_REGRESS_OPTS={extra}"],
+                                       stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                       env=env, start_new_session=True)
+            try:
+                receipt["exit_code"] = process.wait(timeout=600)
+            finally:
+                stop_group(process)
+        output = transcript.read_text(errors="replace")
+        if receipt["exit_code"] == 0 and re.search(rf"^(?:# )?All {count} tests passed\.$", output, re.M):
+            receipt["status"] = "match"
+        elif receipt["exit_code"] and re.search(rf"^(?:# )?[1-9][0-9]* of {count} tests failed\.$", output, re.M):
+            receipt["status"] = "mismatch"
+        else:
+            receipt["reason"] = "the core suite did not produce a complete result"
+    except (OSError, subprocess.SubprocessError, SystemExit, KeyboardInterrupt):
+        receipt["reason"] = "the core suite could not finish"
+    finally:
+        if (instance / "data/postmaster.pid").exists():
+            receipt.update(status="unfinished", recovery_dir=str(temporary),
+                           reason="the temporary stock PostgreSQL shutdown is unconfirmed")
+        else:
+            shutil.rmtree(temporary)
+    return receipt
+
+
+def timing_result(result, baseline=None):
+    result["maximum_ns"] = max(sample["prepare_ns"] for sample in result["samples"])
+    result["absolute_outcome"] = "within_limit" if result["maximum_ns"] <= LIMIT_NS else "over_limit"
+    relative = compare(result, baseline, BUILDS)
+    return "mismatch" if relative == "mismatch" else "inconclusive"
+
+
 def preflight(options):
     facts = options.host_facts.read_text()
     if platform.system() != "Linux" or not facts.strip() or REHEARSAL_MARK in facts:
@@ -292,10 +358,15 @@ def main(args):
     parser.add_argument("--host", choices=["H1", SMALL], required=True)
     parser.add_argument("--host-facts", type=Path, required=True)
     parser.add_argument("--pg-bin", type=lambda path: Path(path).resolve(), default=Path("/usr/lib/postgresql/18/bin"))
+    parser.add_argument("--baseline", type=Path, help="sealed BM-12.b paired timing receipt on the same host type")
+    parser.add_argument("--pg-regress-build", type=Path,
+                        help="configured, built stock PostgreSQL source tree at the pinned release")
     options = parser.parse_args(args)
     try:
         facts, versions = preflight(options)
         sha = clean_head()
+        suite = (stock_suite(options.pg_regress_build.resolve(), versions["postgresql"])
+                 if options.pg_regress_build is not None else None)
     except (OSError, RuntimeError, ValueError, IndexError) as error:
         print(f"accept S002: {error}", file=sys.stderr)
         return EXIT["usage"]
@@ -308,7 +379,7 @@ def main(args):
     fault = {}
     result = {"benchmark": "BM-12.b", "profile": "P1", "host": options.host, "sha": sha,
               "versions": versions, "run_id": run_id, "limit_ns": LIMIT_NS,
-              "interrupted_build": fault, "samples": samples,
+              "interrupted_build": fault, "samples": samples, "stock_regression": {"status": "pending"},
               "pending_checks": ["relative baseline", "stock PostgreSQL regression suite",
                                  "scratch seed checks", "previous-build K01/K02/K15 and budget reruns after undo"],
               "undo": {"status": "pending"}}
@@ -348,14 +419,24 @@ def main(args):
             if not interrupt and sample["cleanup"] == "destroyed" and sample["status"] == "match":
                 result["undo"] = {"status": "match", "dataset": dataset,
                                   "snapshot": f"{dataset}@seed", "dependent_clones": 0, "both_absent": True}
-        result["maximum_ns"] = max(sample["prepare_ns"] for sample in samples)
-        result["absolute_outcome"] = "within_limit" if result["maximum_ns"] <= LIMIT_NS else "over_limit"
-        status = "inconclusive"
-        result["reason"] = "The five raw durations need comparison with the step baseline and review."
+        status = timing_result(result, options.baseline)
+        result["reason"] = ("the relative seed-build limit was exceeded" if status == "mismatch"
+                            else "S002 has outstanding checks and review")
+        if suite is not None:
+            regression = stock_regression(suite, folder / "stock-regression", versions["postgresql"])
+            result["stock_regression"] = regression
+            if regression["status"] in ("match", "mismatch"):
+                result["pending_checks"].remove("stock PostgreSQL regression suite")
+            if regression["status"] == "mismatch":
+                status, result["reason"] = "mismatch", "the stock PostgreSQL regression suite failed"
+            elif regression["status"] == "unfinished" and status != "mismatch":
+                status, result["reason"] = "unfinished", regression["reason"]
     except Stop as error:
         status = error.status
         result["reason"] = str(error)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, SystemExit, KeyboardInterrupt, subprocess.TimeoutExpired) as error:
+        if status != "mismatch":
+            status = "unfinished"
         result["reason"] = "interrupted or timed out" if isinstance(error, (SystemExit, KeyboardInterrupt, subprocess.TimeoutExpired)) else str(error)
     finally:
         release.cleanup()

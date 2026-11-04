@@ -9,12 +9,14 @@ import tempfile
 import tomllib
 import unittest
 import uuid
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 from accept import ROOT, Stop, small_host_size
-from accept_s002 import MOUNT, clean_head, cleanup, duration, interrupt_after_slot, pg_ctl, release_build
+from accept_s002 import (MOUNT, clean_head, cleanup, duration, interrupt_after_slot, main as seed_main, pg_ctl,
+                         release_build, stock_regression, stock_suite, timing_result as seed_timing_result)
 from accept_s003 import CellRun, LIMIT_NS, TIMINGS, note_attempt, ranks, run_once, timing_result
 
 
@@ -52,6 +54,153 @@ class Runners(unittest.TestCase):
                 self.assertEqual(timing_result(timing), "mismatch" if outcome == "mismatch" else "inconclusive")
                 self.assertEqual(timing["absolute_outcome"], outcome)
                 self.assertEqual(timing["status"], "inconclusive")
+
+    def test_relative_timing_requires_verified_same_host_pairs(self):
+        for benchmark, key, count, measure in (
+                ("BM-12.b", "prepare_ns", 5, seed_timing_result),
+                ("BM-04.a", "client_ready_ns", 200, timing_result)):
+            with self.subTest(benchmark=benchmark), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "paired.json"
+                candidate = {
+                    "benchmark": benchmark, "profile": "P1", "host": "H1", "versions": {"kernel": "pinned"},
+                    "sha": "a" * 40, "binary_sha256": "c" * 64,
+                }
+
+                def paired(values):
+                    pairs = []
+                    start = 100
+                    for i, value in enumerate(values):
+                        order = ["baseline", "candidate"] if i % 2 == 0 else ["candidate", "baseline"]
+                        legs = []
+                        for side in order:
+                            end = start + (value if side == "candidate" else 100)
+                            legs.append({"side": side, "status": "match", "attempt": f"{side}-{i}",
+                                         "start_ns": start, "end_ns": end})
+                            start = end + 1
+                        pairs.append(legs)
+                    return {
+                        **candidate, "format": "tyn-paired-timing/1", "run_id": "b" * 32, "status": "recorded",
+                        "candidate": {"sha": "a" * 40, "binary_sha256": "c" * 64},
+                        "baseline": {"sha": "b" * 40, "binary_sha256": "d" * 64}, "pairs": pairs,
+                    }
+
+                def save(receipt):
+                    raw = json.dumps(receipt).encode()
+                    path.write_bytes(raw)
+                    path.with_name("SHA256SUMS").write_text(f"{sha256(raw).hexdigest()}  paired.json\n")
+
+                def run(host="H1", baseline=path):
+                    record = {
+                        **candidate, "host": host,
+                        "pending_checks": ["relative baseline", "another check"],
+                        "samples": [{key: 100, "status": "match"} for _ in range(count)],
+                    }
+                    status = measure(record, baseline)
+                    return status, record
+
+                for baseline in (None, path):
+                    status, record = run(baseline=baseline)
+                    self.assertEqual((status, record["relative_baseline"]["status"]), ("inconclusive", "pending"))
+                    self.assertIn("relative baseline", record["pending_checks"])
+
+                save({**candidate, "status": "match", "samples": [{key: 100}] * count})
+                self.assertEqual(run()[1]["relative_baseline"]["status"], "pending")
+                save(paired([105] * count))
+                status, record = run()
+                comparison = record["relative_baseline"]
+                self.assertEqual((status, comparison["status"], comparison["limit_ratio"]), ("inconclusive", "match", 1.05))
+                self.assertEqual(comparison["baseline"]["record_sha256"], sha256(path.read_bytes()).hexdigest())
+                self.assertEqual(record["pending_checks"], ["another check"])
+                self.assertEqual(run(host="H1-S")[1]["relative_baseline"]["status"], "pending")
+
+                save(paired([106] * count))
+                status, record = run()
+                self.assertEqual((status, record["relative_baseline"]["status"]), ("mismatch", "mismatch"))
+                ambiguous = [80, 120, 100, 100, 100] if count == 5 else [100] * 190 + [120] * 10
+                save(paired(ambiguous))
+                self.assertEqual(run()[1]["relative_baseline"]["status"], "inconclusive")
+
+                path.write_text("{}")
+                self.assertEqual(run()[1]["relative_baseline"]["status"], "pending")
+                receipt = paired([100] * count)
+                for field, bad in (("candidate", {"sha": "b" * 40, "binary_sha256": "c" * 64}),
+                                   ("pairs", receipt["pairs"][:-1])):
+                    save({**receipt, field: bad})
+                    self.assertEqual(run()[1]["relative_baseline"]["status"], "pending")
+                receipt["pairs"][0][0]["status"] = "censored"
+                save(receipt)
+                self.assertEqual(run()[1]["relative_baseline"]["status"], "pending")
+
+    def test_stock_regression_requires_the_complete_core_suite_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build = root / "postgres"
+            regress = build / "src/test/regress"
+            regress.mkdir(parents=True)
+            (build / "src/Makefile.global").write_text("VERSION = 18.7\n")
+            (regress / "parallel_schedule").write_text("# Core schedule\ntest: one two\ntest: three\n")
+            (regress / "GNUmakefile").touch()
+            with self.assertRaisesRegex(ValueError, "build the stock"):
+                stock_suite(build, "18.7")
+            postgres = build / "src/backend/postgres"
+            postgres.parent.mkdir()
+            for binary in (postgres, regress / "pg_regress"):
+                binary.touch(mode=0o700)
+            with mock.patch("accept_s002.invoke", return_value="postgres (PostgreSQL) 18.7\n"):
+                suite = stock_suite(build, "18.7")
+            for i, (code, message, status) in enumerate((
+                    (0, "# All 3 tests passed.\n", "match"),
+                    (0, "# All 1 tests passed.\n", "unfinished"),
+                    (2, "# 1 of 3 tests failed.\n", "mismatch"),
+                    (2, "could not start\n", "unfinished"))):
+                with self.subTest(code=code, message=message):
+                    def launch(command, **kwargs):
+                        self.assertEqual(command[:4], ["make", "-C", str(regress), "check"])
+                        self.assertNotIn("PGHOST", kwargs["env"])
+                        kwargs["stdout"].write(message.encode())
+                        return SimpleNamespace(wait=lambda timeout: code, returncode=code)
+
+                    with (mock.patch("accept_s002.subprocess.Popen", side_effect=launch) as popen,
+                          mock.patch.dict("accept_s002.os.environ", {"PGHOST": "unrelated-host"})):
+                        record = stock_regression(suite, root / str(i), "18.7")
+                    self.assertEqual(record["status"], status)
+                    self.assertEqual(record["scheduled_tests"], 3)
+                    self.assertEqual((root / str(i) / "stdout.log").read_text(), message)
+                    popen.assert_called_once()
+
+    def test_seed_runs_stock_suite_after_the_timed_samples_when_supplied(self):
+        for with_stock in (False, True):
+            with self.subTest(with_stock=with_stock), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                events = []
+
+                def build(_options, _directory, _dataset, sample, interrupted):
+                    events.append("fault" if interrupted else "timed")
+                    sample["prepare_ns"] = 100
+
+                def regression(_suite, _directory, _version):
+                    events.append("stock")
+                    return {"status": "match"}
+
+                args = ["S002", "--host", "H1", "--host-facts", str(root / "facts")]
+                if with_stock:
+                    args.extend(("--pg-regress-build", str(root / "postgres")))
+                with (mock.patch("accept_s002.ROOT", root),
+                      mock.patch("accept_s002.preflight", return_value=("facts", {"postgresql": "18.7"})),
+                      mock.patch("accept_s002.clean_head", return_value="a" * 40),
+                      mock.patch("accept_s002.release_build", return_value={"binary_sha256": "b" * 64}),
+                      mock.patch("accept_s002.datasets", return_value=set()),
+                      mock.patch("accept_s002.build", side_effect=build),
+                      mock.patch("accept_s002.cleanup", return_value="destroyed"),
+                      mock.patch("accept_s002.stock_suite", return_value=object()),
+                      mock.patch("accept_s002.stock_regression", side_effect=regression),
+                      mock.patch("accept_s002.signal.signal"), mock.patch("sys.stdout", new=io.StringIO())):
+                    self.assertEqual(seed_main(args), 3)
+                path, = (root / "bench/results/S002").glob("*/run.json")
+                result = json.loads(path.read_text())
+                self.assertEqual(events, ["fault"] + ["timed"] * 5 + (["stock"] if with_stock else []))
+                self.assertEqual(result["stock_regression"]["status"], "match" if with_stock else "pending")
+                self.assertEqual("stock PostgreSQL regression suite" in result["pending_checks"], not with_stock)
 
     def test_duplicate_attempt_cannot_count_twice(self):
         seen = set()
