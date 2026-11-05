@@ -191,9 +191,9 @@ class Receipts(unittest.TestCase):
             write_k(self.root, "key", f"{case}-witness")
             for name in (case, f"{case}-witness"):
                 self.edit(f"key/{name}/truth.json", **changes)
-        self.edit("key/K05-witness/truth.json", live_identity=SERVER)
-        provision_path = self.root / "provisions/key/K05-witness.json"
-        provision_path.write_text(json.dumps({"provision": {"identity": SERVER}}))
+        restarted = {**SERVER, "server_start_us": 3}
+        self.edit("key/K05-witness/truth.json", live_identity=restarted)
+        provision(self.root, "key/K05-witness", restarted)
         self.edit("log/K02/truth.json", rewritten=["7"])
         # A sibling clone: same identifier and database, another directory.
         self.edit("log/K01/truth.json", live_identity={**SERVER, "data_directory": "/clone/b"})

@@ -451,7 +451,9 @@ class Run:
         other = self.truth(method, name)
         if other is None or any(other.get(field) != truth.get(field)
                                 for field in ("script_sha256", "rewritten", "writes")) or not any(
-                truth.get("writes") or ()) or other.get("live_identity") == truth.get("live_identity"):
+                truth.get("writes") or ()) or (
+                # A restart changes the identity but not the directory: it is still the same clone.
+                other["live_identity"]["data_directory"] == truth["live_identity"]["data_directory"]):
             return False
         tables = self.states(self.directory / method / name, other["attempt"], "before.export", "after.export")
         seen = other.get("audit")
