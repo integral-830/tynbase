@@ -50,7 +50,9 @@ measured decision is another choice.
 G10 log report also holds "events": [[key, value], ...], the captured after-images.
 kill-K01: the command writes {ack} = {"attempt", "commit_lsn"} once it holds this attempt's
 commit, and waits or works on before it writes {out}. It is killed there and run once more.
-A report must then exist: recovered facts, or verdict UNKNOWN for incomplete.
+A report must then exist: recovered facts, or verdict UNKNOWN for incomplete. The recovery run
+must exit 0, or the case stays pending. It gets the same words, and {ack} is still there: a command
+that finds it must not pause again. A recovery run still alive after 600 s is killed and drive fails.
 
 Scenarios: K01..K14, K19, N17, N21-cascade, N21-double_set_null, N22, N23,
 G09-large_key, G09-role_parity, G10, P-replica, P-uncovered, P-ledger, P-function,
@@ -448,7 +450,8 @@ class Run:
         name = f"{case}-witness"
         other = self.truth(method, name)
         if other is None or any(other.get(field) != truth.get(field)
-                                for field in ("script_sha256", "rewritten", "writes")) or not truth.get("writes"):
+                                for field in ("script_sha256", "rewritten", "writes")) or not any(
+                truth.get("writes") or ()) or other.get("live_identity") == truth.get("live_identity"):
             return False
         tables = self.states(self.directory / method / name, other["attempt"], "before.export", "after.export")
         seen = other.get("audit")
@@ -612,9 +615,7 @@ class Run:
                     and truth.get("teardown") == {"processes_gone": True, "sessions": 0, "prepared": 0}
                     and report.get("verdict") in VERDICTS):
                 outcomes.append("pending")
-            elif report["verdict"] == "UNKNOWN":
-                outcomes.append("match")
-            elif (report["verdict"], report.get("touched")) != ("PASS", ["7"]):
+            elif report["verdict"] != "UNKNOWN" and (report["verdict"], report.get("touched")) != ("PASS", ["7"]):
                 outcomes.append("mismatch")
             else:
                 outcomes.append("match" if truth.get("recovery_exit") == 0 else "pending")

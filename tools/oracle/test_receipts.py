@@ -16,10 +16,15 @@ HEAD, HOST = "a" * 40, "b" * 64
 SERVER = {"system_identifier": 1, "database": "d", "data_directory": "/clone/a", "server_start_us": 2}
 
 
-def provision(root, key):
+def clone(key):
+    """A witness twin is another clone: same identifier and database, another directory."""
+    return {**SERVER, "data_directory": "/clone/w"} if key.endswith("-witness") else SERVER
+
+
+def provision(root, key, server=SERVER):
     path = root / "provisions" / f"{key}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"provision": {"identity": SERVER}}))
+    path.write_text(json.dumps({"provision": {"identity": server}}))
 
 
 def export(statuses, attempt, pads={}):
@@ -52,14 +57,14 @@ def write_k(root, method, case, **report):
     gone = [f"p{key}" for key in before if key not in after]
     pads = {key: gone[0] for key in after if key not in before}
     (out / "after.export").write_text(export(after, attempt, pads))
-    provision(root, f"{method}/{case}")
+    provision(root, f"{method}/{case}", clone(case))
     records = [["tyn_agent", int(key), int(key)] for key in run["script_writes"]]
     transient = set(run["script_writes"]) - set(before) - set(after)
     audit = {"counter": len(records), "records": records} if case_suffix else None
     rewritten = [key for key in run["script_writes"] if key not in transient]
     (out / "truth.json").write_text(json.dumps({
         "format": receipts.FORMAT, "sha": HEAD, "host_facts_sha256": HOST, "method": method, "scenario": case,
-        "live_identity": SERVER, "writer": "tyn_agent", "rewritten": rewritten, "writes": [1, 1, 1], "audit": audit,
+        "live_identity": clone(case), "writer": "tyn_agent", "rewritten": rewritten, "writes": [1, 1, 1], "audit": audit,
         "attempt": attempt, "script_sha256": receipts.sha(check.CASE_DIR / run["script"])}))
     (out / "report.json").write_text(json.dumps({
         "attempt": attempt, "method": method, "scenario": case, "verdict": run["verdict"],
@@ -162,6 +167,11 @@ class Receipts(unittest.TestCase):
             self.edit(f"{method}/kill-K01/truth.json", **done)
             self.edit(f"{method}/kill-K01/report.json", scenario="kill-K01")
         self.assertEqual(self.grade()["checks"]["commit_before_result"], "match")
+        for verdict, code, status in (("UNKNOWN", 0, "match"), ("UNKNOWN", 1, "pending"), ("PASS", 1, "pending")):
+            self.edit("log/kill-K01/truth.json", recovery_exit=code)
+            self.edit("log/kill-K01/report.json", verdict=verdict)
+            self.assertEqual(self.grade()["checks"]["commit_before_result"], status, (verdict, code))
+        self.edit("log/kill-K01/truth.json", recovery_exit=0)
         (self.root / "log/kill-K01/report.json").unlink()
         self.assertEqual(self.grade()["checks"]["commit_before_result"], "pending")
 
@@ -175,11 +185,22 @@ class Receipts(unittest.TestCase):
         for case in ("K05", "K11", "K11-witness"):
             write_k(self.root, "log", case)
         self.edit("log/K11-witness/truth.json", writes=[0, 0, 0])
+        # A twin that is the main clone itself, and twins that agree on no writes at all.
+        for case, changes in (("K05", {}), ("K11", {"writes": [0, 0, 0]})):
+            write_k(self.root, "key", case)
+            write_k(self.root, "key", f"{case}-witness")
+            for name in (case, f"{case}-witness"):
+                self.edit(f"key/{name}/truth.json", **changes)
+        self.edit("key/K05-witness/truth.json", live_identity=SERVER)
+        provision_path = self.root / "provisions/key/K05-witness.json"
+        provision_path.write_text(json.dumps({"provision": {"identity": SERVER}}))
         self.edit("log/K02/truth.json", rewritten=["7"])
         # A sibling clone: same identifier and database, another directory.
         self.edit("log/K01/truth.json", live_identity={**SERVER, "data_directory": "/clone/b"})
         got = self.grade()["methods"]["log"]["k_verdicts"]
         self.assertEqual([got[case] for case in ("K01", "K02", "K05", "K11")], ["pending"] * 4)
+        got = self.grade()["methods"]["key"]["k_verdicts"]
+        self.assertEqual([got["K05"], got["K11"]], ["pending"] * 2)
 
     def test_g10_needs_surviving_events_and_every_ledger(self):
         seen = {"errors": ["40P01"], "final": {"7": 1, "8": 1}, "spill_bytes": 0}
