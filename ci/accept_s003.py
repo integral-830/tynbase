@@ -350,6 +350,35 @@ def prepare_drills(directory, seed, sha):
     return release_build(path, sha, seed_path(seed), features=("tyn-cli/acceptance-drills",))
 
 
+def prepare_baseline(directory, binary, digest):
+    """Put the designated earlier binary, and only that one, beside the fixture scripts."""
+    data = Path(binary).read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError("the earlier binary differs from the designated digest")
+    fixture_scripts(directory)
+    target = fixture_directory(directory) / "tynbase"
+    target.write_bytes(data)
+    target.chmod(0o700)
+
+
+def preflight(options, remote):
+    """Check the load and measured hosts before timing; return the host facts and the clean revision."""
+    facts = options.host_facts.read_text()
+    if not facts.strip() or REHEARSAL_MARK in facts or (options.host == "H1" and REDUCED_MARK in facts):
+        raise ValueError("host facts do not describe the selected measurement host")
+    if options.host == SMALL and (REDUCED_MARK not in facts or not small_host_size(facts)):
+        raise ValueError("H1-S requires reduced setup, at least 4 vCPU and 30 GiB visible RAM")
+    seed_path(options.seed)
+    sha = clean_head()
+    boot_file = Path("/proc/sys/kernel/random/boot_id")
+    if boot_file.read_text().strip() == checked(*remote.command("cat", boot_file)).strip():
+        raise ValueError("BM-04.a needs a separate load host")
+    pins = tomllib.loads((ROOT / "versions.toml").read_text())
+    if platform.python_version() != pins["python"]["version"]:
+        raise ValueError("use the pinned load-host Python")
+    return facts, sha
+
+
 def record_host_case(remote, receipt):
     attempt = receipt.get("attempt")
     if attempt is not None:
@@ -389,6 +418,7 @@ def run_once(remote, directory, script, label, verify=None, inject_crash=False):
             attempt = event["attempt"]
             note_attempt(receipt, remote.seen, attempt)
             receipt["client_ready_ns"] = elapsed
+            receipt["submitted_ns"] = cell.submitted
             if inject_crash:
                 remote.helper("_crash", attempt, event["port"], remote.settings.database, remote.settings.pg_bin)
             if label == "branch_properties":
@@ -497,6 +527,9 @@ def main(args):
     if helper == ["_prepare"]:
         prepare(*args[1:])
         return 0
+    if helper == ["_prepare_baseline"]:
+        prepare_baseline(*args[1:])
+        return 0
     if helper == ["_manifest"]:
         print(seed_receipt(seed_path(args[1]))["file_sha256"])
         return 0
@@ -563,19 +596,7 @@ def main(args):
         parser.error("--remote-root must be an absolute path on the measured host")
     remote = Remote(options)
     try:
-        facts = options.host_facts.read_text()
-        if not facts.strip() or REHEARSAL_MARK in facts or (options.host == "H1" and REDUCED_MARK in facts):
-            raise ValueError("host facts do not describe the selected measurement host")
-        if options.host == SMALL and (REDUCED_MARK not in facts or not small_host_size(facts)):
-            raise ValueError("H1-S requires reduced setup, at least 4 vCPU and 30 GiB visible RAM")
-        seed_path(options.seed)
-        sha = clean_head()
-        boot_file = Path("/proc/sys/kernel/random/boot_id")
-        if boot_file.read_text().strip() == checked(*remote.command("cat", boot_file)).strip():
-            raise ValueError("BM-04.a needs a separate load host")
-        pins = tomllib.loads((ROOT / "versions.toml").read_text())
-        if platform.python_version() != pins["python"]["version"]:
-            raise ValueError("use the pinned load-host Python")
+        facts, sha = preflight(options, remote)
     except (OSError, RuntimeError, ValueError, IndexError, subprocess.SubprocessError) as error:
         print(f"accept S003: {error}", file=sys.stderr)
         return EXIT["usage"]

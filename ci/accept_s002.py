@@ -237,6 +237,7 @@ def build(options, directory, dataset, sample, interrupt=False):
             raise RuntimeError("seed build failed before publishing")
         sample["build_ns"] = time.monotonic_ns() - elapsed
         sample["prepare_ns"] = duration(loaded, stopped)
+        sample["loaded_ns"], sample["stopped_ns"] = (int(path.read_text()) for path in (loaded, stopped))
         sample["fixture"] = json.loads(loaded.with_suffix(".json").read_text())
         manifest = json.loads(manifest_path.read_text())
         sample["seed"] = verify_seed(options, dataset, manifest, sample["fixture"].pop("relation"))
