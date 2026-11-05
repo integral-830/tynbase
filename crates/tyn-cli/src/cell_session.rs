@@ -18,6 +18,9 @@ use crate::cell::{
     CaptureMode, capture_report, cell_error, control, control_timeout, read_capture, valid_database,
 };
 
+/// Covers a 900 s workload, the seal and the longest verifier wait. ci/s006_driver.py matches it.
+const SESSION_LIMIT_S: u64 = 3600;
+
 pub const USAGE: &str =
     "usage: tynbase cell session --seed <id> --mode <mode> --attempt <32-digit hex>";
 
@@ -208,7 +211,7 @@ fn execute(request: Request) -> Result<(), String> {
                     }
                 }
             });
-            let until = Instant::now() + Duration::from_secs(1200);
+            let until = Instant::now() + Duration::from_secs(SESSION_LIMIT_S);
             loop {
                 let command =
                     match recv.recv_timeout(until.saturating_duration_since(Instant::now())) {

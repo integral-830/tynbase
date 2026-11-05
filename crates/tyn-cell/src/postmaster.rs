@@ -320,13 +320,15 @@ fn launch(branch: &OwnedBranch, options: &StartOptions) -> Result<Postmaster> {
         .ok_or_else(|| unfinished("the seed configuration path is not UTF-8"))?;
     let include = original.replace('\\', "\\\\").replace('\'', "''");
     write_new(&config, format!("include = '{include}'\n").as_bytes())?;
+    // tyn_verifier does not exist until a sealed, fenced S006 trial clone creates it.
     write_new(
         &hba,
-        b"local all tyn_control peer map=tyn\nlocal all tyn_agent peer map=tyn\n",
+        b"local all tyn_control peer map=tyn\nlocal all tyn_agent peer map=tyn\nlocal all tyn_verifier peer map=tyn\n",
     )?;
     write_new(
         &ident,
-        format!("tyn {user} tyn_control\ntyn {user} tyn_agent\n").as_bytes(),
+        format!("tyn {user} tyn_control\ntyn {user} tyn_agent\ntyn {user} tyn_verifier\n")
+            .as_bytes(),
     )?;
     let file = new_file(&log)?;
     let (reader, stderr) = io::pipe().map_err(|e| io_error(&log, e))?;

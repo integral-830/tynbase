@@ -8,7 +8,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from s006_backend import (DATABASE, Pending, attempt_after, await_verification, cleanup, ledger_command, measured_cell,
+from accept_s006 import sha
+from s006_driver import TRIAL_LIMIT_S, VERIFIER_WAIT_LIMIT_S, WORKLOAD_LIMIT_S
+from s006_backend import (DATABASE, Pending, attempt_after, verify_on_host, cleanup, ledger_command, measured_cell,
                           pgbench_command, pgbench_samples, references, reserve, run_trial, owned_resources)
 
 
@@ -16,23 +18,36 @@ class MeasuredBackend(unittest.TestCase):
     def test_report_is_handed_to_the_verifier_and_absence_stays_pending(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            report = root / "report.json"
-            report.write_text("{}")
-            binding = {"attempt": "a" * 32, "report_sha256": "b" * 64}
-            with patch.dict("os.environ", {"TYN_S006_ORACLE_DIR": tmp, "TYN_S006_ORACLE_WAIT_SECONDS": "0"}):
-                with self.assertRaisesRegex(Pending, "verification is missing"):
-                    await_verification(report, binding)
-                inbox = root / binding["attempt"]
-                self.assertEqual(json.loads((inbox / "request.json").read_text()), binding)
-                self.assertEqual((inbox / "report.json").read_text(), "{}")
+            live = {"system_identifier": 7, "database": DATABASE, "data_directory": "/d", "server_start_us": 9}
+            (root / "report.json").write_text("{}")
+            (root / "measurement.json").write_text(json.dumps({"identity": live}))
+            handoff = root / "handoff"
+            handoff.mkdir()
+            request = {"port": 49800, "pg_bin": "/pg", "handoff_dir": str(handoff), "wait": 0,
+                       "scripts": {"work.sql": "SELECT 1;"}, "trial": {"workload": "hot_key"},
+                       "binding": {"attempt": "a" * 32, "mode": "log", "report_sha256": sha(root / "report.json")}}
+            statements = []
+            with patch("s006_backend.measured_cell", return_value=(root, "tyn/workers/x")), \
+                    patch("s006_backend.controller_sql", side_effect=lambda *a: statements.append(a[-1])):
+                self.assertEqual(verify_on_host(request)["status"], "pending")
+                inbox = handoff / ("a" * 32)
+                asked = json.loads((inbox / "request.json").read_text())
+                self.assertEqual((asked["workload"], asked["connection"]["user"]), ("hot_key", "tyn_verifier"))
+                self.assertEqual(asked["connection"]["live_identity"], live)
+                self.assertEqual(asked["scripts"], [{"path": str(inbox / "work.sql"), "sha256": sha(inbox / "work.sql")}])
+                self.assertIn("GRANT pg_read_all_data", statements[0])
                 self.assertFalse((inbox / "oracle.json").exists())
-                with self.assertRaises(FileExistsError):
-                    await_verification(report, binding)
-                other = {**binding, "attempt": "c" * 32}
+                other = {**request, "wait": 5, "binding": {**request["binding"], "attempt": "c" * 32}}
                 with patch("s006_backend.time.sleep",
-                           side_effect=lambda _: (root / other["attempt"] / "oracle.json").write_text("{}")), \
-                        patch.dict("os.environ", {"TYN_S006_ORACLE_WAIT_SECONDS": "5"}):
-                    self.assertEqual(await_verification(report, other), root / other["attempt"])
+                           side_effect=lambda _: (handoff / ("c" * 32) / "oracle.json").write_text("{}")):
+                    self.assertEqual(verify_on_host(other), {"status": "answered", "folder": str(handoff / ("c" * 32))})
+                with self.assertRaisesRegex(ValueError, "between 0 and 900"):
+                    verify_on_host({**request, "wait": 901})
+
+    def test_one_trial_call_outlasts_the_workload_and_the_verifier_wait(self):
+        self.assertGreater(TRIAL_LIMIT_S, WORKLOAD_LIMIT_S + VERIFIER_WAIT_LIMIT_S)
+        session = (Path(__file__).resolve().parents[1] / "crates/tyn-cli/src/cell_session.rs").read_text()
+        self.assertIn(f"const SESSION_LIMIT_S: u64 = {TRIAL_LIMIT_S};", session)
 
     def test_pgbench_reads_only_the_steady_state_and_counts_missing_transactions(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -81,7 +96,10 @@ class MeasuredBackend(unittest.TestCase):
                       patch("s006_backend.load", return_value={"latency_ns": [20, 20], "skipped": 0,
                                                              "cpu_ns": 700, "wal_bytes": 600,
                                                              "cpu_end_ns": 1500}),
-                      patch("s006_backend.read_report", side_effect=lambda cell, *_: {"attempt": cell.identity})):
+                      patch("s006_backend.read_report", side_effect=lambda cell, *_: {"attempt": cell.identity}),
+                      patch("s006_backend.verify_report_on_host",
+                            side_effect=lambda cell, *_: calls.append(("verify", cell.identity)) or
+                            {"attempt": cell.identity})):
                     result = run_trial(context, root)
                 self.assertEqual(result["prepared"]["clones"],
                                  [f"tyn/workers/{attempt_after(leg, i)}" for i in range(8)])
@@ -93,6 +111,11 @@ class MeasuredBackend(unittest.TestCase):
                     self.assertEqual((len(result["seal"]["reports"]), result["seal"]["report_fsynced_ns"]), (8, 200))
                 if mode == "key":
                     self.assertEqual(sum(call[0] == "fence" for call in calls), 8)
+                if mode != "off":
+                    # Every clone is verified after the last seal and before the first teardown.
+                    kinds = [call[0] for call in calls if call[0] in ("seal", "verify", "clean")]
+                    self.assertEqual(kinds, sorted(kinds, key=("seal", "verify", "clean").index))
+                    self.assertEqual(kinds.count("verify"), 8)
 
     def test_ledger_seal_fences_writers_before_committing_marker(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -162,7 +185,6 @@ class MeasuredBackend(unittest.TestCase):
             observed = {"builds": {"previous": {"sha": "a" * 40, "binary_sha256": "d" * 64},
                                    "release": {"sha": "b" * 40, "binary_sha256": "e" * 64}}}
             path.write_text(json.dumps(observed))
-            from accept_s006 import sha
             path.with_name("SHA256SUMS").write_text(f"{sha(path)}  {path.name}\n")
             env = {"TYN_S006_REFERENCES": str(path), "TYN_S006_PREVIOUS_SHA": "c" * 40,
                    "TYN_S006_PREVIOUS_BINARY_SHA256": "d" * 64, "TYN_S006_RELEASE_SHA": "b" * 40,

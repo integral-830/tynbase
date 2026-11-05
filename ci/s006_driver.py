@@ -58,6 +58,10 @@ from accept_s006 import DIGEST, FORMAT, LOSERS, MODES, PROFILE_SEED, RIVALS, art
 
 WORKLOADS = ("P1", "P1D-1", "P1D-8", *LOSERS)
 OUTCOMES = ("verified", "wrong", "censored")
+# One trial call holds the longest workload (900 s), the seal and the longest verifier wait.
+WORKLOAD_LIMIT_S = 900
+VERIFIER_WAIT_LIMIT_S = 900
+TRIAL_LIMIT_S = 3600
 
 
 class Pending(Exception):
@@ -270,7 +274,7 @@ def workload(backend, request, directory):
 
 
 def run_backend(executable, operation, request):
-    timeout = 300 if operation == "cleanup" else 2400 if operation == "calibration" else 1200
+    timeout = 300 if operation == "cleanup" else 2400 if operation == "calibration" else TRIAL_LIMIT_S
     process = subprocess.Popen([executable, operation], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, text=True, start_new_session=True)
 

@@ -6,12 +6,13 @@ seeds/s006-{off,log,key,append,summary}.json with ci/s006_fixture.py as the
 seed loader. Calibration builds the exact revision and verifies fixture identity. The SSH account must be the seed owner and support a
 user systemd scope. Workload connections use a private forwarded Unix socket.
 
-TYN_S006_ORACLE_DIR is the handoff to an independent verifier. After a report
-is durable, this adapter puts report.json and then request.json (the binding) in
-<dir>/<attempt>/. The verifier answers in the same folder with truth.json,
-transcript.json and last, by atomic rename, oracle.json. The adapter waits up to
-TYN_S006_ORACLE_WAIT_SECONDS (default 300, outside the seal timer). No answer
-leaves the leg pending.
+TYN_S006_ORACLE_DIR names the handoff folder on the measured host, where the
+independent verifier runs. After every seal of a leg, this adapter creates the
+read-only login and publishes report.json, the workload scripts and request.json
+in <dir>/<attempt>/. The verifier answers there with truth.json, transcript.json
+and last, by atomic rename, oracle.json. The sealed clone stays up and fenced
+until then, or until TYN_S006_ORACLE_WAIT_SECONDS (default 300) ends. No answer
+leaves the leg pending. execution/s006-verifier-contract.md gives the formats.
 TYN_S006_REFERENCES names the separately measured reference JSON. Evidence
 that has not been supplied leaves the affected result pending. Set
 TYN_S006_PREVIOUS_SHA / TYN_S006_PREVIOUS_BINARY_SHA256 and
@@ -38,9 +39,16 @@ from types import SimpleNamespace
 from accept_s002 import clean_head, release_build
 from accept_s003 import CellRun, Remote, attempt_path, checked, recorded_dataset, seed_path, seed_receipt
 from accept_s006 import FORMAT, MODES, PROFILE_SEED, artifacts, sha
-from s006_driver import Pending, verify_capture, verify_report
+from s006_driver import (WORKLOAD_LIMIT_S, VERIFIER_WAIT_LIMIT_S, Pending, verify_capture,
+                         verify_report)
 
 DATABASE = "tyn_orders"
+VERIFIER = "tyn_verifier"
+# Run by the controller on a sealed, fenced clone. The login can read every table and write none.
+VERIFIER_SQL = (f"CREATE ROLE {VERIFIER} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS; "
+                f"GRANT pg_read_all_data TO {VERIFIER}; GRANT CONNECT ON DATABASE {DATABASE} TO {VERIFIER}; "
+                f"ALTER ROLE {VERIFIER} SET default_transaction_read_only = on;")
+EXPORTS = {"orders": "id, status, pad FROM public.orders", "s006_unrelated": "id, status FROM public.s006_unrelated"}
 ID = re.compile(r"[0-9a-f]{32}")
 
 
@@ -241,7 +249,7 @@ def run_pgbench(command, directory, cell, duration=None, warmup=0, checkpoint_at
             if checkpoint_at is not None:
                 wait_until(process, start + warmup + duration * checkpoint_at)
                 cell.command_response("checkpoint", "checkpoint")
-            limit = duration + warmup + 20 if duration is not None else 900
+            limit = duration + warmup + 20 if duration is not None else WORKLOAD_LIMIT_S
             if process.wait(timeout=max(1, limit - (time.monotonic() - start))):
                 raise RuntimeError("pgbench did not finish")
             after = cell.command_response("stats", "stats")
@@ -384,9 +392,9 @@ def helper_cpu_ns():
     return time.process_time_ns() + word_time(children.ru_utime + children.ru_stime)
 
 
-def host_call(host, operation, request):
+def host_call(host, operation, request, timeout=None):
     command = host.command("target/pins/python/bin/python3", "-B", "ci/s006_backend.py", operation)
-    result = subprocess.run(command, input=json.dumps(request), capture_output=True, text=True, timeout=660 if operation == "_prepare" else 265)
+    result = subprocess.run(command, input=json.dumps(request), capture_output=True, text=True, timeout=timeout or (660 if operation in ("_prepare", "_export") else 265))
     if result.returncode:
         raise ValueError(f"measured {operation} did not finish")
     return json.loads(result.stdout)
@@ -439,32 +447,47 @@ def publish_once(target, data):
         os.close(descriptor)
 
 
-def await_verification(report, binding):
-    """Hand one durable report to the independent verifier and wait, bounded, for its receipt."""
-    source = os.environ.get("TYN_S006_ORACLE_DIR")
-    if not source:
-        raise Pending("independent per-report verification is missing")
-    wait = float(os.environ.get("TYN_S006_ORACLE_WAIT_SECONDS", "300"))
-    if not 0 <= wait <= 900:
+def verify_on_host(request):
+    """On the measured host: hand one sealed trial to the verifier and wait, bounded, for its answer."""
+    wait = request["wait"]
+    if not 0 <= wait <= VERIFIER_WAIT_LIMIT_S:
         raise ValueError("the verification wait must be between 0 and 900 seconds")
-    source = Path(source).resolve(strict=True) / binding["attempt"]
+    binding, port = request["binding"], request["port"]
+    attempt = identity(binding["attempt"])
+    work, _ = measured_cell(attempt, port, binding["mode"])
+    report = work / "report.json"
+    if sha(report) != binding["report_sha256"]:
+        raise ValueError("the published report changed before verification")
+    live = json.loads((work / "measurement.json").read_text()).get("identity")
+    if not live:
+        return {"status": "pending", "reason": "the cell reports no live identity"}
+    source = Path(request["handoff_dir"]).resolve(strict=True) / attempt
     source.mkdir(mode=0o700, exist_ok=True)
     if source.resolve() != source:
         raise ValueError("the verification folder is a symbolic link")
+    controller_sql(work / "socket", port, Path(request["pg_bin"]), VERIFIER_SQL)
     publish_once(source / "report.json", report.read_bytes())
-    publish_once(source / "request.json", json.dumps(binding, allow_nan=False).encode())
+    scripts = []
+    for name, text in request["scripts"].items():
+        publish_once(source / name, text.encode())
+        scripts.append({"path": str(source / name), "sha256": sha(source / name)})
+    publish_once(source / "request.json", json.dumps({
+        **binding, **request["trial"], "scripts": scripts,
+        "connection": {"socket_dir": str(work / "socket"), "port": port, "database": DATABASE,
+                       "user": VERIFIER, "live_identity": live}}, allow_nan=False).encode())
     oracle = source / "oracle.json"
     until = time.monotonic() + wait
     while not oracle.is_file():
         if time.monotonic() >= until:
-            raise Pending("independent per-report verification is missing")
+            return {"status": "pending", "reason": "independent per-report verification is missing"}
         time.sleep(0.5)
     if oracle.resolve() != oracle:
-        raise Pending("independent per-report verification is missing")
-    return source
+        return {"status": "pending", "reason": "the verification receipt is a symbolic link"}
+    return {"status": "answered", "folder": str(source)}
 
 
 def read_report(cell, directory, context):
+    """Copy the durable report and its publication binding to the load host."""
     path = directory / "report.json"
     command = cell.host.command("cat", "--", cell.socket.parent / "report.json")
     with path.open("xb") as report:
@@ -473,22 +496,38 @@ def read_report(cell, directory, context):
         os.fsync(report.fileno())
     stamp = {"run_id": context["run_id"], "attempt": cell.identity, "report_sha256": sha(path)}
     verify_capture(path, cell.identity, context["mode"])
-    binding = {**stamp, "mode": context["mode"],
-               **{key: context[key] for key in ("sha", "host_facts_sha256")}}
-    source = await_verification(path, binding)
-    evidence = (source / "oracle.json").read_bytes()
-    manifest = json.loads(evidence).get("artifacts")
-    if not isinstance(manifest, dict) or set(manifest) != {"truth.json", "transcript.json"}:
-        raise Pending("independent truth and verification transcript are required")
-    artifacts(source, manifest)
-    for name in manifest:
-        copy_raw(source / name, directory / name)
-    verification = directory / "oracle.json"
-    with verification.open("xb") as output:
-        output.write(evidence)
-        output.flush()
-        os.fsync(output.fileno())
-    result = {**stamp, "oracle_sha256": sha(verification)}
+    return stamp
+
+
+def verify_report_on_host(cell, pg_bin, directory, context, stamp):
+    """Ask the independent verifier while the sealed clone is still up, outside all timers."""
+    handoff = os.environ.get("TYN_S006_ORACLE_DIR")
+    if not handoff or not Path(handoff).is_absolute():
+        raise Pending("independent per-report verification is missing")
+    wait = float(os.environ.get("TYN_S006_ORACLE_WAIT_SECONDS", "300"))
+    mode = context["mode"]
+    seed = context["build"]["seeds"][mode]
+    scripts = {"work.sql": (directory / "work.sql").read_text()}
+    if (side := directory / "unrelated" / "work.sql").is_file():
+        scripts["unrelated-work.sql"] = side.read_text()
+    request = {
+        "port": cell.port, "pg_bin": str(pg_bin), "handoff_dir": handoff, "wait": wait, "scripts": scripts,
+        "binding": {**stamp, "mode": mode, **{key: context[key] for key in ("sha", "host_facts_sha256")}},
+        "trial": {"workload": context["stage"], "pair": context.get("pair"),
+                  "seed": {key: seed[key] for key in ("seed_id", "manifest_digest")},
+                  "before_export": context["before_export"]},
+    }
+    answer = host_call(cell.host, "_verify", request, timeout=wait + 120)
+    if answer["status"] != "answered":
+        raise Pending(answer["reason"])
+    source = Path(answer["folder"])
+    for name in ("oracle.json", "truth.json", "transcript.json"):
+        with (directory / name).open("xb") as output:
+            subprocess.run(cell.host.command("cat", "--", source / name), check=True, stdout=output,
+                           stderr=subprocess.DEVNULL, timeout=600)
+            output.flush()
+            os.fsync(output.fileno())
+    result = {**stamp, "oracle_sha256": sha(directory / "oracle.json")}
     return result if verify_report(result, directory, context) == "match" else None
 
 
@@ -654,6 +693,12 @@ def run_trial(context, directory):
             private_json(directory / "seal-batch.json", batch)
             with ThreadPoolExecutor(max_workers=count) as pool:
                 sealed = list(pool.map(seal, range(count)))
+                # Only after every seal, so no verifier runs while another trial is still timed.
+                reports = list(pool.map(
+                    lambda index: verify_report_on_host(sessions[index][0], pg_bin, sessions[index][2], context,
+                                                        sealed[index][2]),
+                    range(count)))
+            sealed = [(at, cpu, report) for (at, cpu, _), report in zip(sealed, reports, strict=True)]
             if any(report is None for _, _, report in sealed):
                 result["seal"] = {"outcome": "wrong"}
             else:
@@ -707,11 +752,32 @@ def fixture_binding(request):
     return {"orders": orders, "unrelated": unrelated}
 
 
+def export_fixture(request):
+    """Write the state a fresh clone of one seed holds before any workload."""
+    mode = request["mode"]
+    work, _ = measured_cell(request["attempt"], request["port"], mode)
+    folder = (Path("target") / "s006-builds" / identity(request["run_id"])).resolve(strict=True)
+    exports = {}
+    for table, columns in EXPORTS.items():
+        path = folder / f"before-{mode}-{table}.copy"
+        with path.open("xb") as output:
+            subprocess.run(
+                [Path(request["pg_bin"]) / "psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-U", "tyn_control",
+                 "-h", work / "socket", "-p", str(request["port"]), "-d", DATABASE,
+                 "-c", f"COPY (SELECT {columns} ORDER BY id) TO STDOUT"],
+                check=True, stdout=output, stderr=subprocess.DEVNULL, timeout=600,
+                env={"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C"})
+            output.flush()
+            os.fsync(output.fileno())
+        exports[table] = {"path": str(path), "sha256": sha(path)}
+    return exports
+
+
 def prepare_build(request, directory):
     host, pg_bin = remote(request)
     build = host_call(host, "_prepare", request)
     private_json(directory / "build.json", build)
-    fixtures = {}
+    fixtures, exports = {}, {}
     for mode in MODES:
         output = directory / f"fixture-{mode}"
         output.mkdir(mode=0o700)
@@ -723,10 +789,13 @@ def prepare_build(request, directory):
                                                         "mode": mode, "pg_bin": str(pg_bin),
                                                         "fixture_seed": request["fixture_seed"]})
             private_json(output / "fixture.json", fixtures[mode])
+            exports[mode] = host_call(host, "_export", {"attempt": cell.identity, "port": cell.port, "mode": mode,
+                                                       "pg_bin": str(pg_bin), "run_id": request["run_id"]})
             cell.clean()
     if any(value != fixtures["off"] for value in fixtures.values()):
         raise ValueError("capture modes do not have the same live fixture")
     private_json(directory / "fixture.json", fixtures["off"])
+    private_json(directory / "before-export.json", exports)
     return build
 
 
@@ -865,7 +934,9 @@ def backend(operation, request):
             result = calibration(request, directory)
         elif operation == "trial":
             verify_load_version(request)
-            result = run_trial({**request, "build": verified_build(request, directory)}, directory)
+            build = verified_build(request, directory)
+            exports = json.loads((directory.parent.parent / "calibration" / "before-export.json").read_text())
+            result = run_trial({**request, "build": build, "before_export": exports[request["mode"]]}, directory)
         elif operation == "cleanup":
             result = cleanup(request)
         elif operation == "references":
@@ -894,6 +965,10 @@ def main(args):
             receipt = build_binding(request, prepare=True)
         elif operation == "_binding":
             receipt = build_binding(request)
+        elif operation == "_verify":
+            receipt = verify_on_host(request)
+        elif operation == "_export":
+            receipt = export_fixture(request)
         elif operation == "_fixture":
             receipt = fixture_binding(request)
         elif operation == "_remaining":
