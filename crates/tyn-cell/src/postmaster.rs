@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 use sha2::{Digest as _, Sha256};
 use tyn_core::manifest::{Capture, SeedMismatch};
 
+use crate::seed::{CAPTURE_CATALOG, capture_catalog};
 use crate::zfs::{self, absent, output, unfinished};
 use crate::{Attempt, Branch, Cell, CellError, Manifest, Result, StartOptions, StartupTimings};
 
@@ -108,9 +109,6 @@ impl Cell for LocalCell {
             return Err(unfinished(
                 "the local cell already owns a clone or has started this attempt",
             ));
-        }
-        if seed.capture != Capture::Log {
-            return Err(mismatch("unsupported capture kind"));
         }
         let (branch, guid) = zfs::clone(seed, attempt)?;
         self.branch = Some(OwnedBranch {
@@ -552,7 +550,14 @@ impl Postmaster {
         }
     }
 
-    fn psql(&self, role: &str, name: &str, script: &str, variables: &[String]) -> Result<()> {
+    fn psql(
+        &self,
+        role: &str,
+        name: &str,
+        script: &str,
+        variables: &[String],
+        output: Option<&Path>,
+    ) -> Result<()> {
         if Instant::now() >= self.options.deadline {
             return Err(unfinished(
                 "the startup deadline expired before SQL verification",
@@ -569,6 +574,10 @@ impl Postmaster {
         write_new(&input, script.as_bytes())?;
         let input_file = File::open(&input).map_err(|e| io_error(&input, e))?;
         let log_file = new_file(&log)?;
+        let stdout = match output {
+            Some(path) => Stdio::from(new_file(path)?),
+            None => Stdio::null(),
+        };
         let psql = self.options.pg_bin.join("psql");
         let mut command = Command::new(&psql);
         command
@@ -592,7 +601,7 @@ impl Postmaster {
         }
         let mut child = command
             .stdin(input_file)
-            .stdout(Stdio::null())
+            .stdout(stdout)
             .stderr(log_file)
             .spawn()
             .map_err(|e| io_error(&psql, e))?;
@@ -639,21 +648,45 @@ impl Postmaster {
         let (controller, agent) = ROLES
             .split_once(AGENT_CONNECT)
             .ok_or_else(|| unfinished("the worker role script lacks the agent session boundary"))?;
-        let start_position = seed
-            .start_position
-            .as_deref()
-            .ok_or_else(|| mismatch("missing C0"))?;
+        let capture_kind = match &seed.capture {
+            Capture::Log => "log",
+            Capture::Off => "off",
+            Capture::Trigger { rows } => {
+                let path = self
+                    .options
+                    .config_file
+                    .with_extension("capture-catalog.json");
+                self.psql(
+                    "tyn_control",
+                    "capture-catalog",
+                    CAPTURE_CATALOG,
+                    &[],
+                    Some(&path),
+                )?;
+                let (_, observed) =
+                    capture_catalog(&fs::read_to_string(&path).map_err(|e| io_error(&path, e))?)
+                        .map_err(|_| mismatch("invalid protected capture catalog"))?;
+                if rows != &observed {
+                    return Err(mismatch(
+                        "protected capture catalog versions differ from the seed",
+                    ));
+                }
+                "trigger"
+            }
+        };
+        let start_position = seed.start_position.as_deref().unwrap_or("");
+        let empty_publication = hex(&Sha256::digest([]));
         let variables = [
             format!("system_identifier={}", seed.system_identifier),
             format!("start_position={start_position}"),
-            "capture_kind=log".into(),
+            format!("capture_kind={capture_kind}"),
             format!("catalog_digest={}", seed.catalog_digest),
             format!("role_digest={}", seed.role_digest),
             format!(
                 "publication_digest={}",
                 seed.publication_digest
                     .as_deref()
-                    .ok_or_else(|| mismatch("missing publication digest"))?
+                    .unwrap_or(&empty_publication)
             ),
         ];
         let verified = (|| {
@@ -663,10 +696,11 @@ impl Postmaster {
                 "seed-check",
                 &preflight(controller),
                 &variables,
+                None,
             )?;
             let first_session = first.elapsed();
             let write = Instant::now();
-            self.psql("tyn_agent", "control-write", agent, &[])?;
+            self.psql("tyn_agent", "control-write", agent, &[], None)?;
             Ok(StartupTimings {
                 launch_to_first_log,
                 first_log_to_ready,

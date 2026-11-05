@@ -1,5 +1,5 @@
-//! Builds a log seed: a stopped PostgreSQL data folder with the publication `tyn_all`, the slot
-//! `tyn_ev`, one read-only snapshot and the manifest `tyn-seed/1`. The manifest is written last,
+//! Builds a stopped PostgreSQL seed, one read-only snapshot and the manifest `tyn-seed/1`.
+//! The manifest is written last,
 //! so a build that stops anywhere leaves no manifest and nothing can use what it left.
 
 use std::fmt::Write as _;
@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use tyn_core::manifest::{
-    Capture, Extension, FORMAT, Identity, Manifest, RoleProfile, SLOT, Table,
+    Capture, CatalogRow, Extension, FORMAT, Identity, Manifest, RoleProfile, SLOT, Table,
 };
 
 /// Block size of the seed dataset. A clone keeps the block size of its seed.
@@ -19,7 +19,6 @@ pub const RECORD_SIZE: u64 = 16 * 1024;
 
 const SETTINGS: &str = "
 listen_addresses = ''
-wal_level = logical
 max_prepared_transactions = 0
 max_replication_slots = 2
 restart_after_crash = off
@@ -31,6 +30,82 @@ full_page_writes = on
 ";
 
 pub type Result<T> = std::result::Result<T, String>;
+
+pub const CAPTURE_CATALOG: &str = include_str!("../../../sql/controls/catalog.sql");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Log,
+    Off,
+    Key,
+    Append,
+    Summary,
+}
+
+impl Mode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Log => "log",
+            Self::Off => "off",
+            Self::Key => "key",
+            Self::Append => "append",
+            Self::Summary => "summary",
+        }
+    }
+}
+
+impl std::str::FromStr for Mode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "log" => Ok(Self::Log),
+            "off" => Ok(Self::Off),
+            "key" => Ok(Self::Key),
+            "append" => Ok(Self::Append),
+            "summary" => Ok(Self::Summary),
+            _ => Err("capture mode must be off, log, key, append or summary".into()),
+        }
+    }
+}
+
+pub(crate) fn capture_catalog(text: &str) -> Result<(Mode, Vec<CatalogRow>)> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|_| "invalid protected capture catalog")?;
+    let mode: Mode = value["installation"]["mode"]
+        .as_str()
+        .ok_or("missing protected capture mode")?
+        .parse()?;
+    let versions = value["catalog_versions"]
+        .as_array()
+        .filter(|rows| !rows.is_empty())
+        .ok_or("missing protected capture versions")?;
+    if matches!(mode, Mode::Log | Mode::Off) {
+        return Err("invalid trigger capture mode".into());
+    }
+    let rows = versions
+        .iter()
+        .map(|row| {
+            let kind = row["kind"].as_str().ok_or("missing capture object kind")?;
+            let oid = row["object_oid"]
+                .as_u64()
+                .ok_or("missing capture object OID")?;
+            let xmin = row["row_xmin"]
+                .as_str()
+                .and_then(|value| value.parse().ok())
+                .ok_or("missing capture row version")?;
+            let position = row["row_position"]
+                .as_str()
+                .ok_or("missing capture row position")?;
+            Ok(CatalogRow {
+                object: format!("{kind}:{oid}"),
+                xmin,
+                position: position.into(),
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok((mode, rows))
+}
 
 /// Where the seed lives. ZFS on a host, a plain folder in tests.
 pub trait Storage {
@@ -194,6 +269,10 @@ impl Drop for Scratch {
 
 impl Build {
     pub fn run(&self, storage: &dyn Storage) -> Result<Manifest> {
+        self.run_with_capture(storage, Mode::Log)
+    }
+
+    pub fn run_with_capture(&self, storage: &dyn Storage, mode: Mode) -> Result<Manifest> {
         // A published seed is never changed.
         if self.manifest.exists() {
             return Err(format!("{} already exists", self.manifest.display()));
@@ -218,7 +297,12 @@ impl Build {
                 ])
                 .args(["--auth=reject"]),
         )?;
-        append(&data.join("postgresql.conf"), SETTINGS)?;
+        let log_capture = mode == Mode::Log;
+        let wal_level = if log_capture { "logical" } else { "replica" };
+        append(
+            &data.join("postgresql.conf"),
+            &format!("{SETTINGS}\nwal_level = '{wal_level}'\n"),
+        )?;
         // Only tyn_control, only over the local socket, only as this system user.
         write(
             &data.join("pg_hba.conf"),
@@ -269,7 +353,10 @@ impl Build {
             return Err("the load left settings in postgresql.auto.conf".into());
         }
         let sql = |text: &str| self.sql(&scratch.0, text);
-        sql(include_str!("../../../sql/seed/setup.sql"))?;
+        sql(&format!(
+            "\\set capture_log {log_capture}\n{}",
+            include_str!("../../../sql/seed/setup.sql")
+        ))?;
         if self.fault == Some(Fault::UnfrozenPage) {
             sql("UPDATE public.orders SET status = status WHERE id = 1")?;
         }
@@ -296,13 +383,42 @@ impl Build {
             ));
         }
 
-        sql(&format!(
-            "SELECT pg_create_logical_replication_slot('{SLOT}', 'pgoutput')"
-        ))?;
-        let start = sql(&format!(
-            "SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name = '{SLOT}'"
-        ))?;
         let tables = tables(&sql(include_str!("../../../sql/seed/tables.sql"))?)?;
+        let (capture, start) = match mode {
+            Mode::Log => {
+                sql(&format!(
+                    "SELECT pg_create_logical_replication_slot('{SLOT}', 'pgoutput')"
+                ))?;
+                let start = sql(&format!(
+                    "SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name = '{SLOT}'"
+                ))?;
+                (Capture::Log, Some(start.trim().to_owned()))
+            }
+            Mode::Off => {
+                if sql("SELECT NOT EXISTS (SELECT FROM pg_replication_slots) AND NOT EXISTS (SELECT FROM pg_publication) AND to_regnamespace('tyn_capture') IS NULL")?
+                    .trim() != "t"
+                {
+                    return Err("capture-off seed contains capture objects".into());
+                }
+                (Capture::Off, None)
+            }
+            mode => {
+                let scratch_oid: u32 = sql("SELECT 'tyn_scratch'::regnamespace::oid")?
+                    .trim()
+                    .parse()
+                    .map_err(|_| "missing scratch namespace OID")?;
+                sql(&format!(
+                    "\\set capture_mode {}\n\\set scratch_schema_oid {scratch_oid}\n{}",
+                    mode.name(),
+                    include_str!("../../../sql/controls/install.sql")
+                ))?;
+                let (observed_mode, rows) = capture_catalog(&sql(CAPTURE_CATALOG)?)?;
+                if observed_mode != mode {
+                    return Err("installed capture mode differs".into());
+                }
+                (Capture::Trigger { rows }, None)
+            }
+        };
         let extensions =
             sql("SELECT extname || ' ' || extversion FROM pg_extension ORDER BY extname")?
                 .lines()
@@ -315,10 +431,14 @@ impl Build {
         let catalog_digest =
             digest(sql(include_str!("../../../sql/seed/catalog_state.sql"))?.as_bytes());
         let role_digest = digest(sql(include_str!("../../../sql/seed/role_state.sql"))?.as_bytes());
-        let publication_digest =
-            digest(sql(include_str!("../../../sql/seed/publication_state.sql"))?.as_bytes());
+        let publication_digest = match capture {
+            Capture::Log => Some(digest(
+                sql(include_str!("../../../sql/seed/publication_state.sql"))?.as_bytes(),
+            )),
+            _ => None,
+        };
         let pg_version = sql("SHOW server_version")?;
-        if self.fault == Some(Fault::StopAfterSlot) {
+        if log_capture && self.fault == Some(Fault::StopAfterSlot) {
             return Err("stopped after the slot was created (injected)".into());
         }
 
@@ -369,11 +489,11 @@ impl Build {
             extensions,
             head_parent: None,
             role_profiles: vec![RoleProfile::Standard],
-            capture: Capture::Log,
+            capture,
             system_identifier,
-            slot_name: Some(SLOT.into()),
-            start_position: Some(start.trim().into()),
-            publication_digest: Some(publication_digest),
+            slot_name: log_capture.then(|| SLOT.into()),
+            start_position: start,
+            publication_digest,
             catalog_digest,
             role_digest,
             config_digest: digest(&config),

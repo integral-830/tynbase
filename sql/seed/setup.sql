@@ -1,5 +1,9 @@
 -- Set in the seed, so every branch starts with it (S002 instructions 3 and 4, worker privileges).
 -- Runs as tyn_control in the loaded database. tyn_control is the bootstrap superuser.
+\if :{?capture_log}
+\else
+  \set capture_log true
+\endif
 CREATE ROLE tyn_owner NOLOGIN;
 -- LOGIN is granted per attempt, when a branch starts.
 CREATE ROLE tyn_agent NOLOGIN CONNECTION LIMIT 50;
@@ -7,7 +11,7 @@ CREATE SCHEMA tyn_scratch;
 GRANT USAGE, CREATE ON SCHEMA tyn_scratch TO tyn_agent;
 
 DO $$
-DECLARE t record; names text;
+DECLARE t record;
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_class WHERE relpersistence = 'u') THEN
     RAISE EXCEPTION 'unlogged relations are not supported: their changes are not in the log';
@@ -43,8 +47,18 @@ BEGIN
     EXECUTE format('GRANT USAGE ON SEQUENCE %s TO tyn_agent', t.rel);
   END LOOP;
 
-  -- An explicit list, never FOR ALL TABLES. A partitioned table is listed by its root, and
-  -- publish_via_partition_root stays false, or a TRUNCATE of one partition leaves no message.
+  FOR t IN SELECT datname FROM pg_database LOOP
+    EXECUTE format('REVOKE CONNECT ON DATABASE %I FROM PUBLIC', t.datname);
+  END LOOP;
+  EXECUTE format('GRANT CONNECT ON DATABASE %I TO tyn_agent', current_database());
+  EXECUTE format('REVOKE CREATE ON DATABASE %I FROM PUBLIC', current_database());
+END $$;
+
+\if :capture_log
+DO $$
+DECLARE names text;
+BEGIN
+  -- An explicit list, with partition roots in the publication.
   SELECT string_agg(c.oid::regclass::text, ', ' ORDER BY c.oid::regclass::text) INTO names
   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
   WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition
@@ -54,13 +68,8 @@ BEGIN
   END IF;
   EXECUTE 'CREATE PUBLICATION tyn_all FOR TABLE ' || names ||
           ' WITH (publish_generated_columns = stored, publish_via_partition_root = false)';
-
-  FOR t IN SELECT datname FROM pg_database LOOP
-    EXECUTE format('REVOKE CONNECT ON DATABASE %I FROM PUBLIC', t.datname);
-  END LOOP;
-  EXECUTE format('GRANT CONNECT ON DATABASE %I TO tyn_agent', current_database());
-  EXECUTE format('REVOKE CREATE ON DATABASE %I FROM PUBLIC', current_database());
 END $$;
+\endif
 
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION pg_logical_emit_message(boolean, text, text, boolean) FROM PUBLIC;

@@ -12,8 +12,7 @@ WITH startup AS (
     WHEN session_user <> 'tyn_control' OR current_user <> 'tyn_control'
       OR system_user IS NULL OR system_user NOT LIKE 'peer:%'
       THEN 'controller login must use peer authentication'
-    -- shortcut: S002 builds log seeds only, add protected-ledger verification when S004 builds trigger seeds.
-    WHEN :'capture_kind' <> 'log'
+    WHEN :'capture_kind' NOT IN ('log', 'off', 'trigger')
       THEN 'unsupported capture kind'
     WHEN NOT EXISTS (
       SELECT FROM pg_control_system()
@@ -22,13 +21,21 @@ WITH startup AS (
         + CASE WHEN system_identifier < 0 THEN 18446744073709551616 ELSE 0 END
         = :'system_identifier'::numeric
     ) THEN 'wrong system identifier'
-    WHEN NOT EXISTS (
+    WHEN :'capture_kind' = 'log' AND NOT EXISTS (
       SELECT FROM pg_replication_slots
       WHERE slot_name = 'tyn_ev' AND slot_type = 'logical' AND plugin = 'pgoutput'
         AND database = current_database() AND confirmed_flush_lsn = NULLIF(:'start_position', '')::pg_lsn
         AND NOT active AND NOT temporary AND invalidation_reason IS NULL
         AND wal_status IN ('reserved', 'extended')
     ) THEN 'worker does not have the inherited evidence slot at C0'
+    WHEN :'capture_kind' <> 'log' AND (
+      current_setting('wal_level') <> 'replica'
+      OR EXISTS (SELECT FROM pg_replication_slots)
+      OR EXISTS (SELECT FROM pg_publication)
+    ) THEN 'replica-mode worker has a slot, publication or unexpected WAL level'
+    WHEN (:'capture_kind' = 'off' AND to_regnamespace('tyn_capture') IS NOT NULL)
+      OR (:'capture_kind' = 'trigger' AND to_regnamespace('tyn_capture') IS NULL)
+      THEN 'worker capture schema differs from the seed mode'
     WHEN NOT EXISTS (
       SELECT FROM pg_authid AS agent
       WHERE rolname = 'tyn_agent' AND rolconnlimit = 50

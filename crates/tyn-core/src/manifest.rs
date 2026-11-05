@@ -74,6 +74,7 @@ pub enum RoleProfile {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Capture {
     Log,
+    Off,
     /// The row version of every trigger, its function and the ledger.
     Trigger {
         rows: Vec<CatalogRow>,
@@ -168,11 +169,11 @@ impl Manifest {
                 refuse(!start.is_some_and(nonzero_position), "no start position")?;
                 refuse(self.publication_digest.is_none(), "no publication digest")
             }
-            Capture::Trigger { .. } => refuse(
+            Capture::Off | Capture::Trigger { .. } => refuse(
                 self.slot_name.is_some()
                     || self.start_position.is_some()
                     || self.publication_digest.is_some(),
-                "a trigger seed has no slot or publication",
+                "a non-log seed has no slot or publication",
             ),
         }
     }
@@ -268,7 +269,11 @@ mod tests {
 
     #[test]
     fn round_trip() -> Result<(), SeedMismatch> {
-        for seed in [log_seed(), trigger_seed()] {
+        let off = Manifest {
+            capture: Capture::Off,
+            ..trigger_seed()
+        };
+        for seed in [log_seed(), trigger_seed(), off] {
             let bytes = seed.write()?;
             let read = Manifest::read(&bytes)?;
             assert_eq!(read.manifest_digest.len(), 64);
