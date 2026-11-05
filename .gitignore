@@ -2,3 +2,9 @@
 __pycache__/
 /bench/results/**/raw/
 /tests/results/**/raw/
+# Seed manifests made on the measured host. build_binding records and compares their digests.
+/seeds/s006-off.json
+/seeds/s006-log.json
+/seeds/s006-key.json
+/seeds/s006-append.json
+/seeds/s006-summary.json

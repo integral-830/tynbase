@@ -15,19 +15,23 @@ from s006_driver import (Pending, main, measured_bounds, p1_metrics, reference_r
 
 def report_evidence(root, context, attempt):
     mode = context["mode"]
-    capture = {"keys": [], "touched": [], "differences": []}
     if mode == "log":
-        capture.update(format="tyn-capture/1", attempt=attempt, script_status="completed", frames=[{}])
+        key = {"relation": 42, "key": "00"}
+        capture = {"format": "tyn-capture/1", "attempt": attempt, "script_status": "completed",
+                   "frames": [{"kind": "commit"}], "keys": [{**key, "first": ["0"], "last": ["1"]}]}
     else:
-        capture.update(format="tyn-rival-facts/1", mode=mode, capture_status="complete", relations=[{}])
+        key = {"relation": 42, "encoded": "00"}
+        capture = {"format": "tyn-rival-facts/1", "mode": mode, "capture_status": "complete",
+                   "relations": [{"oid": 42, "name": "orders"}], "keys": [{"key": key, "first": ["0"], "last": ["1"]}]}
+    capture.update(touched=[key], differences=[key])
     report = root / "report.json"
     report.write_text(json.dumps(capture))
     binding = {key: context[key] for key in ("run_id", "sha", "host_facts_sha256", "mode")}
     binding.update(attempt=attempt, report_sha256=sha(report))
     truth = root / "truth.json"
-    truth.write_text(json.dumps({**binding, "status": "complete", "observations": ["synthetic"]}))
+    truth.write_text(json.dumps({**binding, "status": "complete", "observations": [{"row": "synthetic"}]}))
     transcript = root / "transcript.json"
-    transcript.write_text(json.dumps({**binding, "status": "match", "checks": ["synthetic"],
+    transcript.write_text(json.dumps({**binding, "status": "match", "checks": [{"name": "synthetic", "status": "match"}],
                                       "truth_sha256": sha(truth)}))
     oracle = root / "oracle.json"
     oracle.write_text(json.dumps({**binding, "format": "tyn-s006-report-verification/1", "status": "match",
@@ -189,6 +193,28 @@ class Driver(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "final report fsync"):
                 seal_time({**observed, "report_fsynced_ns": 21}, root, "clock", 1)
 
+    def test_empty_captures_and_empty_verification_stay_pending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            context = {**self.common, "mode": "log"}
+            good = report_evidence(root, context, "b" * 32)
+            report = json.loads((root / "report.json").read_text())
+            for change in ({"frames": [{}]}, {"keys": []}, {"touched": [None]}):
+                (root / "report.json").write_text(json.dumps({**report, **change}))
+                with self.assertRaisesRegex(Pending, "complete captured facts"):
+                    verify_report({**good, "report_sha256": sha(root / "report.json")}, root, context)
+            for name, field, empty in (("truth", "observations", [None]), ("transcript", "checks", [None]),
+                                       ("transcript", "checks", [{"name": "x", "status": "mismatch"}])):
+                observed = report_evidence(root, context, "b" * 32)
+                path = root / f"{name}.json"
+                path.write_text(json.dumps({**json.loads(path.read_text()), field: empty}))
+                truth, transcript, oracle = (root / f"{n}.json" for n in ("truth", "transcript", "oracle"))
+                transcript.write_text(json.dumps({**json.loads(transcript.read_text()), "truth_sha256": sha(truth)}))
+                oracle.write_text(json.dumps({**json.loads(oracle.read_text()),
+                                              "artifacts": {"truth.json": sha(truth), "transcript.json": sha(transcript)}}))
+                with self.assertRaisesRegex(Pending, "do not verify"):
+                    verify_report({**observed, "oracle_sha256": sha(oracle)}, root, context)
+
     def test_seal_fixed_bounds_and_concurrency_stay_separate(self):
         rows = self.analysis_rows()
         self.assertEqual(seal_bounds(list(range(1, 101))), [90, 99])
@@ -270,10 +296,24 @@ class Driver(unittest.TestCase):
             recorded = {**leg, "run_id": context["reference_run_id"], "host": "H1",
                         "host_facts_sha256": context["host_facts_sha256"], "fixture": context["fixture"],
                         "build": build, "mode": "log", "metric": "batch_r2", "profile": "P32",
-                        "artifacts": {"raw.log": sha(data)}}
+                        "artifacts": {"raw.log": sha(data)}, "endpoint_witness": "raw.log"}
             path = root / "leg.json"
-            path.write_text(json.dumps(recorded))
-            context["artifacts"] = {"leg.json": sha(path), "raw.log": sha(data)}
+
+            def bind():
+                recorded["artifacts"]["raw.log"] = sha(data)
+                path.write_text(json.dumps(recorded))
+                context["artifacts"] = {"leg.json": sha(path), "raw.log": sha(data)}
+
+            committed = {"format": "tyn-s006-endpoint/1", "run_id": context["reference_run_id"],
+                         "state": "committed", "attempt": "test", "start_ns": 10, "end_ns": 20}
+            for witness in ("synthetic test observation", json.dumps({"status": "pending"}),
+                            json.dumps({**committed, "state": "pending"})):
+                data.write_text(witness)
+                bind()
+                with self.assertRaisesRegex(Pending, "endpoint witness"):
+                    reference_evidence([[leg]], context, root, "log", "batch_r2", "candidate", "P32")
+            data.write_text(json.dumps(committed))
+            bind()
             reference_evidence([[leg]], context, root, "log", "batch_r2", "candidate", "P32")
             with self.assertRaisesRegex(Pending, "does not identify"):
                 reference_evidence([[{**leg, "end_ns": 21}]], context, root, "log", "batch_r2", "candidate", "P32")

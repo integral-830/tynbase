@@ -8,11 +8,32 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from s006_backend import (DATABASE, Pending, attempt_after, cleanup, ledger_command, measured_cell,
+from s006_backend import (DATABASE, Pending, attempt_after, await_verification, cleanup, ledger_command, measured_cell,
                           pgbench_command, pgbench_samples, references, reserve, run_trial, owned_resources)
 
 
 class MeasuredBackend(unittest.TestCase):
+    def test_report_is_handed_to_the_verifier_and_absence_stays_pending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            report = root / "report.json"
+            report.write_text("{}")
+            binding = {"attempt": "a" * 32, "report_sha256": "b" * 64}
+            with patch.dict("os.environ", {"TYN_S006_ORACLE_DIR": tmp, "TYN_S006_ORACLE_WAIT_SECONDS": "0"}):
+                with self.assertRaisesRegex(Pending, "verification is missing"):
+                    await_verification(report, binding)
+                inbox = root / binding["attempt"]
+                self.assertEqual(json.loads((inbox / "request.json").read_text()), binding)
+                self.assertEqual((inbox / "report.json").read_text(), "{}")
+                self.assertFalse((inbox / "oracle.json").exists())
+                with self.assertRaises(FileExistsError):
+                    await_verification(report, binding)
+                other = {**binding, "attempt": "c" * 32}
+                with patch("s006_backend.time.sleep",
+                           side_effect=lambda _: (root / other["attempt"] / "oracle.json").write_text("{}")), \
+                        patch.dict("os.environ", {"TYN_S006_ORACLE_WAIT_SECONDS": "5"}):
+                    self.assertEqual(await_verification(report, other), root / other["attempt"])
+
     def test_pgbench_reads_only_the_steady_state_and_counts_missing_transactions(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "transactions.1"

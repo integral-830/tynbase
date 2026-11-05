@@ -32,6 +32,13 @@ evidence exists, analysis records the measured intervals and stays pending.
 
 Stages retain the raw backend responses. The adapter is site-specific
 and must support all five seed modes, workload shape, and safe recovery.
+
+Independent evidence must have content, or the leg stays pending. truth.json
+observations are non-empty objects. transcript.json checks are objects with a
+name and status (match or mismatch), and its status is mismatch if any check is.
+Each raw reference leg names, as endpoint_witness, one of its bound artifacts:
+JSON with format tyn-s006-endpoint/1, the reference run_id, attempt, start_ns,
+end_ns and state=committed.
 """
 
 import argparse
@@ -122,17 +129,26 @@ def seal_time(result, directory, clock, count):
     return end - start
 
 
+def records(value, *fields):
+    """True for a non-empty list of objects that each carry the named fields."""
+    return isinstance(value, list) and bool(value) and all(
+        isinstance(item, dict) and item and all(name in item for name in fields) for item in value)
+
+
 def verify_capture(report, attempt, mode):
     capture = json.loads(report.read_text())
     if mode == "log":
         complete = (capture.get("format") == "tyn-capture/1" and capture.get("attempt") == attempt
-                    and capture.get("script_status") == "completed" and isinstance(capture.get("frames"), list)
-                    and bool(capture["frames"]))
+                    and capture.get("script_status") == "completed" and records(capture.get("frames"), "kind")
+                    and any(frame["kind"] == "commit" for frame in capture["frames"]))
     else:
         complete = (mode in RIVALS and capture.get("format") == "tyn-rival-facts/1" and capture.get("mode") == mode
-                    and capture.get("capture_status") == "complete" and isinstance(capture.get("relations"), list)
-                    and bool(capture["relations"]))
-    if not complete or any(not isinstance(capture.get(name), list) for name in ("keys", "touched", "differences")):
+                    and capture.get("capture_status") == "complete" and records(capture.get("relations"), "oid", "name"))
+    # Every measured workload writes, so no keys means no evidence. Differences may be empty.
+    encoded = "key" if mode == "log" else "encoded"
+    if (not complete or not records(capture.get("keys"), "key", "first", "last")
+            or not records(capture.get("touched"), "relation", encoded)
+            or not isinstance(capture.get("differences"), list)):
         raise Pending("complete captured facts are required")
 
 
@@ -156,12 +172,15 @@ def verify_report(result, directory, request):
     artifacts(directory, manifest)
     truth = json.loads((directory / "truth.json").read_text())
     transcript = json.loads((directory / "transcript.json").read_text())
+    checks = transcript.get("checks")
     if (any(evidence.get(name) != value for evidence in (truth, transcript) for name, value in binding.items())
-            or truth.get("status") != "complete" or not isinstance(truth.get("observations"), list)
-            or not truth["observations"] or transcript.get("truth_sha256") != manifest["truth.json"]
-            or not isinstance(transcript.get("checks"), list) or not transcript["checks"]
+            or truth.get("status") != "complete" or not records(truth.get("observations"))
+            or transcript.get("truth_sha256") != manifest["truth.json"]
+            or not records(checks, "name", "status")
+            or any(not isinstance(check["name"], str) or not check["name"]
+                   or check["status"] not in ("match", "mismatch") for check in checks)
             or transcript.get("status") != verification.get("status")
-            or transcript["status"] not in ("match", "mismatch")):
+            or transcript.get("status") != ("mismatch" if any(c["status"] == "mismatch" for c in checks) else "match")):
         raise Pending("independent truth and transcript do not verify this report")
     return transcript["status"]
 
@@ -418,6 +437,17 @@ def reference_evidence(pairs, reference, directory, mode, metric, baseline, prof
             if not isinstance(evidence, dict) or not evidence or any(
                     artifact == name or manifest.get(artifact) != digest for artifact, digest in evidence.items()):
                 raise Pending("raw reference leg lacks bound observations")
+            witness = raw.get("endpoint_witness")
+            if witness not in evidence:
+                raise Pending("raw reference leg lacks a committed endpoint witness")
+            try:
+                endpoint = json.loads((directory / witness).read_text())
+            except ValueError:
+                endpoint = None
+            committed = {"format": "tyn-s006-endpoint/1", "run_id": reference["reference_run_id"],
+                         "state": "committed", **{key: leg[key] for key in ("attempt", "start_ns", "end_ns")}}
+            if not isinstance(endpoint, dict) or any(endpoint.get(key) != value for key, value in committed.items()):
+                raise Pending("the endpoint witness does not record this committed leg")
             if metric in ("p99_previous", "mean_previous", "cpu_previous"):
                 observed = p1_metrics({"offered_rate": raw["load"]["offered_rate"]}, raw["load"], raw.get("seal"))
                 field = {"p99_previous": "p99_ns", "mean_previous": "mean_ns",

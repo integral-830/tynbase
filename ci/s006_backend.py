@@ -6,7 +6,12 @@ seeds/s006-{off,log,key,append,summary}.json with ci/s006_fixture.py as the
 seed loader. Calibration builds the exact revision and verifies fixture identity. The SSH account must be the seed owner and support a
 user systemd scope. Workload connections use a private forwarded Unix socket.
 
-TYN_S006_ORACLE_DIR holds independently generated per-report receipts.
+TYN_S006_ORACLE_DIR is the handoff to an independent verifier. After a report
+is durable, this adapter puts report.json and then request.json (the binding) in
+<dir>/<attempt>/. The verifier answers in the same folder with truth.json,
+transcript.json and last, by atomic rename, oracle.json. The adapter waits up to
+TYN_S006_ORACLE_WAIT_SECONDS (default 300, outside the seal timer). No answer
+leaves the leg pending.
 TYN_S006_REFERENCES names the separately measured reference JSON. Evidence
 that has not been supplied leaves the affected result pending. Set
 TYN_S006_PREVIOUS_SHA / TYN_S006_PREVIOUS_BINARY_SHA256 and
@@ -416,6 +421,49 @@ def publish_log(request):
         os.close(fd)
 
 
+def publish_once(target, data):
+    """Publish complete bytes durably and never replace an earlier file."""
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+            os.link(temporary, target)
+        finally:
+            temporary.unlink()
+    descriptor = os.open(target.parent, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def await_verification(report, binding):
+    """Hand one durable report to the independent verifier and wait, bounded, for its receipt."""
+    source = os.environ.get("TYN_S006_ORACLE_DIR")
+    if not source:
+        raise Pending("independent per-report verification is missing")
+    wait = float(os.environ.get("TYN_S006_ORACLE_WAIT_SECONDS", "300"))
+    if not 0 <= wait <= 900:
+        raise ValueError("the verification wait must be between 0 and 900 seconds")
+    source = Path(source).resolve(strict=True) / binding["attempt"]
+    source.mkdir(mode=0o700, exist_ok=True)
+    if source.resolve() != source:
+        raise ValueError("the verification folder is a symbolic link")
+    publish_once(source / "report.json", report.read_bytes())
+    publish_once(source / "request.json", json.dumps(binding, allow_nan=False).encode())
+    oracle = source / "oracle.json"
+    until = time.monotonic() + wait
+    while not oracle.is_file():
+        if time.monotonic() >= until:
+            raise Pending("independent per-report verification is missing")
+        time.sleep(0.5)
+    if oracle.resolve() != oracle:
+        raise Pending("independent per-report verification is missing")
+    return source
+
+
 def read_report(cell, directory, context):
     path = directory / "report.json"
     command = cell.host.command("cat", "--", cell.socket.parent / "report.json")
@@ -425,14 +473,10 @@ def read_report(cell, directory, context):
         os.fsync(report.fileno())
     stamp = {"run_id": context["run_id"], "attempt": cell.identity, "report_sha256": sha(path)}
     verify_capture(path, cell.identity, context["mode"])
-    source = os.environ.get("TYN_S006_ORACLE_DIR")
-    if not source:
-        raise Pending("independent per-report verification is missing")
-    source = Path(source).resolve(strict=True) / cell.identity
-    oracle = source / "oracle.json"
-    if oracle.resolve() != oracle or not oracle.is_file():
-        raise Pending("independent per-report verification is missing")
-    evidence = oracle.read_bytes()
+    binding = {**stamp, "mode": context["mode"],
+               **{key: context[key] for key in ("sha", "host_facts_sha256")}}
+    source = await_verification(path, binding)
+    evidence = (source / "oracle.json").read_bytes()
     manifest = json.loads(evidence).get("artifacts")
     if not isinstance(manifest, dict) or set(manifest) != {"truth.json", "transcript.json"}:
         raise Pending("independent truth and verification transcript are required")
