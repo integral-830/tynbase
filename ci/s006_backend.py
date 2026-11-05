@@ -499,7 +499,7 @@ def read_report(cell, directory, context):
     return stamp
 
 
-def verify_report_on_host(cell, pg_bin, directory, context, stamp):
+def verify_report_on_host(cell, pg_bin, directory, context, stamp, clone_start):
     """Ask the independent verifier while the sealed clone is still up, outside all timers."""
     handoff = os.environ.get("TYN_S006_ORACLE_DIR")
     if not handoff or not Path(handoff).is_absolute():
@@ -513,7 +513,11 @@ def verify_report_on_host(cell, pg_bin, directory, context, stamp):
     request = {
         "port": cell.port, "pg_bin": str(pg_bin), "handoff_dir": handoff, "wait": wait, "scripts": scripts,
         "binding": {**stamp, "mode": mode, **{key: context[key] for key in ("sha", "host_facts_sha256")}},
-        "trial": {"workload": context["stage"], "pair": context.get("pair"),
+        "trial": {"case": None, "profile": context["stage"], "pair": context.get("pair"),
+                  "fixture_seed": context.get("fixture_seed", 20260926),
+                  "load_seed": load_seed(context, int(directory.name)),
+                  "rows": {table: export["rows"] for table, export in context["before_export"].items()},
+                  "policy": workload_policy(context), "clone_start": clone_start,
                   "seed": {key: seed[key] for key in ("seed_id", "manifest_digest")},
                   "before_export": context["before_export"]},
     }
@@ -544,12 +548,50 @@ def counted_update(table, assignment, predicate, count):
             f"SELECT 1 / (count(*) = {count})::integer FROM changed;\n")
 
 
+def load_seed(request, index):
+    return request.get("fixture_seed", 20260926) + 32 * request.get("pair", 0) + index
+
+
+def workload_policy(request):
+    """The keys and end state the public workload script declares. An input, never an observed result."""
+    stage = request["stage"]
+    step = "status becomes (coalesce(status, 0) + 1) % 4 once for each committed update of the row"
+
+    def rows(last):
+        # The scripts skip id 10, which the fixture does not hold.
+        return [[1, last]] if last < 10 else [[1, 9], [11, last]]
+
+    if stage in ("P1", "calibration"):
+        orders = {"allowed_ids": rows(101), "goal": step}
+    elif stage == "wide_rows":
+        orders = {"allowed_ids": rows(1000001), "goal": "pad becomes 2048 letters x; status is unchanged",
+                  "committed_updates": 1}
+    elif stage == "hot_key":
+        orders = {"allowed_ids": rows(1), "goal": step, "committed_updates": 100_000}
+    else:
+        count = request.get("touched_keys", 10_000)
+        orders = {"allowed_ids": rows(count + 1 if count >= 10 else count), "goal": step, "committed_updates": count}
+    policy = {"public.orders": orders}
+    if stage == "unrelated_writes":
+        policy["public.s006_unrelated"] = {"allowed_ids": [[1, 100]], "goal": step}
+    return policy
+
+
+def start_state(request):
+    """Read the clone's next transaction ID and write counters before its first workload write."""
+    work, _ = measured_cell(request["attempt"], request["port"], request["mode"])
+    query = ("SELECT json_build_object('next_xid', pg_snapshot_xmax(pg_current_snapshot())::text, 'tables', "
+             "(SELECT json_object_agg(format('%s.%s', schemaname, relname), json_build_object("
+             "'n_tup_ins', n_tup_ins, 'n_tup_upd', n_tup_upd, 'n_tup_del', n_tup_del)) FROM pg_stat_user_tables))")
+    return json.loads(controller_sql(work / "socket", request["port"], Path(request["pg_bin"]), query))
+
+
 def load(cellspec, request, index, directory, local, parallel):
     stage = request["stage"]
     script = directory / "work.sql"
     rate = None if stage == "calibration" else request["offered_rate"] / parallel
     pg_bin = load_bin(request)
-    seed = request.get("fixture_seed", 20260926) + 32 * request.get("pair", 0) + index
+    seed = load_seed(request, index)
     update_order = counted_update("orders", "status = (coalesce(status, 0) + 1) % 4", "id = :key + (:key >= 10)::integer", 1)
     if stage in ("P1", "calibration"):
         script.write_text("\\set key random(1, 100)\n" + update_order)
@@ -616,7 +658,7 @@ def run_trial(context, directory):
     if mode not in MODES or type(count) is not int or count not in (1, 8):
         raise ValueError("unknown production trial shape")
     host, pg_bin = remote(context)
-    cells, clones, sessions = [], [], []
+    cells, clones, sessions, starts = [], [], [], []
     with ExitStack() as stack:
         for index in range(count):
             output = directory / str(index)
@@ -633,6 +675,8 @@ def run_trial(context, directory):
                 ledger(scratch, pg_bin, mode, "fence")
             if mode in ("key", "append", "summary"):
                 ledger(cell, pg_bin, mode, "open")
+            starts.append(host_call(host, "_start_state", {"attempt": cell.identity, "port": cell.port,
+                                                          "mode": mode, "pg_bin": str(pg_bin)}))
             local = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="s006-", dir="/tmp")))
             stack.enter_context(tunnel(cell, local))
             cells.append(cell)
@@ -696,7 +740,7 @@ def run_trial(context, directory):
                 # Only after every seal, so no verifier runs while another trial is still timed.
                 reports = list(pool.map(
                     lambda index: verify_report_on_host(sessions[index][0], pg_bin, sessions[index][2], context,
-                                                        sealed[index][2]),
+                                                        sealed[index][2], starts[index]),
                     range(count)))
             sealed = [(at, cpu, report) for (at, cpu, _), report in zip(sealed, reports, strict=True)]
             if any(report is None for _, _, report in sealed):
@@ -769,7 +813,9 @@ def export_fixture(request):
                 env={"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C"})
             output.flush()
             os.fsync(output.fileno())
-        exports[table] = {"path": str(path), "sha256": sha(path)}
+        with path.open("rb") as written:
+            count = sum(1 for _ in written)
+        exports[table] = {"path": str(path), "sha256": sha(path), "rows": count}
     return exports
 
 
@@ -967,6 +1013,8 @@ def main(args):
             receipt = build_binding(request)
         elif operation == "_verify":
             receipt = verify_on_host(request)
+        elif operation == "_start_state":
+            receipt = start_state(request)
         elif operation == "_export":
             receipt = export_fixture(request)
         elif operation == "_fixture":

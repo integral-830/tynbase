@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from accept_s006 import sha
 from s006_driver import TRIAL_LIMIT_S, VERIFIER_WAIT_LIMIT_S, WORKLOAD_LIMIT_S
-from s006_backend import (DATABASE, Pending, attempt_after, verify_on_host, cleanup, ledger_command, measured_cell,
+from s006_backend import (DATABASE, Pending, attempt_after, verify_on_host, workload_policy, cleanup, ledger_command, measured_cell,
                           pgbench_command, pgbench_samples, references, reserve, run_trial, owned_resources)
 
 
@@ -24,7 +24,7 @@ class MeasuredBackend(unittest.TestCase):
             handoff = root / "handoff"
             handoff.mkdir()
             request = {"port": 49800, "pg_bin": "/pg", "handoff_dir": str(handoff), "wait": 0,
-                       "scripts": {"work.sql": "SELECT 1;"}, "trial": {"workload": "hot_key"},
+                       "scripts": {"work.sql": "SELECT 1;"}, "trial": {"profile": "hot_key"},
                        "binding": {"attempt": "a" * 32, "mode": "log", "report_sha256": sha(root / "report.json")}}
             statements = []
             with patch("s006_backend.measured_cell", return_value=(root, "tyn/workers/x")), \
@@ -32,7 +32,7 @@ class MeasuredBackend(unittest.TestCase):
                 self.assertEqual(verify_on_host(request)["status"], "pending")
                 inbox = handoff / ("a" * 32)
                 asked = json.loads((inbox / "request.json").read_text())
-                self.assertEqual((asked["workload"], asked["connection"]["user"]), ("hot_key", "tyn_verifier"))
+                self.assertEqual((asked["profile"], asked["connection"]["user"]), ("hot_key", "tyn_verifier"))
                 self.assertEqual(asked["connection"]["live_identity"], live)
                 self.assertEqual(asked["scripts"], [{"path": str(inbox / "work.sql"), "sha256": sha(inbox / "work.sql")}])
                 self.assertIn("GRANT pg_read_all_data", statements[0])
@@ -48,6 +48,16 @@ class MeasuredBackend(unittest.TestCase):
         self.assertGreater(TRIAL_LIMIT_S, WORKLOAD_LIMIT_S + VERIFIER_WAIT_LIMIT_S)
         session = (Path(__file__).resolve().parents[1] / "crates/tyn-cli/src/cell_session.rs").read_text()
         self.assertIn(f"const SESSION_LIMIT_S: u64 = {TRIAL_LIMIT_S};", session)
+
+    def test_each_workload_declares_the_keys_its_script_writes(self):
+        def keys(stage, **extra):
+            return workload_policy({"stage": stage, **extra})["public.orders"]["allowed_ids"]
+
+        self.assertEqual(keys("P1"), [[1, 9], [11, 101]])
+        self.assertEqual(keys("hot_key"), [[1, 1]])
+        self.assertEqual(keys("P1D-1", touched_keys=100), [[1, 9], [11, 101]])
+        self.assertEqual(sum(last - first + 1 for first, last in keys("wide_rows")), 1_000_000)
+        self.assertIn("public.s006_unrelated", workload_policy({"stage": "unrelated_writes"}))
 
     def test_pgbench_reads_only_the_steady_state_and_counts_missing_transactions(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -92,6 +102,7 @@ class MeasuredBackend(unittest.TestCase):
                       patch("s006_backend.ledger", side_effect=ledger),
                       patch("s006_backend.host_call", side_effect=lambda _, op, req: (
                           {"clock": "boot", "seal_ns": 10} if op == "_clock" else
+                          {"next_xid": "700", "tables": {}} if op == "_start_state" else
                           {"clock": "boot", "seal_ns": 100, "fsynced_ns": 200, "helper_cpu_ns": 50})),
                       patch("s006_backend.load", return_value={"latency_ns": [20, 20], "skipped": 0,
                                                              "cpu_ns": 700, "wal_bytes": 600,
