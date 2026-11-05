@@ -35,6 +35,8 @@ inserted and deleted again (K05, K11) leaves no row. For those, also drive a twi
 oracle installs fixtures/orders/audit.sql. The case counts only if the twin's audit names
 the written keys and both clones show the same rewritten rows and insert, update and
 delete counts.
+A twin needs its own server, not just another database: pg_rowbranch branches share one server,
+so its K11-witness runs on a separate instance, else G09 stays pending.
 
 prior_gates and undo need --references, a file the operator designates outside DIR:
 {"previous_sha": "...", "choice": "log"|"key", "receipts": {NAME: sha256}}. NAME's receipt
