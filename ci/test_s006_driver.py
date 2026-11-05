@@ -10,7 +10,29 @@ from unittest.mock import patch
 from accept import Stop
 from accept_s006 import MODES, schedule, sha, stage
 from s006_driver import (Pending, main, measured_bounds, p1_metrics, reference_ratio, seal_bounds,
-                        seal_time, verify_report)
+                        seal_time, verify_report, reference_evidence)
+
+
+def report_evidence(root, context, attempt):
+    mode = context["mode"]
+    capture = {"keys": [], "touched": [], "differences": []}
+    if mode == "log":
+        capture.update(format="tyn-capture/1", attempt=attempt, script_status="completed", frames=[{}])
+    else:
+        capture.update(format="tyn-rival-facts/1", mode=mode, capture_status="complete", relations=[{}])
+    report = root / "report.json"
+    report.write_text(json.dumps(capture))
+    binding = {key: context[key] for key in ("run_id", "sha", "host_facts_sha256", "mode")}
+    binding.update(attempt=attempt, report_sha256=sha(report))
+    truth = root / "truth.json"
+    truth.write_text(json.dumps({**binding, "status": "complete", "observations": ["synthetic"]}))
+    transcript = root / "transcript.json"
+    transcript.write_text(json.dumps({**binding, "status": "match", "checks": ["synthetic"],
+                                      "truth_sha256": sha(truth)}))
+    oracle = root / "oracle.json"
+    oracle.write_text(json.dumps({**binding, "format": "tyn-s006-report-verification/1", "status": "match",
+                                   "artifacts": {"truth.json": sha(truth), "transcript.json": sha(transcript)}}))
+    return {**binding, "oracle_sha256": sha(oracle)}
 
 
 class Backend:
@@ -35,13 +57,18 @@ class Backend:
                 load = {"outcome": "verified"}
                 if context["mode"] == "off":
                     return {**receipt, "prepared": prepared, "load": load}
-                report = Path(context["artifact_dir"]) / "report.json"
-                report.write_text("{}\n")
-                oracle = report.with_name("oracle.json")
-                oracle.write_text(json.dumps({**receipt, "status": "match", "report_sha256": sha(report)}))
-                seal = {**receipt, "outcome": "verified", "oracle_sha256": sha(oracle),
+                directory = Path(context["artifact_dir"])
+                (directory / "seal-batch.json").write_text(json.dumps({"clock": "boot-1", "seal_ns": 700}))
+                reports = []
+                for index, attempt in enumerate(prepared["clones"]):
+                    output = directory / str(index)
+                    output.mkdir()
+                    (output / "seal-clock.json").write_text(json.dumps({"clock": "boot-1", "seal_ns": 800,
+                                                                       "fsynced_ns": 1100}))
+                    reports.append(report_evidence(output, context, attempt))
+                seal = {**receipt, "outcome": "verified", "reports": reports,
                         "seal_clock": "boot-1", "report_clock": "boot-2" if self.bad_clock else "boot-1",
-                        "seal_request_ns": 700, "report_fsynced_ns": 1100, "report_sha256": sha(report)}
+                        "seal_request_ns": 700, "report_fsynced_ns": 1100}
                 return {**receipt, "prepared": prepared, "load": load, "seal": seal}
             case "cleanup":
                 return {**receipt, "absence_confirmed": self.cleanup}
@@ -146,18 +173,21 @@ class Driver(unittest.TestCase):
     def test_seal_requires_durable_report_bytes_and_one_clock(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            report = root / "report.json"
-            report.write_text("{}\n")
-            identity = {"run_id": "a" * 32, "attempt": "b" * 32, "report_sha256": sha(report)}
-            oracle = root / "oracle.json"
-            oracle.write_text(json.dumps({**identity, "status": "match"}))
-            observed = {**identity, "seal_request_ns": 10, "report_fsynced_ns": 20, "seal_clock": "clock",
-                        "report_clock": "clock", "oracle_sha256": sha(oracle)}
-            self.assertEqual(seal_time(observed, root, "clock"), 10)
-            verify_report(observed, root)
-            report.write_text("changed\n")
+            context = {**self.common, "mode": "log"}
+            (root / "0").mkdir()
+            (root / "seal-batch.json").write_text(json.dumps({"clock": "clock", "seal_ns": 10}))
+            (root / "0/seal-clock.json").write_text(json.dumps({"clock": "clock", "seal_ns": 12, "fsynced_ns": 20}))
+            observed = {**report_evidence(root / "0", context, "b" * 32),
+                        "seal_request_ns": 10, "report_fsynced_ns": 20, "seal_clock": "clock", "report_clock": "clock"}
+            self.assertEqual(seal_time(observed, root, "clock", 1), 10)
+            self.assertEqual(verify_report(observed, root / "0", context), "match")
+            (root / "0/report.json").write_text("{}")
+            with self.assertRaisesRegex(Pending, "complete captured facts"):
+                verify_report({**observed, "report_sha256": sha(root / "0/report.json")}, root / "0", context)
             with self.assertRaisesRegex(ValueError, "durable report evidence"):
-                verify_report(observed, root)
+                verify_report(observed, root / "0", context)
+            with self.assertRaisesRegex(ValueError, "final report fsync"):
+                seal_time({**observed, "report_fsynced_ns": 21}, root, "clock", 1)
 
     def test_seal_fixed_bounds_and_concurrency_stay_separate(self):
         rows = self.analysis_rows()
@@ -222,11 +252,28 @@ class Driver(unittest.TestCase):
                       patch("s006_driver.run_backend", side_effect=(lambda *_: reference) if ready else backend),
                       patch("s006_driver.stage_rows", return_value=self.analysis_rows()),
                       patch("s006_driver.bootstrap", side_effect=lambda rows, stat, **_: [stat(rows)] * 2)):
-                    if ready:
-                        saved = stage("driver", root, common, "analysis", spec, 10, {}, self.call)
-                        self.assertEqual(saved["bounds"]["methods"]["key"]["batch_r2"], [1.05, 1.05])
-                        self.assertIn("references.json", saved["artifacts"])
-                    else:
-                        with self.assertRaisesRegex(Stop, "evidence is pending"):
-                            stage("driver", root, common, "analysis", spec, 10, {}, self.call)
+                    with self.assertRaisesRegex(Stop, "evidence is pending"):
+                        stage("driver", root, common, "analysis", spec, 10, {}, self.call)
                 self.assertTrue((root / "analysis/measured-bounds.json").is_file())
+
+
+    def test_raw_reference_leg_must_match_bound_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build = {"sha": "a" * 40, "binary_sha256": "b" * 64}
+            context = {"reference_run_id": "c" * 32, "host": "H1", "host_facts_sha256": "d" * 64,
+                       "fixture": {"orders": "synthetic"}, "builds": {"candidate": build}}
+            data = root / "raw.log"
+            data.write_text("synthetic test observation")
+            leg = {"side": "candidate", "attempt": "test", "status": "match",
+                   "start_ns": 10, "end_ns": 20, "artifact": "leg.json"}
+            recorded = {**leg, "run_id": context["reference_run_id"], "host": "H1",
+                        "host_facts_sha256": context["host_facts_sha256"], "fixture": context["fixture"],
+                        "build": build, "mode": "log", "metric": "batch_r2", "profile": "P32",
+                        "artifacts": {"raw.log": sha(data)}}
+            path = root / "leg.json"
+            path.write_text(json.dumps(recorded))
+            context["artifacts"] = {"leg.json": sha(path), "raw.log": sha(data)}
+            reference_evidence([[leg]], context, root, "log", "batch_r2", "candidate", "P32")
+            with self.assertRaisesRegex(Pending, "does not identify"):
+                reference_evidence([[{**leg, "end_ns": 21}]], context, root, "log", "batch_r2", "candidate", "P32")

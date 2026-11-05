@@ -20,9 +20,10 @@ The seal record includes outcome, deadline_ns when censored,
 cpu_with_seal_ns for P1, and
 for a verified capture, seal_request_ns and report_fsynced_ns on the
 same measured clock, seal_clock and report_clock, and report_sha256.
-Copy the exact durable report to artifact_dir/report.json and a separate
-verification receipt to oracle.json (run_id, attempt, report_sha256 and
-status=match). Return oracle_sha256 to bind the receipt to the report.
+Copy each durable report under artifact_dir/<index>/report.json. Bind the independent
+truth.json and transcript.json in oracle.json; incomplete evidence stays pending.
+Return oracle_sha256 and report_sha256 per trial, plus the actual measured batch
+clock and every report fsync timestamp.
 cleanup: stop, reap and remove the owned attempt, or the entire run
 when attempt is absent. Return absence_confirmed=true only after checks.
 references: provide measured paired samples for previous-build and P32
@@ -37,6 +38,7 @@ import argparse
 import json
 import os
 import random
+import signal
 import re
 import statistics
 import subprocess
@@ -101,25 +103,67 @@ def p1_metrics(request, load, seal):
             "wal_bytes_per_row": integer(load["wal_bytes"], 0) / rows}
 
 
-def seal_time(result, directory, clock):
-    start = integer(result["seal_request_ns"], 0)
+def seal_time(result, directory, clock, count):
+    start = integer(result["seal_request_ns"], 1)
     end = integer(result["report_fsynced_ns"], start + 1)
     if not isinstance(clock, str) or not clock or result["seal_clock"] != clock or result["report_clock"] != clock:
         raise ValueError("seal clocks differ")
+    batch = json.loads((directory / "seal-batch.json").read_text())
+    if batch != {"clock": clock, "seal_ns": start}:
+        raise ValueError("seal request does not match the measured batch clock")
+    endpoints = []
+    for index in range(count):
+        stamp = json.loads((directory / str(index) / "seal-clock.json").read_text())
+        if stamp["clock"] != clock or not start <= stamp["seal_ns"] < stamp["fsynced_ns"]:
+            raise ValueError("report fsync does not match the measured batch clock")
+        endpoints.append(stamp["fsynced_ns"])
+    if end != max(endpoints):
+        raise ValueError("seal endpoint must be the final report fsync")
     return end - start
 
 
-def verify_report(result, directory):
+def verify_capture(report, attempt, mode):
+    capture = json.loads(report.read_text())
+    if mode == "log":
+        complete = (capture.get("format") == "tyn-capture/1" and capture.get("attempt") == attempt
+                    and capture.get("script_status") == "completed" and isinstance(capture.get("frames"), list)
+                    and bool(capture["frames"]))
+    else:
+        complete = (mode in RIVALS and capture.get("format") == "tyn-rival-facts/1" and capture.get("mode") == mode
+                    and capture.get("capture_status") == "complete" and isinstance(capture.get("relations"), list)
+                    and bool(capture["relations"]))
+    if not complete or any(not isinstance(capture.get(name), list) for name in ("keys", "touched", "differences")):
+        raise Pending("complete captured facts are required")
+
+
+def verify_report(result, directory, request):
     report = directory / "report.json"
     if report.is_symlink() or not report.is_file() or sha(report) != result["report_sha256"]:
         raise ValueError("durable report evidence does not match")
+    verify_capture(report, result["attempt"], request["mode"])
     oracle = directory / "oracle.json"
     if oracle.is_symlink() or not oracle.is_file() or sha(oracle) != result.get("oracle_sha256"):
         raise Pending("the captured report has no independent verification")
     verification = json.loads(oracle.read_text())
-    if (verification["status"] != "match"
-            or any(verification[name] != result[name] for name in ("run_id", "attempt", "report_sha256"))):
+    binding = {key: request[key] for key in ("run_id", "sha", "host_facts_sha256", "mode")}
+    binding.update(attempt=result["attempt"], report_sha256=result["report_sha256"])
+    if (verification.get("format") != "tyn-s006-report-verification/1"
+            or any(verification.get(name) != value for name, value in binding.items())):
         raise Pending("independent verification does not match this report")
+    manifest = verification.get("artifacts")
+    if not isinstance(manifest, dict) or set(manifest) != {"truth.json", "transcript.json"}:
+        raise Pending("independent truth and verification transcript are required")
+    artifacts(directory, manifest)
+    truth = json.loads((directory / "truth.json").read_text())
+    transcript = json.loads((directory / "transcript.json").read_text())
+    if (any(evidence.get(name) != value for evidence in (truth, transcript) for name, value in binding.items())
+            or truth.get("status") != "complete" or not isinstance(truth.get("observations"), list)
+            or not truth["observations"] or transcript.get("truth_sha256") != manifest["truth.json"]
+            or not isinstance(transcript.get("checks"), list) or not transcript["checks"]
+            or transcript.get("status") != verification.get("status")
+            or transcript["status"] not in ("match", "mismatch")):
+        raise Pending("independent truth and transcript do not verify this report")
+    return transcript["status"]
 
 
 def run_leg(backend, request, pair, mode, directory, seen):
@@ -145,22 +189,22 @@ def run_leg(backend, request, pair, mode, directory, seen):
             write(output / "seal.json", sealed)
             leg.update(outcome(sealed))
             if leg["outcome"] == "verified":
-                if "reports" in sealed:
-                    reports = sealed["reports"]
-                    if len(reports) != request["trials"]:
-                        raise Pending("a trial report is missing")
-                    for index, report in enumerate(reports):
-                        if (report["run_id"] != request["run_id"]
-                                or clones[index].rsplit("/", 1)[-1] != report["attempt"]):
-                            raise Pending("a durable report identifies another trial")
-                        verify_report(report, output / str(index))
-                else:
-                    verify_report(sealed, output)
+                reports = sealed["reports"]
+                if len(reports) != request["trials"]:
+                    raise Pending("a trial report is missing")
+                for index, report in enumerate(reports):
+                    if (report["run_id"] != request["run_id"]
+                            or clones[index].rsplit("/", 1)[-1] != report["attempt"]):
+                        raise Pending("a durable report identifies another trial")
+                    if verify_report(report, output / str(index), context) != "match":
+                        raise ValueError("a verified leg has an independent mismatch")
         if leg["outcome"] == "verified":
             if request["stage"] == "P1":
+                if sealed is not None:
+                    seal_time(sealed, output, prepared["clock"], request["trials"])
                 leg.update(p1_metrics(request, load, sealed))
             elif sealed is not None and "seal_end" in request:
-                leg["seal_ns"] = seal_time(sealed, output, prepared["clock"])
+                leg["seal_ns"] = seal_time(sealed, output, prepared["clock"], request["trials"])
     finally:
         cleaned = observe(backend, "cleanup", context)
         write(output / "cleanup.json", cleaned)
@@ -207,11 +251,29 @@ def workload(backend, request, directory):
 
 
 def run_backend(executable, operation, request):
-    done = subprocess.run([executable, operation], input=json.dumps(request), capture_output=True,
-                          text=True, timeout=110 if operation == "cleanup" else 1200)
-    if done.returncode != 0:
-        raise ValueError(f"the {operation} backend command exited {done.returncode}")
-    return json.loads(done.stdout)
+    timeout = 300 if operation == "cleanup" else 2400 if operation == "calibration" else 1200
+    process = subprocess.Popen([executable, operation], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True, start_new_session=True)
+
+    def interrupted(*_):
+        raise SystemExit("measured stage interrupted")
+
+    previous = signal.signal(signal.SIGTERM, interrupted)
+    try:
+        stdout, _ = process.communicate(json.dumps(request), timeout=timeout)
+    except BaseException:
+        # The backend owns its local SSH tunnels and load children. Do not let any survive a timeout.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+        raise
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    if process.returncode != 0:
+        raise ValueError(f"the {operation} backend command exited {process.returncode}")
+    return json.loads(stdout)
 
 
 def bootstrap(rows, estimate, corrected_looks=False):
@@ -333,36 +395,76 @@ def reference_ratio(pairs, count, tail=False):
     return load_ratio(rows)
 
 
-def reference_bounds(reference, request, rows, measured):
-    """Require same-run reference evidence with explicit P32 and prior build identities.
+def reference_evidence(pairs, reference, directory, mode, metric, baseline, profile):
+    """Bind each measured pair leg to its own sealed raw timing/metric record."""
+    manifest = reference["artifacts"]
+    seen = set()
+    for pair in pairs:
+        for leg in pair:
+            name = leg["artifact"]
+            if name in seen or name not in manifest:
+                raise Pending("a unique raw reference leg is required")
+            seen.add(name)
+            raw = json.loads((directory / name).read_text())
+            build = reference["builds"]["candidate" if leg["side"] == "candidate" else baseline]
+            expected = {"run_id": reference["reference_run_id"], "host": reference["host"],
+                        "host_facts_sha256": reference["host_facts_sha256"], "fixture": reference["fixture"],
+                        "build": build, "mode": "key" if baseline == "candidate" and leg["side"] == "baseline" else mode,
+                        "metric": metric, "profile": profile}
+            expected.update({key: leg[key] for key in ("side", "attempt", "status", "start_ns", "end_ns")})
+            if any(raw.get(key) != value for key, value in expected.items()):
+                raise Pending("raw reference leg does not identify this comparison")
+            evidence = raw.get("artifacts")
+            if not isinstance(evidence, dict) or not evidence or any(
+                    artifact == name or manifest.get(artifact) != digest for artifact, digest in evidence.items()):
+                raise Pending("raw reference leg lacks bound observations")
+            if metric in ("p99_previous", "mean_previous", "cpu_previous"):
+                observed = p1_metrics({"offered_rate": raw["load"]["offered_rate"]}, raw["load"], raw.get("seal"))
+                field = {"p99_previous": "p99_ns", "mean_previous": "mean_ns",
+                         "cpu_previous": "cpu_per_commit"}[metric]
+                if observed[field] != leg["value"]:
+                    raise Pending("reference value differs from raw measurement")
 
-    references.methods.{log,key} holds three 30-pair p99_previous,
-    mean_previous and cpu_previous arrays, seal_previous keyed by
-    concurrency "1"/"8", and three P32 pair arrays batch_r2,
-    batch_previous and batch_release. Each pair is an ordered pair of
-    candidate and baseline legs with attempt, start_ns, end_ns and status.
-    P1 legs also supply the metric's value in its natural units.
-    """
-    if (reference.get("complete") is not True or reference["batch_profile"] != "P32"
+
+def reference_bounds(reference, request, rows, measured, directory):
+    """Consume sealed same-host reference runs, including raw per-leg evidence."""
+    if (reference.get("complete") is not True or reference.get("batch_profile") != "P32"
             or any(reference[key] != request[key]
                    for key in ("sha", "host", "host_facts_sha256", "fixture_seed", "measured_versions"))
-            or any(not re.fullmatch(r"[0-9a-f]{40}", reference[key]) or reference[key] == request["sha"]
-                   for key in ("previous_sha", "release_sha"))):
+            or not re.fullmatch(r"[0-9a-f]{32}", reference.get("reference_run_id", ""))
+            or reference["reference_run_id"] == request["run_id"]):
         raise Pending("same-host prior-build and P32 reference pairs are required")
+    calibration = directory.parent / "calibration"
+    build = json.loads((calibration / "build.json").read_text())["release"]
+    if (reference.get("fixture") != json.loads((calibration / "fixture.json").read_text())
+            or reference.get("builds", {}).get("candidate") != {key: build[key] for key in ("sha", "binary_sha256")}):
+        raise Pending("reference candidate build or fixture differs from calibration")
+    for field in ("previous", "release"):
+        accepted = reference["builds"][field]
+        if (not re.fullmatch(r"[0-9a-f]{40}", accepted["sha"])
+                or not DIGEST.fullmatch(accepted["binary_sha256"]) or accepted["sha"] == request["sha"]):
+            raise Pending("reference build identity is missing")
+    raw = directory / "reference-raw"
+    artifacts(raw, reference["artifacts"])
     results = {}
     for mode in ("log", "key"):
         method = reference["methods"][mode]
-        results[mode] = {name: reference_ratio(method[name], 30)
-                         for name in ("p99_previous", "mean_previous", "cpu_previous")}
+        results[mode] = {}
+        for name in ("p99_previous", "mean_previous", "cpu_previous"):
+            reference_evidence(method[name], reference, raw, mode, name, "previous", "P1")
+            results[mode][name] = reference_ratio(method[name], 30)
         if "seal_p95_ns" in measured[mode]:
-            results[mode]["seal_previous"] = worst([
-                reference_ratio(method["seal_previous"][trials], len(rows[f"P1D-{trials}"]), tail=True)
-                for trials in ("1", "8")
-            ])
-        for name in ("batch_r2", "batch_previous", "batch_release"):
+            intervals = []
+            for trials in ("1", "8"):
+                pairs = method["seal_previous"][trials]
+                reference_evidence(pairs, reference, raw, mode, "seal_previous", "previous", f"P1D-{trials}")
+                intervals.append(reference_ratio(pairs, len(rows[f"P1D-{trials}"]), tail=True))
+            results[mode]["seal_previous"] = worst(intervals)
+        for name, baseline in (("batch_r2", "candidate"), ("batch_previous", "previous"), ("batch_release", "release")):
             count = len(method[name])
             if count not in (100, 200, 400):
                 raise Pending("P32 comparisons need at least 100 measured pairs")
+            reference_evidence(method[name], reference, raw, mode, name, baseline, "P32")
             results[mode][name] = reference_ratio(method[name], count, tail=True)
     return results
 
@@ -375,7 +477,7 @@ def analyze(backend, request, directory):
     write(directory / "measured-bounds.json", bounds)
     references = observe(backend, "references", {**request, "artifact_dir": str(directory)})
     write(directory / "references.json", references)
-    reference = reference_bounds(references, request, rows, bounds["methods"])
+    reference = reference_bounds(references, request, rows, bounds["methods"], directory)
     for mode, measured in bounds["methods"].items():
         measured.update(reference[mode])
     return {"bounds": bounds}

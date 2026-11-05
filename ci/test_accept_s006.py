@@ -156,6 +156,15 @@ class Runner(unittest.TestCase):
         self.assertEqual((result["status"], report["cleanup"]["status"]), ("unfinished", "recorded"))
         self.assertNotIn("P1", report)
 
+    def test_losing_case_with_censored_leg_cannot_pass(self):
+        def vary(sent, result, _directory):
+            if sent["stage"] == "wide_rows":
+                result["legs"][0].update(outcome="censored", deadline_ns=1000000000)
+        observed, report = self.measure(Driver(vary))
+        self.assertEqual(observed["status"], "inconclusive")
+        self.assertIsNone(observed["provisional_decision"])
+        self.assertEqual(report["cleanup"]["status"], "recorded")
+
     def test_failed_cleanup_withholds_the_decision(self):
         def vary(sent, result, _directory):
             if sent["stage"] == "cleanup":

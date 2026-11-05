@@ -2,14 +2,15 @@
 """S006 host adapter for TYN_S006_BACKEND.
 
 Both hosts need the pinned toolchain. On the measured host prepare
-seeds/s006-{off,log,key,append,summary}.json from the same fixture and build
-target/release/tynbase. The SSH account must be the seed owner and support a
+seeds/s006-{off,log,key,append,summary}.json with ci/s006_fixture.py as the
+seed loader. Calibration builds the exact revision and verifies fixture identity. The SSH account must be the seed owner and support a
 user systemd scope. Workload connections use a private forwarded Unix socket.
 
 TYN_S006_ORACLE_DIR holds independently generated per-report receipts.
 TYN_S006_REFERENCES names the separately measured reference JSON. Evidence
 that has not been supplied leaves the affected result pending. Set
-TYN_S006_PREVIOUS_SHA and TYN_S006_RELEASE_SHA to the accepted reference builds.
+TYN_S006_PREVIOUS_SHA / TYN_S006_PREVIOUS_BINARY_SHA256 and
+TYN_S006_RELEASE_SHA / TYN_S006_RELEASE_BINARY_SHA256 identify the accepted builds.
 """
 
 import hashlib
@@ -17,7 +18,9 @@ import json
 import os
 import platform
 import re
+import resource
 import select
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,15 +30,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
-from accept_s003 import CellRun, Remote, attempt_path, checked, recorded_dataset
-from accept_s006 import FORMAT, MODES, sha
+from accept_s002 import clean_head, release_build
+from accept_s003 import CellRun, Remote, attempt_path, checked, recorded_dataset, seed_path, seed_receipt
+from accept_s006 import FORMAT, MODES, PROFILE_SEED, artifacts, sha
+from s006_driver import Pending, verify_capture, verify_report
 
 DATABASE = "tyn_orders"
 ID = re.compile(r"[0-9a-f]{32}")
-
-
-class Pending(Exception):
-    pass
 
 
 def identity(value):
@@ -78,7 +79,7 @@ def attempt_after(leg, index):
 
 
 class Measurement(CellRun):
-    def __init__(self, host, pg_bin, mode, attempt, log):
+    def __init__(self, host, pg_bin, mode, attempt, log, binary):
         self.identity = identity(attempt)
         self.host = host
         self.log = log
@@ -87,7 +88,7 @@ class Measurement(CellRun):
         super().__init__(host.command(
             "systemd-run", "--user", "--scope", "--quiet", f"--unit={name}",
             "env", f"TYN_PG_BIN={pg_bin}", f"PGDATABASE={DATABASE}",
-            "target/release/tynbase", "cell", "session", "--seed", f"s006-{mode}",
+            binary, "cell", "session", "--seed", f"s006-{mode}",
             "--mode", mode, "--attempt", self.identity,
         ))
 
@@ -109,9 +110,11 @@ class Measurement(CellRun):
         socket = Path("/tmp") / f"tyn-cell-{self.identity}" / "socket"
         if (event["attempt"] != self.identity or event["dataset"] != f"tyn/workers/{self.identity}"
                 or event["mode"] != self.mode or Path(event["socket"]) != socket
-                or not isinstance(event["clock"], str)):
+                or not isinstance(event["clock"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", event["seed_manifest_digest"])):
             raise ValueError("cell returned another trial's resources")
         self.socket, self.port, self.clock = socket, event["port"], event["clock"]
+        self.provision = event
         return event["dataset"]
 
     def command_response(self, name, expected, timeout=240):
@@ -174,15 +177,15 @@ def pgbench_samples(paths, first_ns, last_ns, throttled):
             if len(fields) != (7 if throttled else 6):
                 raise ValueError("incomplete pgbench transaction log")
             at = int(fields[4]) * 1_000_000_000 + int(fields[5]) * 1000
-            if first_ns <= at < last_ns:
-                if fields[2] in ("skipped", "failed"):
-                    unavailable += 1
-                else:
-                    reported = int(fields[2])
-                    lag = int(fields[6]) if throttled else 0
-                    if lag < 0 or reported <= lag:
-                        raise ValueError("invalid pgbench latency and scheduling lag")
-                    values.append((reported - lag) * 1000)
+            if fields[2] in ("skipped", "failed"):
+                # These rows carry no end-to-end latency for recovering the planned arrival.
+                unavailable += 1
+                continue
+            latency_ns = int(fields[2]) * 1000
+            if latency_ns < 0 or (throttled and not 0 <= int(fields[6]) * 1000 <= latency_ns):
+                raise ValueError("invalid pgbench latency and scheduling lag")
+            if first_ns <= at - latency_ns < last_ns:
+                values.append(max(1, latency_ns))
     return values, unavailable
 
 
@@ -192,7 +195,7 @@ def word_time(seconds):
 
 def pgbench_command(pg_bin, socket, port, script, directory, clients, rate, stop, seed):
     command = [pg_bin / "pgbench", "-n", "-h", socket, "-p", str(port), "-U", "tyn_agent", "-f", script,
-               "-c", str(clients), "-j", str(clients), "--max-tries=1", "--random-seed", str(seed),
+               "-c", str(clients), "-j", str(clients), "--max-tries=1", "--exit-on-abort", "--random-seed", str(seed),
                "-l", f"--log-prefix={directory / 'transactions'}", *stop]
     if rate is not None:
         command.extend((f"--rate={rate}", "--latency-limit=1000"))
@@ -250,11 +253,11 @@ def run_pgbench(command, directory, cell, duration=None, warmup=0, checkpoint_at
             "wal_bytes": after["wal_bytes"] - before["wal_bytes"], "cpu_end_ns": after["cpu_ns"]}
 
 
-def controller_sql(socket, port, pg_bin, sql):
+def controller_sql(socket, port, pg_bin, sql, timeout=15):
     result = subprocess.run(
         [pg_bin / "psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-U", "tyn_control",
          "-h", socket, "-p", str(port), "-d", DATABASE, "-f", "-"],
-        input=sql, capture_output=True, text=True, timeout=15,
+        input=sql, capture_output=True, text=True, timeout=timeout,
         env={"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C"},
     )
     if result.returncode or result.stderr:
@@ -293,6 +296,8 @@ def measured_cell(attempt, port, mode):
 
 
 def ledger_command(request):
+    start = time.monotonic_ns()
+    cpu_start = helper_cpu_ns()
     attempt = identity(request["attempt"])
     port = request["port"]
     pg_bin = Path(request["pg_bin"])
@@ -328,7 +333,6 @@ def ledger_command(request):
     nonce = nonce_path.read_bytes()
     if len(nonce) != 32:
         raise ValueError("invalid private ledger boundary")
-    start = time.monotonic_ns()
     if action == "seal":
         fence(sql)
     sql(
@@ -367,17 +371,49 @@ def ledger_command(request):
     if not start < observed["report_fsynced_monotonic_ns"] or host_binding(dataset.split("/", 1)[0]) != (boot, guid):
         raise ValueError("measured host clock or pool changed at seal")
     return {"status": "sealed", "seal_ns": start, "fsynced_ns": observed["report_fsynced_monotonic_ns"],
-            "clock": boot}
+            "clock": boot, "helper_cpu_ns": helper_cpu_ns() - cpu_start}
+
+
+def helper_cpu_ns():
+    children = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return time.process_time_ns() + word_time(children.ru_utime + children.ru_stime)
+
+
+def host_call(host, operation, request):
+    command = host.command("target/pins/python/bin/python3", "-B", "ci/s006_backend.py", operation)
+    result = subprocess.run(command, input=json.dumps(request), capture_output=True, text=True, timeout=660 if operation == "_prepare" else 265)
+    if result.returncode:
+        raise ValueError(f"measured {operation} did not finish")
+    return json.loads(result.stdout)
 
 
 def ledger(cell, pg_bin, mode, action, **extra):
-    command = cell.host.command("target/pins/python/bin/python3", "-B", "ci/s006_backend.py", "_ledger")
-    request = {"attempt": cell.identity, "port": cell.port, "pg_bin": str(pg_bin),
-               "mode": mode, "action": action, **extra}
-    result = subprocess.run(command, input=json.dumps(request), capture_output=True, text=True, timeout=265)
-    if result.returncode:
-        raise ValueError(f"measured ledger {action} did not finish")
-    return json.loads(result.stdout)
+    return host_call(cell.host, "_ledger", {"attempt": cell.identity, "port": cell.port,
+                     "pg_bin": str(pg_bin), "mode": mode, "action": action, **extra})
+
+
+def measured_clock():
+    return {"clock": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+            "seal_ns": time.monotonic_ns()}
+
+
+def publish_log(request):
+    stamp = measured_clock()
+    cpu_start = helper_cpu_ns()
+    work, _ = measured_cell(request["attempt"], request["port"], "log")
+    capture = work / "capture.json"
+    if capture.is_symlink() or not capture.is_file():
+        raise ValueError("owned capture file is missing")
+    with (work / "report.json").open("xb") as output:
+        output.write(capture.read_bytes())
+        output.flush()
+        os.fsync(output.fileno())
+    fd = os.open(work, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+        return {**stamp, "fsynced_ns": time.monotonic_ns(), "helper_cpu_ns": helper_cpu_ns() - cpu_start}
+    finally:
+        os.close(fd)
 
 
 def read_report(cell, directory, context):
@@ -388,24 +424,36 @@ def read_report(cell, directory, context):
         report.flush()
         os.fsync(report.fileno())
     stamp = {"run_id": context["run_id"], "attempt": cell.identity, "report_sha256": sha(path)}
+    verify_capture(path, cell.identity, context["mode"])
     source = os.environ.get("TYN_S006_ORACLE_DIR")
-    oracle = Path(source or "/") / f"{cell.identity}.json"
-    if not source or not oracle.is_file() or oracle.is_symlink():
+    if not source:
+        raise Pending("independent per-report verification is missing")
+    source = Path(source).resolve(strict=True) / cell.identity
+    oracle = source / "oracle.json"
+    if oracle.resolve() != oracle or not oracle.is_file():
         raise Pending("independent per-report verification is missing")
     evidence = oracle.read_bytes()
-    observed = json.loads(evidence)
-    if any(observed[key] != value for key, value in stamp.items()):
-        raise Pending("independent verification identifies different report bytes")
-    if observed["status"] != "match":
-        if observed["status"] == "mismatch":
-            return None
-        raise Pending("independent verification is unresolved")
+    manifest = json.loads(evidence).get("artifacts")
+    if not isinstance(manifest, dict) or set(manifest) != {"truth.json", "transcript.json"}:
+        raise Pending("independent truth and verification transcript are required")
+    artifacts(source, manifest)
+    for name in manifest:
+        copy_raw(source / name, directory / name)
     verification = directory / "oracle.json"
     with verification.open("xb") as output:
         output.write(evidence)
         output.flush()
         os.fsync(output.fileno())
-    return {**stamp, "oracle_sha256": sha(verification)}
+    result = {**stamp, "oracle_sha256": sha(verification)}
+    return result if verify_report(result, directory, context) == "match" else None
+
+
+def copy_raw(path, target):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("rb") as source, target.open("xb") as output:
+        shutil.copyfileobj(source, output)
+        output.flush()
+        os.fsync(output.fileno())
 
 
 def counted_update(table, assignment, predicate, count):
@@ -419,7 +467,7 @@ def load(cellspec, request, index, directory, local, parallel):
     rate = None if stage == "calibration" else request["offered_rate"] / parallel
     pg_bin = load_bin(request)
     seed = request.get("fixture_seed", 20260926) + 32 * request.get("pair", 0) + index
-    update_order = counted_update("orders", "status = 1 - status", "id = :key", 1)
+    update_order = counted_update("orders", "status = (coalesce(status, 0) + 1) % 4", "id = :key + (:key >= 10)::integer", 1)
     if stage in ("P1", "calibration"):
         script.write_text("\\set key random(1, 100)\n" + update_order)
         duration = request.get("duration_seconds", 60)
@@ -429,10 +477,10 @@ def load(cellspec, request, index, directory, local, parallel):
                                   ["-T", str(duration + warmup)], seed)
         return run_pgbench(command, directory, cellspec, duration, warmup, request.get("checkpoint_at_share"))
     if stage == "wide_rows":
-        script.write_text(counted_update("orders", "pad = repeat('x', 2048)", "id BETWEEN 1 AND 1000000", 1000000))
+        script.write_text(counted_update("orders", "pad = repeat('x', 2048)", "id BETWEEN 1 AND 1000001", 1000000))
         transactions = 1
     elif stage == "hot_key":
-        script.write_text(counted_update("orders", "status = 1 - status", "id = 1", 1))
+        script.write_text(counted_update("orders", "status = (coalesce(status, 0) + 1) % 4", "id = 1", 1))
         transactions = 100_000
     else:
         script.write_text("\\set key :key + 1\n" + update_order)
@@ -448,7 +496,7 @@ def load(cellspec, request, index, directory, local, parallel):
     side.mkdir()
     side_script = side / "work.sql"
     side_script.write_text("\\set key random(1, 100)\n"
-                           + counted_update("s006_unrelated", "status = 1 - status", "id = :key", 1))
+                           + counted_update("s006_unrelated", "status = (coalesce(status, 0) + 1) % 4", "id = :key", 1))
     side_command = pgbench_command(pg_bin, local, cellspec.port, side_script, side, 1, float(unrelated_rate),
                                    ["-T", "900"], seed + 1)
     with (side / "pgbench.log").open("xb") as log:
@@ -470,9 +518,12 @@ def load(cellspec, request, index, directory, local, parallel):
 
 def start_cell(stack, context, host, pg_bin, mode, attempt, directory, label):
     reserve(context, attempt)
-    cell = stack.enter_context(Measurement(host, pg_bin, mode, attempt, directory / f"{label}.stderr"))
+    cell = stack.enter_context(Measurement(host, pg_bin, mode, attempt, directory / f"{label}.stderr",
+                                             context["build"]["binary"]))
     dataset = cell.verify_ready()
-    private_json(directory / f"{label}.json", {"dataset": dataset, "attempt": attempt, "clock": cell.clock})
+    if cell.provision["seed_manifest_digest"] != context["build"]["seeds"][mode]["manifest_digest"]:
+        raise ValueError("cell seed differs from the verified seed")
+    private_json(directory / f"{label}.json", cell.provision)
     return cell, dataset
 
 
@@ -490,10 +541,12 @@ def run_trial(context, directory):
             attempt = attempt_after(leg, index)
             cell, dataset = start_cell(stack, context, host, pg_bin, mode, attempt, output, "cell")
             scratch = None
+            scratch_start = None
             if mode == "key":
                 scratch, _ = start_cell(stack, context, host, pg_bin, mode, attempt_after(leg, f"seed-{index}"),
                                         output, "scratch")
                 cells.append(scratch)
+                scratch_start = scratch.command_response("stats", "stats")["cpu_ns"]
                 ledger(scratch, pg_bin, mode, "fence")
             if mode in ("key", "append", "summary"):
                 ledger(cell, pg_bin, mode, "open")
@@ -501,14 +554,14 @@ def run_trial(context, directory):
             stack.enter_context(tunnel(cell, local))
             cells.append(cell)
             clones.append(dataset)
-            sessions.append((cell, scratch, output, local))
+            sessions.append((cell, scratch, output, local, scratch_start))
 
         with ThreadPoolExecutor(max_workers=count) as pool:
             loads = list(pool.map(
                 lambda index: load(sessions[index][0], context, index, sessions[index][2], sessions[index][3], count),
                 range(count),
             ))
-        for (_, _, output, _), sample in zip(sessions, loads, strict=True):
+        for (_, _, output, _, _), sample in zip(sessions, loads, strict=True):
             private_json(output / "load.json", {key: value for key, value in sample.items() if key != "latency_ns"})
 
         latencies = [value for sample in loads for value in sample["latency_ns"]]
@@ -526,32 +579,44 @@ def run_trial(context, directory):
                         "load": {"outcome": "censored", "deadline_ns": word_time(900)}}
 
         def seal(index):
-            cell, scratch, output, _ = sessions[index]
+            cell, scratch, output, _, scratch_start = sessions[index]
             if mode == "log":
-                stamped = cell.command_response("seal", "sealed")
+                cell.command_response("seal", "sealed")
+                stamped = host_call(host, "_publish_log", {"attempt": cell.identity, "port": cell.port})
             else:
                 extra = {} if scratch is None else {"scratch": scratch.identity, "scratch_port": scratch.port}
                 stamped = ledger(cell, pg_bin, mode, "seal", **extra)
-            if stamped["clock"] != cell.clock or stamped["fsynced_ns"] <= stamped["seal_ns"]:
+            if (stamped["clock"] != cell.clock or stamped["clock"] != batch["clock"]
+                    or not batch["seal_ns"] <= stamped["seal_ns"] < stamped["fsynced_ns"]):
                 raise ValueError("incomplete or inconsistent measured seal timing")
             private_json(output / "seal-clock.json", stamped)
             final = cell.command_response("stats", "stats")["cpu_ns"]
             if final < loads[index]["cpu_end_ns"]:
                 raise ValueError("the trial CPU counter reset during seal")
-            cpu = loads[index]["cpu_ns"] + final - loads[index]["cpu_end_ns"]
-            return stamped["fsynced_ns"] - stamped["seal_ns"], cpu, read_report(cell, output, context)
+            scratch_cpu = 0
+            if scratch is not None:
+                scratch_cpu = scratch.command_response("stats", "stats")["cpu_ns"] - scratch_start
+            helper_cpu = stamped["helper_cpu_ns"]
+            if min(scratch_cpu, helper_cpu) < 0:
+                raise ValueError("seal CPU counter reset")
+            cpu = {"cell_ns": loads[index]["cpu_ns"] + final - loads[index]["cpu_end_ns"],
+                   "scratch_ns": scratch_cpu, "helper_ns": helper_cpu}
+            private_json(output / "seal-cpu.json", cpu)
+            return stamped["fsynced_ns"], sum(cpu.values()), read_report(cell, output, context)
 
         result = {"prepared": {"clones": clones, "clock": sessions[0][0].clock}, "load": observed}
         if mode != "off":
+            batch = host_call(host, "_clock", {})
+            private_json(directory / "seal-batch.json", batch)
             with ThreadPoolExecutor(max_workers=count) as pool:
                 sealed = list(pool.map(seal, range(count)))
             if any(report is None for _, _, report in sealed):
                 result["seal"] = {"outcome": "wrong"}
             else:
                 clock = sessions[0][0].clock
-                if any(cell.clock != clock for cell, _, _, _ in sessions):
+                if batch["clock"] != clock:
                     raise ValueError("the batch spans multiple measured clocks")
-                result["seal"] = {"outcome": "verified", "seal_request_ns": 0,
+                result["seal"] = {"outcome": "verified", "seal_request_ns": batch["seal_ns"],
                                   "report_fsynced_ns": max(value for value, _, _ in sealed),
                                   "seal_clock": clock, "report_clock": clock,
                                   "cpu_with_seal_ns": sum(cpu for _, cpu, _ in sealed),
@@ -561,7 +626,79 @@ def run_trial(context, directory):
         return result
 
 
+def build_binding(request, prepare=False):
+    run_id = identity(request["run_id"])
+    directory = Path("target") / "s006-builds" / run_id
+    binary = directory / "tynbase"
+    if prepare:
+        directory.mkdir(mode=0o700, parents=True)
+        built = release_build(directory, request["sha"])
+    else:
+        built = request["build"]["release"]
+    if clean_head() != request["sha"] or sha(binary) != built["binary_sha256"] or built["sha"] != request["sha"]:
+        raise ValueError("measured release binary or checkout changed")
+    seeds = {mode: seed_receipt(seed_path(f"s006-{mode}")) for mode in MODES}
+    return {"binary": str(binary), "release": built, "seeds": seeds}
+
+
+def fixture_binding(request):
+    work, _ = measured_cell(request["attempt"], request["port"], request["mode"])
+    if request["fixture_seed"] != PROFILE_SEED:
+        raise ValueError("the fixture seed differs from the pinned protocol")
+    query = f"""SELECT json_build_object('rows', count(*), 'pinned', bool_and(
+        id BETWEEN 1 AND 6160385 AND id <> 10
+        AND pad = encode(sha512(convert_to('{PROFILE_SEED}:' || id, 'UTF8')), 'hex')
+        AND status IS NOT DISTINCT FROM CASE WHEN id IN (7,8) THEN 0 WHEN id = 9 THEN NULL
+        ELSE get_byte(sha512(convert_to('{PROFILE_SEED}:' || id, 'UTF8')), 0) % 4 END),
+        'checksum',
+        encode(sha256(string_agg(sha256(convert_to(row_to_json(orders)::text, 'UTF8')), ''::bytea ORDER BY id)), 'hex'))
+        FROM public.orders;
+    SELECT json_build_object('rows', count(*), 'checksum',
+        encode(sha256(string_agg(sha256(convert_to(row_to_json(s006_unrelated)::text, 'UTF8')), ''::bytea ORDER BY id)), 'hex'))
+        FROM public.s006_unrelated;"""
+    raw = controller_sql(work / "socket", request["port"], Path(request["pg_bin"]), query, timeout=240)
+    orders, unrelated = map(json.loads, raw.splitlines())
+    if orders["rows"] != 6_160_384 or orders["pinned"] is not True or unrelated["rows"] != 100:
+        raise ValueError("required fixture rows are missing")
+    return {"orders": orders, "unrelated": unrelated}
+
+
+def prepare_build(request, directory):
+    host, pg_bin = remote(request)
+    build = host_call(host, "_prepare", request)
+    private_json(directory / "build.json", build)
+    fixtures = {}
+    for mode in MODES:
+        output = directory / f"fixture-{mode}"
+        output.mkdir(mode=0o700)
+        attempt = attempt_after(request["run_id"], f"fixture-{mode}")
+        context = {**request, "attempt": attempt, "artifact_dir": str(output), "build": build}
+        with ExitStack() as stack:
+            cell, _ = start_cell(stack, context, host, pg_bin, mode, attempt, output, "cell")
+            fixtures[mode] = host_call(host, "_fixture", {"attempt": cell.identity, "port": cell.port,
+                                                        "mode": mode, "pg_bin": str(pg_bin),
+                                                        "fixture_seed": request["fixture_seed"]})
+            private_json(output / "fixture.json", fixtures[mode])
+            cell.clean()
+    if any(value != fixtures["off"] for value in fixtures.values()):
+        raise ValueError("capture modes do not have the same live fixture")
+    private_json(directory / "fixture.json", fixtures["off"])
+    return build
+
+
+def verified_build(request, directory):
+    calibration = directory.parent.parent / "calibration"
+    build = json.loads((calibration / "build.json").read_text())
+    if not (calibration / "fixture.json").is_file():
+        raise Pending("common seed fixture has not been verified")
+    host, _ = remote(request)
+    if host_call(host, "_binding", {**request, "build": build}) != build:
+        raise ValueError("measured binary or seed changed since calibration")
+    return build
+
+
 def calibration(request, directory):
+    request = {**request, "build": prepare_build(request, directory)}
     observations = []
     for clients in (8, 16, 32):
         output = directory / str(clients)
@@ -578,7 +715,13 @@ def calibration(request, directory):
     return {"complete": True, "samples": observations, **cleaned}
 
 
-def absent(attempts):
+def owned_resources(attempt):
+    identity(attempt)
+    return {"dataset": f"tyn/workers/{attempt}", "scope": f"tyn-s006-{attempt}.scope",
+            "socket": f"/tmp/tyn-cell-{attempt}/socket"}
+
+
+def remaining_resources(attempts):
     names = {
         line.strip()
         for line in checked("sudo", "-n", "zfs", "list", "-H", "-r", "-o", "name", "tyn/workers").splitlines()
@@ -588,18 +731,17 @@ def absent(attempts):
         checked("systemctl", "--user", "list-units", "--type=scope", "--no-legend", "--plain").splitlines()
         if line.split()
     }
+    remaining = []
     for attempt in attempts:
-        identity(attempt)
-        if f"tyn/workers/{attempt}" in names or f"tyn-s006-{attempt}.scope" in scopes:
-            return False
-        path = Path("/tmp") / f"tyn-cell-{attempt}"
-        if path.is_symlink():
-            return False
-        if path.exists():
-            recorded_dataset(attempt_path(attempt), attempt)
-            if any((path / "socket").glob(".s.PGSQL.*")):
-                return False
-    return True
+        expected = owned_resources(attempt)
+        socket = Path(expected["socket"])
+        for kind, present in (("dataset", expected["dataset"] in names), ("scope", expected["scope"] in scopes),
+                              ("socket", socket.parent.is_symlink() or socket.is_symlink()
+                               or any(socket.glob(".s.PGSQL.*")))):
+            if present:
+                remaining.append({"attempt": attempt, "kind": kind, "resource": expected[kind],
+                                  "state": "present"})
+    return remaining
 
 
 def cleanup(request):
@@ -615,21 +757,53 @@ def cleanup(request):
     if not attempts:
         return {"absence_confirmed": True}
     host, _ = remote(request)
-    proc = subprocess.run(host.command("target/pins/python/bin/python3", "-B", "ci/s006_backend.py", "_absent"),
-                          capture_output=True, check=True, text=True, input=json.dumps(attempts), timeout=30)
-    return {"absence_confirmed": json.loads(proc.stdout) is True}
+    expected = {attempt: owned_resources(attempt) for attempt in attempts}
+    try:
+        remaining = host_call(host, "_remaining", attempts)
+        if not isinstance(remaining, list) or any(
+            row["state"] != "present" or expected[row["attempt"]][row["kind"]] != row["resource"]
+            for row in remaining
+        ):
+            raise ValueError("unexpected resources in the recovery probe")
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        remaining = [{"attempt": attempt, "kind": kind, "resource": path, "state": "unconfirmed"}
+                     for attempt, paths in expected.items() for kind, path in paths.items()]
+    result = {"absence_confirmed": not remaining, "remaining": remaining}
+    if remaining:
+        directory = Path(request["artifact_dir"])
+        private_json(directory / "recovery.json", {
+            **result, "run_id": request["run_id"], "leg": request.get("attempt"), "target": request.get("target", {}),
+            "action": "Verify ownership and reclaim the listed resources on the measured host.",
+        })
+    return result
 
 
-def references():
+def references(request, directory):
     name = os.environ.get("TYN_S006_REFERENCES")
     path = Path(name or "/")
     if not name or not path.is_file() or path.is_symlink():
         raise Pending("the prior-build and P32 batch comparisons are missing")
+    if f"{sha(path)}  {path.name}" not in path.with_name("SHA256SUMS").read_text().splitlines():
+        raise Pending("the reference index has not been sealed")
     evidence = json.loads(path.read_text())
-    for field, variable in (("previous_sha", "TYN_S006_PREVIOUS_SHA"), ("release_sha", "TYN_S006_RELEASE_SHA")):
-        accepted = os.environ.get(variable, "")
-        if not re.fullmatch(r"[0-9a-f]{40}", accepted) or evidence.get(field) != accepted:
+    for field, variable in (("previous", "TYN_S006_PREVIOUS"), ("release", "TYN_S006_RELEASE")):
+        accepted = {key: os.environ.get(f"{variable}_{suffix}", "")
+                    for key, suffix in (("sha", "SHA"), ("binary_sha256", "BINARY_SHA256"))}
+        if (not re.fullmatch(r"[0-9a-f]{40}", accepted["sha"])
+                or not re.fullmatch(r"[0-9a-f]{64}", accepted["binary_sha256"])
+                or evidence.get("builds", {}).get(field) != accepted):
             raise Pending("reference pairs do not identify the designated accepted builds")
+    manifest = evidence.get("artifacts")
+    if not manifest:
+        raise Pending("raw reference run evidence is missing")
+    artifacts(path.parent, manifest)
+    output = directory / "reference-raw"
+    output.mkdir(mode=0o700)
+    for name in manifest:
+        copy_raw(path.parent / name, output / name)
+    artifacts(output, manifest)
+    copy_raw(path, directory / "reference-index.json")
+    copy_raw(path.with_name("SHA256SUMS"), directory / "reference-SHA256SUMS")
     return evidence
 
 
@@ -647,11 +821,11 @@ def backend(operation, request):
             result = calibration(request, directory)
         elif operation == "trial":
             verify_load_version(request)
-            result = run_trial(request, directory)
+            result = run_trial({**request, "build": verified_build(request, directory)}, directory)
         elif operation == "cleanup":
             result = cleanup(request)
         elif operation == "references":
-            result = references()
+            result = references(request, directory)
         else:
             raise ValueError("unknown measured backend operation")
         return {**result, **envelope, "status": "recorded"}
@@ -668,8 +842,18 @@ def main(args):
         request = json.load(sys.stdin)
         if operation == "_ledger":
             receipt = ledger_command(request)
-        elif operation == "_absent":
-            receipt = absent(request)
+        elif operation == "_clock":
+            receipt = measured_clock()
+        elif operation == "_publish_log":
+            receipt = publish_log(request)
+        elif operation == "_prepare":
+            receipt = build_binding(request, prepare=True)
+        elif operation == "_binding":
+            receipt = build_binding(request)
+        elif operation == "_fixture":
+            receipt = fixture_binding(request)
+        elif operation == "_remaining":
+            receipt = remaining_resources(request)
         else:
             receipt = backend(operation, request)
         print(json.dumps(receipt, allow_nan=False))

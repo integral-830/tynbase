@@ -283,7 +283,7 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
         attempted = True
         pilot = stage(driver, directory, common, "calibration", {"mode": "off"}, timeout, report, run)
         rate = number(pilot["maximum_commits_per_second"], 1) * 0.70
-        unusable, ineligible = set(), set()
+        unusable, ineligible, losing_incomplete = set(), set(), set()
         seen = set()
         for name, spec in workload_stages(rate, seal_pairs):
             phase = stage(driver, directory, common, name,
@@ -293,6 +293,8 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
                     raise ValueError("trial reused across phases")
                 seen.add(leg["attempt"])
                 if name in LOSERS:
+                    if leg["outcome"] != "verified":
+                        losing_incomplete.add(name)
                     continue
                 mode = leg["mode"]
                 if leg["outcome"] != "verified":
@@ -306,6 +308,8 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
                         number(seal_ns, 0)
         if "off" in unusable:
             raise Stop("inconclusive", "the matched capture-off comparison is incomplete")
+        if losing_incomplete:
+            raise Stop("inconclusive", "losing-case evidence is incomplete: " + ", ".join(sorted(losing_incomplete)))
         analysis = stage(driver, directory, common, "analysis",
                          {"inputs": {name: item["receipt_sha256"] for name, item in report.items()},
                           "load_pairs": LOAD_PAIRS, "seal_pairs": seal_pairs,

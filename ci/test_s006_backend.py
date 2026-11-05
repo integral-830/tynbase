@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from s006_backend import (DATABASE, Pending, attempt_after, cleanup, ledger_command, measured_cell,
-                          pgbench_command, pgbench_samples, references, reserve, run_trial)
+                          pgbench_command, pgbench_samples, references, reserve, run_trial, owned_resources)
 
 
 class MeasuredBackend(unittest.TestCase):
@@ -21,7 +21,7 @@ class MeasuredBackend(unittest.TestCase):
                             "0 2 skipped 0 11 10 50000\n"
                             "0 3 failed 0 11 20 100\n"
                             "0 4 50 0 12 0 10\n")
-            self.assertEqual(pgbench_samples([path], 11_000_000_000, 12_000_000_000, True), ([700_000], 2))
+            self.assertEqual(pgbench_samples([path], 11_000_000_000, 12_000_000_000, True), ([50_000], 2))
             command = pgbench_command(Path("/pg"), Path(tmp), 5432, Path("/work.sql"), Path(tmp),
                                       8, 700, ["-T", "360"], 20260926)
             self.assertEqual(command[-3:], ["--rate=700", "--latency-limit=1000", DATABASE])
@@ -46,7 +46,7 @@ class MeasuredBackend(unittest.TestCase):
 
                 def ledger(cell, _pg_bin, mode, action, **extra):
                     calls.append((action, mode, cell.identity, extra))
-                    return {"clock": "boot", "seal_ns": 100, "fsynced_ns": 200}
+                    return {"clock": "boot", "seal_ns": 100, "fsynced_ns": 200, "helper_cpu_ns": 50}
 
                 context = {"run_id": "b" * 32, "attempt": leg, "mode": mode, "trials": 8,
                            "stage": "P1D-8", "touched_keys": 2, "offered_rate": 700}
@@ -54,6 +54,9 @@ class MeasuredBackend(unittest.TestCase):
                       patch("s006_backend.start_cell", side_effect=start),
                       patch("s006_backend.tunnel", side_effect=lambda *_: nullcontext()),
                       patch("s006_backend.ledger", side_effect=ledger),
+                      patch("s006_backend.host_call", side_effect=lambda _, op, req: (
+                          {"clock": "boot", "seal_ns": 10} if op == "_clock" else
+                          {"clock": "boot", "seal_ns": 100, "fsynced_ns": 200, "helper_cpu_ns": 50})),
                       patch("s006_backend.load", return_value={"latency_ns": [20, 20], "skipped": 0,
                                                              "cpu_ns": 700, "wal_bytes": 600,
                                                              "cpu_end_ns": 1500}),
@@ -66,7 +69,7 @@ class MeasuredBackend(unittest.TestCase):
                 if mode == "off":
                     self.assertNotIn("seal", result)
                 else:
-                    self.assertEqual((len(result["seal"]["reports"]), result["seal"]["report_fsynced_ns"]), (8, 100))
+                    self.assertEqual((len(result["seal"]["reports"]), result["seal"]["report_fsynced_ns"]), (8, 200))
                 if mode == "key":
                     self.assertEqual(sum(call[0] == "fence" for call in calls), 8)
 
@@ -110,10 +113,13 @@ class MeasuredBackend(unittest.TestCase):
             reserve(request, "1" * 32)
             reserve({**request, "attempt": "c" * 32}, "2" * 32)
             host = SimpleNamespace(command=lambda *args: args)
+            remaining = [{"attempt": "1" * 32, "kind": "scope",
+                          "resource": owned_resources("1" * 32)["scope"], "state": "present"}]
             with (patch("s006_backend.remote", return_value=(host, Path("/pg"))),
-                  patch("s006_backend.subprocess.run", return_value=SimpleNamespace(stdout="false")) as run):
-                self.assertEqual(cleanup(request), {"absence_confirmed": False})
-            self.assertEqual(json.loads(run.call_args.kwargs["input"]), ["1" * 32])
+                  patch("s006_backend.host_call", return_value=remaining) as run):
+                self.assertEqual(cleanup(request), {"absence_confirmed": False, "remaining": remaining})
+            self.assertEqual(run.call_args.args[-1], ["1" * 32])
+            self.assertEqual(json.loads((root / "recovery.json").read_text())["remaining"], remaining)
 
     def test_ledger_controller_requires_the_recorded_mode_and_port(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -132,12 +138,17 @@ class MeasuredBackend(unittest.TestCase):
     def test_reference_builds_must_match_the_operator_pin(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "reference.json"
-            observed = {"previous_sha": "a" * 40, "release_sha": "b" * 40}
+            observed = {"builds": {"previous": {"sha": "a" * 40, "binary_sha256": "d" * 64},
+                                   "release": {"sha": "b" * 40, "binary_sha256": "e" * 64}}}
             path.write_text(json.dumps(observed))
+            from accept_s006 import sha
+            path.with_name("SHA256SUMS").write_text(f"{sha(path)}  {path.name}\n")
             env = {"TYN_S006_REFERENCES": str(path), "TYN_S006_PREVIOUS_SHA": "c" * 40,
-                   "TYN_S006_RELEASE_SHA": "b" * 40}
+                   "TYN_S006_PREVIOUS_BINARY_SHA256": "d" * 64, "TYN_S006_RELEASE_SHA": "b" * 40,
+                   "TYN_S006_RELEASE_BINARY_SHA256": "e" * 64}
             with patch.dict("os.environ", env):
                 with self.assertRaisesRegex(Pending, "designated accepted builds"):
-                    references()
+                    references({}, Path(tmp))
             with patch.dict("os.environ", {**env, "TYN_S006_PREVIOUS_SHA": "a" * 40}):
-                self.assertEqual(references(), observed)
+                with self.assertRaisesRegex(Pending, "raw reference run evidence"):
+                    references({}, Path(tmp))
