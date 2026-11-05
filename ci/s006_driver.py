@@ -10,14 +10,13 @@ or status=pending when the necessary evidence is unavailable. Operations are:
 
 calibration: sweep capture off to saturation and return complete=true
 and samples of committed and elapsed_ns.
-prepare: provision fresh, authenticated clones for the scheduled mode.
-Return distinct clone identities in clones, one per requested trial,
-and the measured host clock ID in clock.
-load: run the requested load against those same clones. Return outcome
+trial: provision fresh, authenticated clones and run the load and seal
+before releasing the sessions. The prepared record includes distinct
+clone identities and the measured host clock ID. The load record includes outcome
 (verified, wrong or censored). P1 returns offered_rate, latency_ns (one
 per commit), committed_rows, cpu_ns and wal_bytes. A censored result
 supplies deadline_ns.
-seal: finish a capture leg. Return outcome, deadline_ns when censored,
+The seal record includes outcome, deadline_ns when censored,
 cpu_with_seal_ns for P1, and
 for a verified capture, seal_request_ns and report_fsynced_ns on the
 same measured clock, seal_clock and report_clock, and report_sha256.
@@ -130,24 +129,33 @@ def run_leg(backend, request, pair, mode, directory, seen):
     context = {**request, "pair": pair, "mode": mode, "attempt": attempt, "artifact_dir": str(output)}
     leg = {"pair": pair, "mode": mode, "attempt": attempt}
     try:
-        prepared = observe(backend, "prepare", context)
+        observed = observe(backend, "trial", context)
+        prepared, load = (observed[key] for key in ("prepared", "load"))
         write(output / "prepare.json", prepared)
         clones = prepared["clones"]
         if (len(clones) != request["trials"] or any(not isinstance(x, str) or not x for x in clones)
                 or len(set(clones)) != len(clones) or seen.intersection(clones)):
             raise ValueError("fresh trial clones were not confirmed")
         seen.update(clones)
-        context["clones"] = clones
-        load = observe(backend, "load", context)
         write(output / "load.json", load)
         leg.update(outcome(load))
         sealed = None
         if leg["outcome"] == "verified" and mode != "off":
-            sealed = observe(backend, "seal", context)
+            sealed = observed["seal"]
             write(output / "seal.json", sealed)
             leg.update(outcome(sealed))
             if leg["outcome"] == "verified":
-                verify_report(sealed, output)
+                if "reports" in sealed:
+                    reports = sealed["reports"]
+                    if len(reports) != request["trials"]:
+                        raise Pending("a trial report is missing")
+                    for index, report in enumerate(reports):
+                        if (report["run_id"] != request["run_id"]
+                                or clones[index].rsplit("/", 1)[-1] != report["attempt"]):
+                            raise Pending("a durable report identifies another trial")
+                        verify_report(report, output / str(index))
+                else:
+                    verify_report(sealed, output)
         if leg["outcome"] == "verified":
             if request["stage"] == "P1":
                 leg.update(p1_metrics(request, load, sealed))
@@ -179,6 +187,16 @@ def workload(backend, request, directory):
         raise ValueError("the trial schedule or isolation request differed from the profile")
     if request["stage"] == "P1":
         number(request["offered_rate"], 1)
+    elif "offered_rate" not in request:
+        pilot = directory.parent / "calibration"
+        source = pilot / "request.json"
+        receipt = json.loads((pilot / "receipt.json").read_text())
+        saved = json.loads(source.read_text())
+        if (receipt["status"] != "recorded" or receipt["request_sha256"] != sha(source)
+                or any(saved[key] != request[key] for key in ("run_id", "sha", "host"))):
+            raise Pending("the paired schedule needs the recorded calibration rate")
+        artifacts(pilot, receipt["artifacts"])
+        request = {**request, "offered_rate": 0.70 * number(receipt["maximum_commits_per_second"], 1)}
     if request["stage"] in ("P1D-1", "P1D-8") and (
             request["seal_start"], request["seal_end"], request["oracle_verification"]) != (
                 "seal_request", "durable_report_fsynced", "outside_timer"):

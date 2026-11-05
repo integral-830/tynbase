@@ -26,7 +26,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value as Json, json};
-use tyn_cell::evidence::{EvidenceCapture, LocalEvidence};
+use tyn_cell::evidence::{Evidence, EvidenceCapture, LocalEvidence, Opened};
 use tyn_cell::postmaster::LocalCell;
 use tyn_cell::{Attempt, Branch, Cell, CellError, Manifest, StartOptions, StartupTimings};
 use tyn_core::pgoutput::{DecodeLimits, Frame, Lsn, OldTuple, Value};
@@ -378,12 +378,20 @@ fn execute(
     ))
 }
 
-fn control(options: &StartOptions, sql: &str) -> Result<String, String> {
+pub(crate) fn control(options: &StartOptions, sql: &str) -> Result<String, String> {
+    control_timeout(options, sql, 5000)
+}
+
+pub(crate) fn control_timeout(
+    options: &StartOptions,
+    sql: &str,
+    timeout_ms: u32,
+) -> Result<String, String> {
     let output = Command::new(options.pg_bin.join("psql"))
         .env_clear()
         .env("LC_ALL", "C")
         .env("PGCONNECT_TIMEOUT", "5")
-        .env("PGOPTIONS", "-c statement_timeout=5000")
+        .env("PGOPTIONS", format!("-c statement_timeout={timeout_ms}"))
         .args(["-XqAtw", "-v", "ON_ERROR_STOP=1", "-h"])
         .arg(&options.socket_dir)
         .args([
@@ -483,10 +491,11 @@ fn frame(frame: &Frame) -> Json {
     }
 }
 
-struct CaptureMode {
-    timed: bool,
-    reduce: bool,
-    submitted: Instant,
+pub(crate) struct CaptureMode {
+    pub(crate) timed: bool,
+    pub(crate) reduce: bool,
+    /// When the work whose decoding is timed was submitted.
+    pub(crate) submitted: Instant,
 }
 
 fn capture_trial(
@@ -527,19 +536,38 @@ fn capture_trial(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    let evidence = read_capture(&mut capture, opened)?;
+    capture_report(evidence, branch, seed, options, verify, directory, &mode)
+}
+
+pub(crate) fn read_capture(
+    capture: &mut LocalEvidence,
+    opened: Opened,
+) -> Result<Evidence, String> {
     let sealed = capture
-        .seal(opened, deadline())
+        .seal(opened, Instant::now() + Duration::from_secs(90))
         .map_err(|_| "evidence SEAL incomplete")?;
-    let evidence = capture
+    capture
         .read(
             &sealed,
             DecodeLimits {
                 max_copy_bytes: EVIDENCE_LIMIT,
                 max_frames: 1_000_000,
             },
-            deadline(),
+            Instant::now() + Duration::from_secs(90),
         )
-        .map_err(|_| "evidence read incomplete")?;
+        .map_err(|_| "evidence read incomplete".into())
+}
+
+pub(crate) fn capture_report(
+    evidence: Evidence,
+    branch: &Branch,
+    seed: &Manifest,
+    options: &StartOptions,
+    verify: Option<&Path>,
+    directory: &Path,
+    mode: &CaptureMode,
+) -> Result<Json, String> {
     let submission_to_decoded_us = mode.submitted.elapsed().as_micros();
     // The hosted K fixtures use FULL images; missing seed images fail closed.
     let reduced = if mode.reduce {
@@ -703,7 +731,7 @@ fn keep_tails(dir: &Path, limit: u64) -> io::Result<()> {
     Ok(())
 }
 
-fn valid_database(name: &str) -> bool {
+pub(crate) fn valid_database(name: &str) -> bool {
     !name.trim().is_empty() && !name.contains('=') && !name.contains("://")
 }
 
@@ -853,11 +881,11 @@ fn random_bytes() -> io::Result<[u8; 16]> {
     Ok(bytes)
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn cell_error(phase: &str, error: CellError) -> String {
+pub(crate) fn cell_error(phase: &str, error: CellError) -> String {
     match error {
         CellError::SeedMismatch(error) => format!("{phase}: {error}"),
         CellError::ServerRestarted => format!("{phase}: server_restarted"),

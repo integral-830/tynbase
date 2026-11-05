@@ -1,6 +1,7 @@
 use std::process::ExitCode;
 
 mod cell;
+mod cell_session;
 mod seed;
 
 fn main() -> ExitCode {
@@ -10,11 +11,18 @@ fn main() -> ExitCode {
         ["seed", "build", rest @ ..] => seed::build(rest),
         ["cell", "run", rest @ ..] => cell::run(rest),
         ["cell", "capture", rest @ ..] => cell::capture(rest),
+        ["cell", "session", rest @ ..] => cell_session::session(rest),
         #[cfg(feature = "acceptance-drills")]
         ["cell", "drill", rest @ ..] => cell::drill(rest),
         _ => Err((
             2,
-            format!("{}\n{}\n{}", seed::USAGE, cell::USAGE, cell::CAPTURE_USAGE),
+            format!(
+                "{}\n{}\n{}\n{}",
+                seed::USAGE,
+                cell::USAGE,
+                cell::CAPTURE_USAGE,
+                cell_session::USAGE
+            ),
         )),
     };
     match done {

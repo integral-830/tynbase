@@ -29,19 +29,20 @@ class Backend:
                 return {**receipt, "complete": True, "absence_confirmed": True,
                         "samples": [{"committed": 11, "elapsed_ns": 10_000_000},
                                     {"committed": 18, "elapsed_ns": 20_000_000}]}
-            case "prepare":
-                return {**receipt, "clock": "boot-1", "clones": [f"{context['attempt']}-{index}"
-                                              for index in range(context["trials"])]}
-            case "load":
-                return {**receipt, "outcome": "verified"}
-            case "seal":
+            case "trial":
+                prepared = {"clock": "boot-1", "clones": [f"{context['attempt']}-{index}"
+                                                          for index in range(context["trials"])]}
+                load = {"outcome": "verified"}
+                if context["mode"] == "off":
+                    return {**receipt, "prepared": prepared, "load": load}
                 report = Path(context["artifact_dir"]) / "report.json"
                 report.write_text("{}\n")
                 oracle = report.with_name("oracle.json")
                 oracle.write_text(json.dumps({**receipt, "status": "match", "report_sha256": sha(report)}))
-                return {**receipt, "outcome": "verified", "oracle_sha256": sha(oracle),
+                seal = {**receipt, "outcome": "verified", "oracle_sha256": sha(oracle),
                         "seal_clock": "boot-1", "report_clock": "boot-2" if self.bad_clock else "boot-1",
                         "seal_request_ns": 700, "report_fsynced_ns": 1100, "report_sha256": sha(report)}
+                return {**receipt, "prepared": prepared, "load": load, "seal": seal}
             case "cleanup":
                 return {**receipt, "absence_confirmed": self.cleanup}
             case "references":
@@ -75,7 +76,7 @@ class Driver(unittest.TestCase):
             expected = [(index, mode) for index, order in enumerate(schedule(2), 1) for mode in order]
             self.assertEqual([(leg["pair"], leg["mode"]) for leg in observed["legs"]], expected)
             self.assertEqual({leg.get("seal_ns") for leg in observed["legs"]}, {None, 400})
-            prepared = [req for op, req in backend.requests if op == "prepare"]
+            prepared = [req for op, req in backend.requests if op == "trial"]
             self.assertEqual(len({request["attempt"] for request in prepared}), 10)
             self.assertTrue(all(request["trials"] == 8 and request["reuse_sessions"] for request in prepared))
             cleaned = [req.get("attempt") for op, req in backend.requests if op == "cleanup"]
@@ -91,7 +92,7 @@ class Driver(unittest.TestCase):
             with (patch.dict(os.environ, {"TYN_S006_BACKEND": str(executable)}),
                   patch("s006_driver.run_backend", side_effect=backend)):
                 with self.assertRaisesRegex(Stop, "evidence is unfinished"):
-                    stage("driver", root, self.common, "P1D-8", self.seal_spec, 10, {}, self.call)
+                    stage("driver", root, self.common, "P1D-8", {**self.seal_spec, "offered_rate": 770}, 10, {}, self.call)
                 op, context = backend.requests[-1]
                 self.assertEqual(op, "cleanup")
                 self.assertIn("attempt", context)

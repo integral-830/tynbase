@@ -1,0 +1,143 @@
+"""Pure tests for the production S006 adapter. No SSH or database is started."""
+
+import json
+import tempfile
+import unittest
+from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from s006_backend import (DATABASE, Pending, attempt_after, cleanup, ledger_command, measured_cell,
+                          pgbench_command, pgbench_samples, references, reserve, run_trial)
+
+
+class MeasuredBackend(unittest.TestCase):
+    def test_pgbench_reads_only_the_steady_state_and_counts_missing_transactions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "transactions.1"
+            path.write_text("0 0 600 0 10 0 200\n"
+                            "0 1 900 0 11 0 200\n"
+                            "0 2 skipped 0 11 10 50000\n"
+                            "0 3 failed 0 11 20 100\n"
+                            "0 4 50 0 12 0 10\n")
+            self.assertEqual(pgbench_samples([path], 11_000_000_000, 12_000_000_000, True), ([700_000], 2))
+            command = pgbench_command(Path("/pg"), Path(tmp), 5432, Path("/work.sql"), Path(tmp),
+                                      8, 700, ["-T", "360"], 20260926)
+            self.assertEqual(command[-3:], ["--rate=700", "--latency-limit=1000", DATABASE])
+            self.assertEqual(command[command.index("-T") + 1], "360")
+
+    def test_trial_uses_fresh_mode_specific_cells_and_seals_all_capture_trials(self):
+        leg = "a" * 32
+        for mode in ("off", "log", "key", "append", "summary"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                calls = []
+
+                def start(_stack, _context, _host, _pg_bin, mode, attempt, _directory, label):
+                    calls.append(("start", mode, label, attempt))
+                    def command(name, _expected):
+                        if name == "seal":
+                            calls.append(("seal", attempt))
+                            return {"clock": "boot", "seal_ns": 30, "fsynced_ns": 130}
+                        return {"cpu_ns": 2000}
+                    return SimpleNamespace(identity=attempt, clock="boot", port=50123, command_response=command,
+                                           clean=lambda: calls.append(("clean", attempt))), f"tyn/workers/{attempt}"
+
+                def ledger(cell, _pg_bin, mode, action, **extra):
+                    calls.append((action, mode, cell.identity, extra))
+                    return {"clock": "boot", "seal_ns": 100, "fsynced_ns": 200}
+
+                context = {"run_id": "b" * 32, "attempt": leg, "mode": mode, "trials": 8,
+                           "stage": "P1D-8", "touched_keys": 2, "offered_rate": 700}
+                with (patch("s006_backend.remote", return_value=(object(), Path("/pg"))),
+                      patch("s006_backend.start_cell", side_effect=start),
+                      patch("s006_backend.tunnel", side_effect=lambda *_: nullcontext()),
+                      patch("s006_backend.ledger", side_effect=ledger),
+                      patch("s006_backend.load", return_value={"latency_ns": [20, 20], "skipped": 0,
+                                                             "cpu_ns": 700, "wal_bytes": 600,
+                                                             "cpu_end_ns": 1500}),
+                      patch("s006_backend.read_report", side_effect=lambda cell, *_: {"attempt": cell.identity})):
+                    result = run_trial(context, root)
+                self.assertEqual(result["prepared"]["clones"],
+                                 [f"tyn/workers/{attempt_after(leg, i)}" for i in range(8)])
+                count = 16 if mode == "key" else 8
+                self.assertEqual(sum(call[0] == "clean" for call in calls), count)
+                if mode == "off":
+                    self.assertNotIn("seal", result)
+                else:
+                    self.assertEqual((len(result["seal"]["reports"]), result["seal"]["report_fsynced_ns"]), (8, 100))
+                if mode == "key":
+                    self.assertEqual(sum(call[0] == "fence" for call in calls), 8)
+
+    def test_ledger_seal_fences_writers_before_committing_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            commands = []
+
+            def controller(_socket, _port, _pg_bin, query):
+                commands.append(query)
+                if query.startswith("SELECT mode"):
+                    return "append"
+                if query.startswith("SELECT extract"):
+                    return "180.00"
+                if query.startswith("SELECT NOT"):
+                    return "t"
+                return ""
+
+            request = {"attempt": "a" * 32, "port": 49800, "mode": "append", "pg_bin": "/pg", "action": "open"}
+            reader = SimpleNamespace(returncode=0, stdout=json.dumps({"report_fsynced_monotonic_ns": 200}))
+            with (patch("s006_backend.measured_cell", return_value=(root, "tyn/workers/" + "a" * 32)),
+                  patch("s006_backend.host_binding", return_value=("host-boot", 81)),
+                  patch("s006_backend.controller_sql", side_effect=controller),
+                  patch("s006_backend.time.monotonic_ns", return_value=100),
+                  patch("s006_backend.subprocess.run", return_value=reader) as run):
+                self.assertEqual(ledger_command(request)["status"], "open")
+                observed = ledger_command({**request, "action": "seal"})
+            first = next(i for i, query in enumerate(commands) if "'OPEN'" in query)
+            last = next(i for i, query in enumerate(commands) if "'SEAL'" in query)
+            revoked = commands.index("ALTER ROLE tyn_agent NOLOGIN")
+            self.assertLess(first, revoked)
+            self.assertLess(revoked, last)
+            self.assertEqual((observed["seal_ns"], observed["fsynced_ns"]), (100, 200))
+            self.assertIn("bench/rivals/r2_append_ledger/read.py", run.call_args.args[0])
+
+    def test_cleanup_only_probes_the_registered_resources_for_the_leg(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "P1" / "attempt"
+            root.mkdir(parents=True)
+            request = {"run_id": "a" * 32, "attempt": "b" * 32, "artifact_dir": str(root)}
+            reserve(request, "1" * 32)
+            reserve({**request, "attempt": "c" * 32}, "2" * 32)
+            host = SimpleNamespace(command=lambda *args: args)
+            with (patch("s006_backend.remote", return_value=(host, Path("/pg"))),
+                  patch("s006_backend.subprocess.run", return_value=SimpleNamespace(stdout="false")) as run):
+                self.assertEqual(cleanup(request), {"absence_confirmed": False})
+            self.assertEqual(json.loads(run.call_args.kwargs["input"]), ["1" * 32])
+
+    def test_ledger_controller_requires_the_recorded_mode_and_port(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            attempt = "a" * 32
+            dataset = f"tyn/workers/{attempt}"
+            (root / "measurement.json").write_text(json.dumps(
+                {"attempt": attempt, "dataset": dataset, "mode": "append", "port": 49800}))
+            with (patch("s006_backend.attempt_path", return_value=root),
+                  patch("s006_backend.recorded_dataset", return_value=dataset)):
+                self.assertEqual(measured_cell(attempt, 49800, "append"), (root, dataset))
+                for port, mode in ((49801, "append"), (49800, "key")):
+                    with self.assertRaisesRegex(ValueError, "recorded measured cell"):
+                        measured_cell(attempt, port, mode)
+
+    def test_reference_builds_must_match_the_operator_pin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "reference.json"
+            observed = {"previous_sha": "a" * 40, "release_sha": "b" * 40}
+            path.write_text(json.dumps(observed))
+            env = {"TYN_S006_REFERENCES": str(path), "TYN_S006_PREVIOUS_SHA": "c" * 40,
+                   "TYN_S006_RELEASE_SHA": "b" * 40}
+            with patch.dict("os.environ", env):
+                with self.assertRaisesRegex(Pending, "designated accepted builds"):
+                    references()
+            with patch.dict("os.environ", {**env, "TYN_S006_PREVIOUS_SHA": "a" * 40}):
+                self.assertEqual(references(), observed)
