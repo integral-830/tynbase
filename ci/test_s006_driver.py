@@ -1,0 +1,231 @@
+"""Pure protocol and statistics tests for the measured backend driver."""
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from accept import Stop
+from accept_s006 import MODES, schedule, sha, stage
+from s006_driver import (Pending, main, measured_bounds, p1_metrics, reference_ratio, seal_bounds,
+                        seal_time, verify_report)
+
+
+class Backend:
+    def __init__(self, bad_clock=False, cleanup=True):
+        self.requests = []
+        self.bad_clock = bad_clock
+        self.cleanup = cleanup
+
+    def __call__(self, _executable, operation, context):
+        self.requests.append((operation, context.copy()))
+        receipt = {"run_id": context["run_id"], "status": "recorded"}
+        if "attempt" in context:
+            receipt["attempt"] = context["attempt"]
+        match operation:
+            case "calibration":
+                return {**receipt, "complete": True, "absence_confirmed": True,
+                        "samples": [{"committed": 11, "elapsed_ns": 10_000_000},
+                                    {"committed": 18, "elapsed_ns": 20_000_000}]}
+            case "prepare":
+                return {**receipt, "clock": "boot-1", "clones": [f"{context['attempt']}-{index}"
+                                              for index in range(context["trials"])]}
+            case "load":
+                return {**receipt, "outcome": "verified"}
+            case "seal":
+                report = Path(context["artifact_dir"]) / "report.json"
+                report.write_text("{}\n")
+                oracle = report.with_name("oracle.json")
+                oracle.write_text(json.dumps({**receipt, "status": "match", "report_sha256": sha(report)}))
+                return {**receipt, "outcome": "verified", "oracle_sha256": sha(oracle),
+                        "seal_clock": "boot-1", "report_clock": "boot-2" if self.bad_clock else "boot-1",
+                        "seal_request_ns": 700, "report_fsynced_ns": 1100, "report_sha256": sha(report)}
+            case "cleanup":
+                return {**receipt, "absence_confirmed": self.cleanup}
+            case "references":
+                return {**receipt, "status": "pending"}
+        raise AssertionError(operation)
+
+
+class Driver(unittest.TestCase):
+    common = {"run_id": "a" * 32, "sha": "b" * 40, "host": "H1-S", "host_facts_sha256": "0" * 64,
+              "target": {"measured_alias": "fake", "remote_root": "/repo", "pg_bin": "/pg"}}
+    seal_spec = {"trials": 8, "schedule": schedule(2), "fresh_clones": True, "reuse_sessions": True,
+                 "seal_start": "seal_request", "seal_end": "durable_report_fsynced",
+                 "oracle_verification": "outside_timer"}
+
+    def call(self, _driver, request, receipt, _timeout, _directory):
+        return main(["--request", str(request), "--receipt", str(receipt)])
+
+    def test_coordinator_calls_calibration_paired_seal_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            executable = root / "backend"
+            executable.touch(mode=0o700)
+            backend = Backend()
+            recorded = {}
+            with (patch.dict(os.environ, {"TYN_S006_BACKEND": str(executable)}),
+                  patch("s006_driver.run_backend", side_effect=backend)):
+                pilot = stage("driver", root, self.common, "calibration", {"mode": "off"}, 10, recorded, self.call)
+                observed = stage("driver", root, self.common, "P1D-8", self.seal_spec, 10, recorded, self.call)
+                stage("driver", root, self.common, "cleanup", {}, 10, recorded, self.call)
+            self.assertEqual(pilot["maximum_commits_per_second"], 1100)
+            expected = [(index, mode) for index, order in enumerate(schedule(2), 1) for mode in order]
+            self.assertEqual([(leg["pair"], leg["mode"]) for leg in observed["legs"]], expected)
+            self.assertEqual({leg.get("seal_ns") for leg in observed["legs"]}, {None, 400})
+            prepared = [req for op, req in backend.requests if op == "prepare"]
+            self.assertEqual(len({request["attempt"] for request in prepared}), 10)
+            self.assertTrue(all(request["trials"] == 8 and request["reuse_sessions"] for request in prepared))
+            cleaned = [req.get("attempt") for op, req in backend.requests if op == "cleanup"]
+            self.assertEqual(cleaned, [req["attempt"] for req in prepared] + [None])
+            self.assertTrue(all(record["status"] == "recorded" for record in recorded.values()))
+
+    def test_bad_seal_clock_still_cleans_the_attempt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            executable = root / "backend"
+            executable.touch(mode=0o700)
+            backend = Backend(bad_clock=True)
+            with (patch.dict(os.environ, {"TYN_S006_BACKEND": str(executable)}),
+                  patch("s006_driver.run_backend", side_effect=backend)):
+                with self.assertRaisesRegex(Stop, "evidence is unfinished"):
+                    stage("driver", root, self.common, "P1D-8", self.seal_spec, 10, {}, self.call)
+                op, context = backend.requests[-1]
+                self.assertEqual(op, "cleanup")
+                self.assertIn("attempt", context)
+                stage("driver", root, self.common, "cleanup", {}, 10, {}, self.call)
+
+    def test_without_backend_measurement_stays_pending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.dict(os.environ, {"TYN_S006_BACKEND": ""}):
+                with self.assertRaisesRegex(Stop, "evidence is pending"):
+                    stage("driver", root, self.common, "calibration", {"mode": "off"}, 10, {}, self.call)
+                cleaned = stage("driver", root, self.common, "cleanup", {}, 10, {}, self.call)
+            self.assertEqual(cleaned["cleanup"], "complete")
+            self.assertFalse((root / "driver-state.json").exists())
+
+    def test_unconfirmed_run_cleanup_stays_unfinished(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            executable = root / "backend"
+            executable.touch(mode=0o700)
+            with (patch.dict(os.environ, {"TYN_S006_BACKEND": str(executable)}),
+                  patch("s006_driver.run_backend", side_effect=Backend(cleanup=False))):
+                stage("driver", root, self.common, "calibration", {"mode": "off"}, 10, {}, self.call)
+                with self.assertRaisesRegex(Stop, "evidence is unfinished"):
+                    stage("driver", root, self.common, "cleanup", {}, 10, {}, self.call)
+
+    def test_cleanup_refuses_a_changed_measured_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            executable = root / "backend"
+            executable.touch(mode=0o700)
+            backend = Backend()
+            with (patch.dict(os.environ, {"TYN_S006_BACKEND": str(executable)}),
+                  patch("s006_driver.run_backend", side_effect=backend)):
+                stage("driver", root, self.common, "calibration", {"mode": "off"}, 10, {}, self.call)
+                changed = {**self.common, "target": {**self.common["target"], "measured_alias": "other"}}
+                with self.assertRaisesRegex(Stop, "evidence is unfinished"):
+                    stage("driver", root, changed, "cleanup", {}, 10, {}, self.call)
+            self.assertEqual([op for op, _ in backend.requests], ["calibration"])
+
+    def test_p1_derives_latency_and_cpu_from_measured_counts(self):
+        load = {"offered_rate": 770, "latency_ns": [30] * 99_000 + [300] * 1000,
+                "committed_rows": 200_000, "cpu_ns": 800_000, "wal_bytes": 400_000}
+        metrics = p1_metrics({"offered_rate": 770}, load, {"cpu_with_seal_ns": 1_200_000})
+        self.assertEqual((metrics["committed"], metrics["median_ns"], metrics["p99_ns"]), (100_000, 30, 30))
+        self.assertEqual((metrics["cpu_per_commit"], metrics["total_cpu_per_row"], metrics["wal_bytes_per_row"]),
+                         (8, 6, 2))
+        with self.assertRaisesRegex(ValueError, "offered rate"):
+            p1_metrics({"offered_rate": 700}, load, None)
+
+    def test_seal_requires_durable_report_bytes_and_one_clock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = root / "report.json"
+            report.write_text("{}\n")
+            identity = {"run_id": "a" * 32, "attempt": "b" * 32, "report_sha256": sha(report)}
+            oracle = root / "oracle.json"
+            oracle.write_text(json.dumps({**identity, "status": "match"}))
+            observed = {**identity, "seal_request_ns": 10, "report_fsynced_ns": 20, "seal_clock": "clock",
+                        "report_clock": "clock", "oracle_sha256": sha(oracle)}
+            self.assertEqual(seal_time(observed, root, "clock"), 10)
+            verify_report(observed, root)
+            report.write_text("changed\n")
+            with self.assertRaisesRegex(ValueError, "durable report evidence"):
+                verify_report(observed, root)
+
+    def test_seal_fixed_bounds_and_concurrency_stay_separate(self):
+        rows = self.analysis_rows()
+        self.assertEqual(seal_bounds(list(range(1, 101))), [90, 99])
+        bounds = measured_bounds(rows)
+        self.assertEqual(bounds["methods"]["log"]["seal_p95_ns"], [202, 202])
+        self.assertEqual(bounds["methods"]["key"]["mean_off"], [1.0, 1.0])
+        rows["P1D-8"][0]["append"]["outcome"] = "censored"
+        partial = measured_bounds(rows)
+        self.assertEqual(partial["effects"]["append"], {})
+        self.assertEqual(partial["methods"]["log"]["seal_p95_ns"], [202, 202])
+        rows["P1"][0]["off"]["outcome"] = "censored"
+        with self.assertRaisesRegex(Pending, "verified"):
+            measured_bounds(rows)
+
+    @staticmethod
+    def analysis_rows():
+        p1 = {mode: {"outcome": "verified", "mean_ns": 40, "p99_ns": 50, "median_ns": 30,
+                     "cpu_per_commit": 10, "total_cpu_per_row": 15} for mode in MODES}
+        legs1 = {mode: {"outcome": "verified", "seal_ns": index + 100} for index, mode in enumerate(MODES)}
+        legs8 = {mode: {**leg, "seal_ns": 2 * leg["seal_ns"]} for mode, leg in legs1.items()}
+        return {"P1": [p1] * 30, "P1D-1": [legs1] * 100, "P1D-8": [legs8] * 100}
+
+    @staticmethod
+    def reference_pairs(count):
+        order = ["candidate", "baseline"]
+        pairs = []
+        start = 0
+        for pair in range(count):
+            legs = []
+            for side in (order if pair % 2 == 0 else order[::-1]):
+                end = start + (105 if side == "candidate" else 100)
+                legs.append({"side": side, "attempt": f"{side}-{pair}", "start_ns": start,
+                             "end_ns": end, "status": "match", "value": 1})
+                start = end
+            pairs.append(legs)
+        return pairs
+
+    def test_reference_tail_uses_measured_endpoints(self):
+        pairs = self.reference_pairs(100)
+        self.assertEqual(reference_ratio(pairs, 100, tail=True), [1.05, 1.05])
+        pairs[0][0]["status"] = "censored"
+        with self.assertRaisesRegex(ValueError, "censored"):
+            reference_ratio(pairs, 100, tail=True)
+
+    def test_analysis_receipt_with_and_without_reference_pairs(self):
+        common = {**self.common, "fixture_seed": 20260926, "host_facts_sha256": "0" * 64, "measured_versions": {}}
+        spec = {"bootstrap_resamples": 10_000, "trial_concurrency": [1, 8]}
+        for ready in (False, True):
+            with self.subTest(ready=ready), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                executable = root / "backend"
+                executable.touch(mode=0o700)
+                method = dict.fromkeys(("p99_previous", "mean_previous", "cpu_previous"), self.reference_pairs(30))
+                method.update(dict.fromkeys(("batch_r2", "batch_previous", "batch_release"), self.reference_pairs(100)))
+                method["seal_previous"] = dict.fromkeys(("1", "8"), self.reference_pairs(100))
+                reference = {**common, "status": "recorded", "complete": True, "batch_profile": "P32",
+                             "release_sha": "c" * 40, "previous_sha": "d" * 40,
+                             "methods": dict.fromkeys(("log", "key"), method)}
+                backend = Backend()
+                with (patch.dict(os.environ, {"TYN_S006_BACKEND": str(executable)}),
+                      patch("s006_driver.run_backend", side_effect=(lambda *_: reference) if ready else backend),
+                      patch("s006_driver.stage_rows", return_value=self.analysis_rows()),
+                      patch("s006_driver.bootstrap", side_effect=lambda rows, stat, **_: [stat(rows)] * 2)):
+                    if ready:
+                        saved = stage("driver", root, common, "analysis", spec, 10, {}, self.call)
+                        self.assertEqual(saved["bounds"]["methods"]["key"]["batch_r2"], [1.05, 1.05])
+                        self.assertIn("references.json", saved["artifacts"])
+                    else:
+                        with self.assertRaisesRegex(Stop, "evidence is pending"):
+                            stage("driver", root, common, "analysis", spec, 10, {}, self.call)
+                self.assertTrue((root / "analysis/measured-bounds.json").is_file())
