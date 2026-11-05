@@ -68,10 +68,16 @@ class PairedTiming(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             code, path, directories, calls = self.starts(Path(tmp))
             self.assertEqual(code, 0)
-            self.assertEqual(calls[:4], [directories[side] for side in
-                                         ("baseline", "candidate", "candidate", "baseline")])
+            self.assertEqual(calls, [directories[side] for pair in paired_timing.orders(accept_s003.STARTS)
+                                     for side in pair])
             status, record = self.checked("BM-04.a", path, accept_s003.STARTS)
             self.assertEqual((status, record["relative_baseline"]["ratio"]), ("match", 1.0))
+
+    def test_order_is_fixed_random_and_reversed_within_each_couple(self):
+        chosen = paired_timing.orders(200)
+        self.assertEqual(chosen, paired_timing.orders(200))
+        self.assertTrue(all(second == first[::-1] for first, second in zip(chosen[::2], chosen[1::2])))
+        self.assertEqual({first[0] for first in chosen[::2]}, {"baseline", "candidate"})
 
     def test_a_partial_run_is_never_usable(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -102,7 +108,8 @@ class PairedTiming(unittest.TestCase):
                   patch.object(accept_s002, "cleanup", return_value="destroyed")):
                 code, path = self.run_producer(Path(tmp), "BM-12.b")
             self.assertEqual(code, 0)
-            self.assertEqual(used[:3], [BINARY, b"new build", b"new build"])
+            self.assertEqual(used, [BINARY if side == "baseline" else b"new build"
+                                    for pair in paired_timing.orders(accept_s002.BUILDS) for side in pair])
             self.assertEqual(self.checked("BM-12.b", path, accept_s002.BUILDS)[0], "match")
 
     def test_a_different_earlier_binary_stays_pending(self):

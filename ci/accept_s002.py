@@ -84,7 +84,7 @@ def release_build(directory, sha, seed_path=None, features=()):
     cargo = invoke(*tool, "cargo", "--version").strip()
     binary = directory / "tynbase"
     with tempfile.TemporaryDirectory(prefix="cargo-", dir=directory) as target:
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("RUSTC", "CARGO_BUILD_"))
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("RUSTC", "CARGO_BUILD_", "CARGO_PROFILE_"))
                and k not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")}
         process = subprocess.Popen([*tool, "cargo", "build", "--release", "--locked", "--offline",
                                    "--bin", "tynbase", *(["--features", ",".join(features)] if features else []), "--target-dir", target], cwd=ROOT, env=env,

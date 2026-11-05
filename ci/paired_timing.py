@@ -2,8 +2,8 @@
 """Record a tyn-paired-timing/1 receipt for BM-04.a or BM-12.b.
 
 Run one side-by-side pair after another, the designated earlier binary against
-the release build of this clean checkout, and reverse the order every second
-pair. The receipt is bench/results/<step>/paired-<run id>/paired.json with
+the release build of this clean checkout. A fixed seed picks which side starts
+each couple of pairs, and the second pair runs in the reverse order. The receipt is bench/results/<step>/paired-<run id>/paired.json with
 SHA256SUMS beside it. Pass it to `ci/run accept <step> --baseline`. This records
 timings only; ci/accept_baseline.py judges them.
 
@@ -19,6 +19,7 @@ BM-12.b runs on the measured host:
 import argparse
 import hashlib
 import json
+import random
 import re
 import signal
 import subprocess
@@ -30,14 +31,20 @@ from pathlib import Path
 import accept_s002
 import accept_s003
 from accept import EXIT, ROOT, SMALL, Stop, seal
-from accept_baseline import paired_durations
+from accept_baseline import RESAMPLE_SEED, paired_durations
 
 FAILURES = (OSError, RuntimeError, ValueError, KeyError, TypeError, IndexError,
             subprocess.SubprocessError, SystemExit, KeyboardInterrupt)
 
 
-def order(index):
-    return ("baseline", "candidate") if index % 2 == 0 else ("candidate", "baseline")
+def orders(count):
+    """A fixed random first side for each couple of pairs; the second pair of a couple reverses it."""
+    rng = random.Random(RESAMPLE_SEED)
+    result = []
+    while len(result) < count:
+        first = rng.sample(("baseline", "candidate"), 2)
+        result += [first, first[::-1]]
+    return result[:count]
 
 
 def starts(options, record, folder):
@@ -59,10 +66,10 @@ def starts(options, record, folder):
     record.update(versions=prepared["versions"], seed=prepared["seed"],
                   baseline={"sha": reference_sha, "binary_sha256": digest},
                   candidate={"sha": sha, "binary_sha256": built["binary_sha256"]})
-    for index in range(accept_s003.STARTS):
+    for sides in orders(accept_s003.STARTS):
         legs = []
         record["pairs"].append(legs)
-        for side in order(index):
+        for side in sides:
             observed, _ = accept_s003.run_once(remote, directories[side], directories[side] / "noop.sql", "bm04a")
             start = remote.attempts[-1]["submitted_ns"]
             legs.append({"side": side, "attempt": observed["attempt"], "status": "match",
@@ -92,10 +99,10 @@ def builds(options, record, folder):
         built = accept_s002.release_build(binaries["candidate"], sha)
         record.update(versions=versions, baseline={"sha": reference_sha, "binary_sha256": digest},
                       candidate={"sha": sha, "binary_sha256": built["binary_sha256"]})
-        for index in range(accept_s002.BUILDS):
+        for index, sides in enumerate(orders(accept_s002.BUILDS)):
             legs = []
             record["pairs"].append(legs)
-            for side in order(index):
+            for side in sides:
                 dataset = f"{accept_s002.PARENT}/bm12b-{record['run_id']}-{index}-{side}"
                 if dataset in accept_s002.datasets():
                     raise RuntimeError("seed dataset already exists")
