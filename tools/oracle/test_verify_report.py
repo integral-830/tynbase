@@ -96,7 +96,9 @@ class Verify(unittest.TestCase):
         wrong["keys"][0]["last"] = row(7, "2")
         extra = self.report()
         extra["touched"].append(self.key(6))
-        for report in (lost, wrong, extra):
+        marker = self.report()
+        marker["keys"][0]["last"] = ["7", "1", {"unchanged_large": True}]
+        for report in (lost, wrong, extra, marker):
             self.assertEqual(self.run_verify(report), "mismatch")
 
     def silent(self, *args, **changes):
@@ -110,9 +112,6 @@ class Verify(unittest.TestCase):
         for script in ("DELETE FROM orders WHERE id = 7;", "UPDATE orders SET id = 10 WHERE id = 8;",
                        "UPDATE orders SET (status, id) = (1, 10) WHERE id = 8;"):
             self.silent(script=script)
-        marker = self.report()
-        marker["keys"][0]["last"] = ["7", "1", {"unchanged_large": True}]
-        self.silent(marker)
         for attribute, value in (("busy", 1), ("counts", {"n_tup_ins": 1, "n_tup_del": 1}),
                                  ("identity", {**IDENTITY, "data_directory": None}),
                                  ("sealed", [("90", row(6, "3")), ("100", row(7, "1")), ("101", row(8))])):
@@ -122,6 +121,7 @@ class Verify(unittest.TestCase):
             setattr(self, attribute, old)
         self.before[1] = row(7, "3")
         self.silent()
+        self.silent(profile="wide_rows")
 
 
 if __name__ == "__main__":

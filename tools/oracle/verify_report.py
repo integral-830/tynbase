@@ -28,10 +28,7 @@ MODES = ("log", "key", "append", "summary")
 PROFILES = ("P1", "P1D-1", "P1D-8", "hot_key", "wide_rows", "unrelated_writes")
 TABLES = {"orders": ["id", "status", "pad"], "s006_unrelated": ["id", "status"]}
 USER = "tyn_verifier"
-# Assumed from the contract until it states them: the tables are in this schema, and every profile
-# but these fills orders.status by the rule of fixtures/orders/generate.py.
 SCHEMA = "public"
-OWN_STATUS_RULE = ("wide_rows",)
 
 
 class NoAnswer(Exception):
@@ -137,7 +134,7 @@ def observe_table(query, folder, request, name):
             continue
         was, now = fields(old), fields(row)
         require(was[0] == now[0], f"{name} lost or gained a key")
-        if name == "orders" and request["profile"] not in OWN_STATUS_RULE:
+        if name == "orders":
             require(was[1] == expected_status(request["fixture_seed"], int(was[0])),
                     "the before-export is not the fixture")
         require(any(first <= int(now[0]) <= last for first, last in request["policy"][name]["allowed_ids"]),
@@ -196,22 +193,9 @@ def judge(report, mode, found):
     checks = [(name, len(lists[name]) == len(keys) and set(lists[name]) == keys) for name, keys in wanted.items()]
     values = dict(images)
     checks.append(("keys", len(images) == len(found) and values.keys() == found.keys()))
-    unreadable, equal = False, True
-    for key, rows in found.items():
-        for said, seen in zip(values.get(key, ()), rows):
-            if said is None or len(said) != len(seen):
-                equal = False
-                continue
-            for a, b in zip(said, seen):
-                if isinstance(a, dict):
-                    unreadable = True
-                elif a != b:
-                    equal = False
-    checks.append(("values", equal))
-    result = [(name, "match" if good else "mismatch") for name, good in checks]
-    # A marker in place of a value cannot be compared. It never turns into a match.
-    require(not unreadable or any(status == "mismatch" for _, status in result), "a value is only a marker")
-    return result
+    # keys[] holds complete values: a marker in place of one is not the value.
+    checks.append(("values", all(list(values.get(key, ())) == list(rows) for key, rows in found.items())))
+    return [(name, "match" if good else "mismatch") for name, good in checks]
 
 
 def publish(folder, name, value):
