@@ -314,9 +314,10 @@ impl Server {
         let settings = setup(async {
             client
                 .query(
-                    "SELECT name, setting FROM pg_settings WHERE name IN ('autovacuum', 'fsync', \
-                     'full_page_writes', 'jit', 'max_wal_size', 'shared_buffers', \
-                     'synchronous_commit', 'wal_level') ORDER BY name",
+                    "SELECT name, setting FROM pg_settings WHERE name IN ('autovacuum', \
+                     'checkpoint_timeout', 'fsync', 'full_page_writes', 'huge_pages_status', 'jit', \
+                     'max_wal_size', 'shared_buffers', 'synchronous_commit', 'wal_compression', \
+                     'wal_init_zero', 'wal_level', 'wal_recycle') ORDER BY name",
                     &[],
                 )
                 .await?
