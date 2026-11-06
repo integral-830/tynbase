@@ -1,0 +1,35 @@
+{
+  "format": "tyn-ncase-policy/1",
+  "case": "N21",
+  "basis": "Inputs only, from the S006 card and the named cases in VALIDATION. It holds no expected result.",
+  "subcases": {
+    "cascade": {
+      "setup": "setup.sql",
+      "script": "cascade.sql",
+      "allowed": {
+        "n21.orders": [
+          "7"
+        ]
+      },
+      "goal": {
+        "n21.orders": {
+          "7": "absent"
+        }
+      }
+    },
+    "double_set_null": {
+      "setup": "setup.sql",
+      "script": "double-set-null.sql",
+      "allowed": {
+        "n21.customers": [
+          "9"
+        ]
+      },
+      "goal": {
+        "n21.customers": {
+          "9": "absent"
+        }
+      }
+    }
+  }
+}

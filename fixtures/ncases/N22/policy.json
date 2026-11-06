@@ -1,0 +1,26 @@
+{
+  "format": "tyn-ncase-policy/1",
+  "case": "N22",
+  "basis": "Inputs only, from the S006 card and the named cases in VALIDATION. It holds no expected result.",
+  "subcases": {
+    "main": {
+      "setup": null,
+      "script": null,
+      "allowed": {
+        "public.orders": [
+          "7"
+        ]
+      },
+      "goal": {
+        "public.orders": {
+          "7": {
+            "status": [
+              "int4:0",
+              "int4:1"
+            ]
+          }
+        }
+      }
+    }
+  }
+}
