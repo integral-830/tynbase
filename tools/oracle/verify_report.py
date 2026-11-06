@@ -28,6 +28,10 @@ MODES = ("log", "key", "append", "summary")
 PROFILES = ("P1", "P1D-1", "P1D-8", "hot_key", "wide_rows", "unrelated_writes")
 TABLES = {"orders": ["id", "status", "pad"], "s006_unrelated": ["id", "status"]}
 USER = "tyn_verifier"
+# Assumed from the contract until it states them: the tables are in this schema, and every profile
+# but these fills orders.status by the rule of fixtures/orders/generate.py.
+SCHEMA = "public"
+OWN_STATUS_RULE = ("wide_rows",)
 
 
 class NoAnswer(Exception):
@@ -111,7 +115,7 @@ def observe_table(query, folder, request, name):
     columns = TABLES[name]
     shape = one(query, "SELECT json_build_object('oid', c.oid::int8, 'columns', (SELECT json_agg(json_build_array("
                        "a.attname, a.atttypid::int8) ORDER BY a.attnum) FROM pg_attribute a WHERE a.attrelid = c.oid "
-                       f"AND a.attnum > 0 AND NOT a.attisdropped)) FROM pg_class c WHERE c.oid = 'public.{name}'::regclass;")
+                       f"AND a.attnum > 0 AND NOT a.attisdropped)) FROM pg_class c WHERE c.oid = '{SCHEMA}.{name}'::regclass;")
     require([column for column, _ in shape["columns"]] == columns, f"{name} has other columns")
     export = request["before_export"][name]
     path = pathlib.Path(export["path"])
@@ -121,7 +125,7 @@ def observe_table(query, folder, request, name):
             f"the before-export of {name} is not whole")
     boundary = int(request["clone_start"]["next_xid"]) % 2**32
     rewritten, count = {}, 0
-    sql = f"COPY (SELECT xmin, {', '.join(columns)} FROM public.{name} ORDER BY id) TO STDOUT;"
+    sql = f"COPY (SELECT xmin, {', '.join(columns)} FROM {SCHEMA}.{name} ORDER BY id) TO STDOUT;"
     for count, line in enumerate(query(sql), 1):
         xmin, row = line.split("\t", 1)
         require(count <= len(before), f"{name} has more rows than before")
@@ -133,7 +137,7 @@ def observe_table(query, folder, request, name):
             continue
         was, now = fields(old), fields(row)
         require(was[0] == now[0], f"{name} lost or gained a key")
-        if name == "orders" and request["profile"] != "wide_rows":
+        if name == "orders" and request["profile"] not in OWN_STATUS_RULE:
             require(was[1] == expected_status(request["fixture_seed"], int(was[0])),
                     "the before-export is not the fixture")
         require(any(first <= int(now[0]) <= last for first, last in request["policy"][name]["allowed_ids"]),
@@ -161,9 +165,9 @@ def observe(query, folder, request):
     for name in TABLES:
         if name not in request["before_export"]:
             continue
-        start = request["clone_start"]["tables"][f"public.{name}"]
+        start = request["clone_start"]["tables"][f"{SCHEMA}.{name}"]
         now = one(query, "SELECT json_build_object('n_tup_ins', n_tup_ins, 'n_tup_del', n_tup_del) "
-                         f"FROM pg_stat_user_tables WHERE relid = 'public.{name}'::regclass;")
+                         f"FROM pg_stat_user_tables WHERE relid = '{SCHEMA}.{name}'::regclass;")
         require(all(now[k] == start[k] for k in now), f"{name} has inserts or deletes, whose keys cannot be seen")
         oid, rows = observe_table(query, folder, request, name)
         found.update({(oid, key): pair for key, pair in rows.items()})
