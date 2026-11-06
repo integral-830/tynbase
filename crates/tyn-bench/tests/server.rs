@@ -50,6 +50,45 @@ fn bench(args: &str) -> Result<(Option<i32>, Value, Value), Box<dyn Error>> {
     Ok((done.status.code(), line, record))
 }
 
+type Vacuum = std::thread::JoinHandle<Result<(), tokio_postgres::Error>>;
+
+/// A vacuum of about 20 seconds, running by the time this returns.
+fn slow_vacuum() -> Result<Vacuum, Box<dyn Error>> {
+    let (started, running) = std::sync::mpsc::channel();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let mut config = tokio_postgres::Config::new();
+    config
+        .host(std::env::var("PGHOST")?)
+        .port(std::env::var("PGPORT").map_or(Ok(5432), |p| p.parse())?)
+        .user(std::env::var("PGUSER").or_else(|_| std::env::var("USER"))?)
+        .dbname("tyn_bench_smoke");
+    let thread = std::thread::spawn(move || {
+        runtime.block_on(async {
+            let (client, connection) = config.connect(tokio_postgres::NoTls).await?;
+            tokio::spawn(connection);
+            // About 200 pages, one sleep of 100 ms for each.
+            client
+                .batch_execute(
+                    "DROP TABLE IF EXISTS slow;
+                     CREATE TABLE slow (pad text) WITH (autovacuum_enabled = off, fillfactor = 10);
+                     INSERT INTO slow SELECT repeat('x', 700) FROM generate_series(1, 200);
+                     SET vacuum_cost_delay = 100;
+                     SET vacuum_cost_limit = 1",
+                )
+                .await?;
+            let _ = started.send(());
+            client
+                .batch_execute("VACUUM (DISABLE_PAGE_SKIPPING) slow")
+                .await
+        })
+    });
+    running.recv_timeout(std::time::Duration::from_secs(30))?;
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    Ok(thread)
+}
+
 #[test]
 #[ignore = "needs a PostgreSQL server"]
 fn smoke() -> Result<(), Box<dyn Error>> {
@@ -111,7 +150,11 @@ fn smoke() -> Result<(), Box<dyn Error>> {
         "{record}"
     );
 
+    // A vacuum that outlasts the run must be waited for before the first side.
+    let vacuum = slow_vacuum()?;
     let (code, line, record) = bench(&format!("run BM-00 {DB} --pairs 2 --seconds 1"))?;
+    assert!(vacuum.is_finished(), "the load ran beside a vacuum");
+    vacuum.join().map_err(|_| "the vacuum thread panicked")??;
     assert_eq!(code, Some(3), "{line}");
     assert_eq!(line["detected"], serde_json::json!([]));
     assert!(

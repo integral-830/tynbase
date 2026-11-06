@@ -406,6 +406,18 @@ impl Pg {
     }
 }
 
+/// The run protocol's "wait until background work ends". Vacuum and analyze are
+/// what a client can see of it; the views list every running one to any user.
+// shortcut: an autovacuum worker between two tables is missed; poll longer if runs show it.
+async fn quiet(client: &Client) -> Result<(), tokio_postgres::Error> {
+    let sql = "SELECT (SELECT count(*) FROM pg_stat_progress_vacuum) \
+               + (SELECT count(*) FROM pg_stat_progress_analyze)";
+    while client.query_one(sql, &[]).await?.try_get::<_, i64>(0)? > 0 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    Ok(())
+}
+
 pub fn describe(error: &tokio_postgres::Error) -> String {
     match error.as_db_error() {
         Some(db) => format!("{error}: {}", db.message()),
@@ -433,6 +445,7 @@ impl Writer for Pg {
     async fn reset(&mut self) -> Result<(), Fail> {
         let vacuum = self.server.client.batch_execute("VACUUM orders");
         within(RESET, "VACUUM", vacuum).await?;
+        within(RESET, "background vacuum", quiet(&self.server.client)).await?;
         let checkpoint = self.server.client.batch_execute("CHECKPOINT");
         within(RESET, "CHECKPOINT", checkpoint).await
     }
