@@ -340,8 +340,10 @@ def drive(options):
                 "SELECT string_agg(format('%I %s', attname, format_type(atttypid, atttypmod)), ', ' ORDER BY attnum) "
                 f"FROM pg_attribute WHERE attrelid = '{options.ledger}'::regclass AND attnum > 0 "
                 "AND NOT attisdropped;", db).strip()
-            sql = (f"CREATE TEMP TABLE {options.ledger.split('.')[1]} ({columns});\n"
-                   "UPDATE public.orders SET status = (status + 1) % 4 WHERE id = 8;")
+            script = NCASES / "N22/write.sql"
+            truth["script_sha256"] = sha(script)
+            sql = script.read_text().replace(':"ledger"', f'"{options.ledger.split(".")[1]}"').replace(
+                ":columns", columns)
         else:
             sql = f"DELETE FROM {options.ledger};"
         old = rows(db, "public.orders")["8"]

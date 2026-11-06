@@ -5,7 +5,7 @@
   "subcases": {
     "main": {
       "setup": null,
-      "script": null,
+      "script": "write.sql",
       "allowed": {
         "public.orders": [
           "7"
