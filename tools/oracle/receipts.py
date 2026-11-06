@@ -251,7 +251,7 @@ def end_group(process):
     process.wait()
 
 
-def drive_kill(db, out, command, wait, attempt, window):
+def drive_kill(db, out, command, wait, attempt, start):
     """Kill the method once it holds the commit and before its report, then let it recover once."""
     report, ack = out / "report.json", out / "ack.json"
     words = [word.replace("{out}", str(report)).replace("{attempt}", attempt).replace("{ack}", str(ack))
@@ -263,8 +263,9 @@ def drive_kill(db, out, command, wait, attempt, window):
         while held is None and started[0].poll() is None and time.monotonic() < deadline:
             seen = load(ack)
             if seen and seen.get("attempt") == attempt:
-                # The commit of this attempt lies between the positions around the oracle's own script.
-                if lsn(window[0]) < lsn(seen["commit_lsn"]) <= lsn(window[1]):
+                # A flushed position read after the commit: any later WAL moves it past the script's end,
+                # so only the start of the oracle's own script bounds it.
+                if lsn(start) < lsn(seen["commit_lsn"]):
                     held = seen["commit_lsn"]
                     break
             time.sleep(0.05)
@@ -309,8 +310,7 @@ def drive(options):
             raise check.UsageError("kill-K01 needs --command and --ack-timeout")
         start = check.psql("SELECT pg_current_wal_lsn();", db).strip()
         truth.update(drive_k(db, "K01", out))
-        window = (start, check.psql("SELECT pg_current_wal_lsn();", db).strip())
-        truth.update(drive_kill(db, out, options.command, options.ack_timeout, truth["attempt"], window))
+        truth.update(drive_kill(db, out, options.command, options.ack_timeout, truth["attempt"], start))
     elif name in SCRIPTS:
         script, tables = SCRIPTS[name]
         if name.startswith("N21"):

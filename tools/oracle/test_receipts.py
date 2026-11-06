@@ -261,11 +261,14 @@ class Receipts(unittest.TestCase):
         ack = 'import json,sys,time; json.dump(dict(attempt="x", commit_lsn=sys.argv[2]), open(sys.argv[1], "w"))'
         held = f"{sys.executable} -c '{ack}; time.sleep(1)' {{ack}} 0/2 {{out}} {{attempt}}"
         stale = held.replace(" 0/2 ", " 0/1 ")
+        later = held.replace(" 0/2 ", " 0/4 ")
+        foreign = held.replace('attempt="x"', 'attempt="y"')
         left = lambda sql, db: '{"sessions": 0, "prepared": 0}'
         with mock.patch.object(check, "psql", left):
-            for command, counted in ((held, True), (stale, False), (f"{sys.executable} -c pass", False)):
+            for command, counted in ((held, True), (later, True), (stale, False), (foreign, False),
+                                     (f"{sys.executable} -c pass", False)):
                 (self.root / "ack.json").unlink(missing_ok=True)
-                got = receipts.drive_kill(None, self.root, command, 0.5, "x", ("0/1", "0/3"))
+                got = receipts.drive_kill(None, self.root, command, 0.5, "x", "0/1")
                 self.assertEqual(got["killed_before_result"], counted, command)
                 self.assertTrue(got["teardown"]["processes_gone"])
 
