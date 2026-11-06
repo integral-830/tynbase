@@ -4,6 +4,7 @@ import io
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import tempfile
 import tomllib
@@ -119,6 +120,10 @@ class Setup(Fake):
             self.inputs.append(options.get("input", b"").decode())
             if cmd[:2] == ["install", "-d"]:
                 pathlib.Path(cmd[-1]).mkdir(parents=True)
+            if "-X" in cmd:  # initdb links the log from the data folder
+                (pathlib.Path(cmd[cmd.index("-D") + 1]) / "pg_wal").symlink_to(cmd[cmd.index("-X") + 1])
+            if "shared_memory_size_in_huge_pages" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="1100\n")
             if cmd[0] == "od":
                 return subprocess.CompletedProcess(cmd, 0, stdout=latency)
 
@@ -129,7 +134,7 @@ class Setup(Fake):
         with contextlib.redirect_stdout(io.StringIO()) as said:
             host_setup.setup(host_setup.parse(arguments), run=run, check=check or self.check, fetch=fetch,
                              mount=self.tmp / "mnt", facts=self.tmp / "facts.txt", etc=self.tmp / "etc",
-                             cache=self.tmp / "cache", release=release or self.PINS["kernel"]["release"],
+                             cache=self.tmp / "cache", wal_mount=self.tmp / "wal", release=release or self.PINS["kernel"]["release"],
                              loaded=self.tmp / "zfs-version", user=user, cgroups=self.tmp)
         return said.getvalue()
 
@@ -205,6 +210,32 @@ class Setup(Fake):
         self.assertIn("port = 5433\n", (data / "postgresql.conf").read_text())
         self.assertEqual((data / "pg_hba.conf").read_text(), (self.tmp / "mnt" / "pg" / "pg_hba.conf").read_text())
         self.assertIn(f"ALTER ROLE postgres PASSWORD '{secret}';\n", self.inputs)
+
+    def test_tuned_servers_get_the_settings_their_own_log_and_huge_pages(self):
+        beside = ["beside", "--listen", "10.0.0.1", "--load", "10.0.0.2"]
+        self.setup_with()
+        self.assertNotIn("shared_buffers", (self.tmp / "mnt" / "pg" / "postgresql.conf").read_text())
+        with self.assertRaisesRegex(device.Refused, "--tuned"):
+            self.setup_with([*beside, "--tuned"])
+        shutil.rmtree(self.tmp / "mnt")
+        shutil.rmtree(self.tmp / "etc")
+        (self.tmp / "wal").mkdir()  # the mount that `zfs create` makes on a host
+        self.setup_with([*self.ARGS, "--tuned"])
+        self.assertIn(["zfs", "create", "-o", f"mountpoint={self.tmp / 'wal'}", "-o", "recordsize=32K", "-o",
+                       "compression=lz4", "-o", "direct=disabled", "tyn/wal"], self.ran)
+        self.assertIn("postgresql.shared_buffers=2GB\n", (self.tmp / "facts.txt").read_text())
+        for arguments, folder, pages in ((None, "pg", 1100), ([*beside, "--tuned"], "pg2", 2200)):
+            if arguments:
+                self.setup_with(arguments)
+            config = (self.tmp / "mnt" / folder / "postgresql.conf").read_text()
+            for name, value in host_setup.TUNED.items():
+                self.assertIn(f"{name} = '{value}'\n", config)
+            for kept in ("fsync", "synchronous_commit", "full_page_writes"):
+                self.assertNotIn(kept, config)
+            self.assertEqual((self.tmp / "etc" / "sysctl.d" / "60-tyn-huge-pages.conf").read_text(),
+                             f"vm.nr_hugepages = {pages}\n")
+            unit = self.tmp / "etc" / "systemd" / "system" / f"tyn-pg-{5433 if arguments else 5432}.service"
+            self.assertIn(f"AssertPathIsMountPoint={self.tmp / 'wal'}\n", unit.read_text())
 
     def test_clusters_start_in_separate_cpu_accounted_services(self):
         beside = ["beside", "--listen", "10.0.0.1", "--load", "10.0.0.2"]

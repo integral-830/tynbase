@@ -51,6 +51,15 @@ If the server setup fails after the pool was made, or the measured host is reboo
 | ZFS module | `zfs_bclone_enabled=0`, cache limit 64 GiB, or half the memory of a smaller host |
 | PostgreSQL | stock settings, `max_prepared_transactions=4` |
 
+`--tuned`, on `server` and `beside`, sets up a stock server with the settings below for a measurement. It is not the default, and no plan text prescribes these values. `fsync`, `synchronous_commit`, data checksums and `full_page_writes` stay as they are. The values go to `target/host-facts.txt`. A/A sides run against the same server, and side by side both servers need `--tuned`.
+
+| Setting | Value | Reason |
+|---|---|---|
+| `shared_buffers`, `huge_pages` | `2GB`, `on` | The 1 GiB table and its index stay in memory. `on` fails loudly when pages are short |
+| `max_wal_size`, `checkpoint_timeout` | `16GB`, `1h` | A 5 minute side writes about 2 GB of log. Only the checkpoints the harness forces should start |
+| `wal_init_zero`, `wal_recycle` | `off`, `off` | The PostgreSQL manual names copy-on-write file systems. The seed builder sets both |
+| Dataset `tyn/wal` | `recordsize=32K`, `compression=lz4`, `direct=disabled` | OpenZFS advises separate data and log datasets. Same pool and disk, so a small effect at most |
+
 `recordsize` and `compression` follow the seed datasets, so that later comparisons differ in the method and not in the disk settings.
 
 ## Logins

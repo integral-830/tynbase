@@ -3,13 +3,14 @@
 
 Usage: sudo python3 ci/host_setup.py load
        sudo python3 ci/host_setup.py kernel
-       sudo python3 ci/host_setup.py server --disk <by-id name> --listen <address> --load <address>
-       sudo python3 ci/host_setup.py beside --listen <address> --load <address>
+       sudo python3 ci/host_setup.py server --disk <by-id name> --listen <address> --load <address> [--tuned]
+       sudo python3 ci/host_setup.py beside --listen <address> --load <address> [--tuned]
 
 `kernel` installs the pinned kernel on the measured host and makes it the boot default. Reboot after it.
 `server` creates a ZFS pool on the disk named by --disk, and only if ci/device.py passes.
 A disk with a signature is never touched, so a second run on the same disk refuses.
 `beside` adds the second server of the S001 side-by-side pairs, on port 5433 and the same dataset.
+`--tuned` gives that server the settings in TUNED, its log on its own dataset and huge pages.
 """
 import argparse
 import ipaddress
@@ -27,12 +28,16 @@ import install_pins
 
 ROOT = Path(__file__).resolve().parent.parent
 MOUNT = Path("/mnt/tyn")
+WAL_MOUNT = Path("/mnt/tyn-wal")
 POOL = "tyn"
 DATASET = f"{POOL}/stock"
 BIN = "/usr/lib/postgresql/18/bin"
 ARC_BYTES = 64 * 2**30
 PRIMARY_PORT = 5432
 SECOND_PORT = 5433
+# Stock server settings under test. fsync, synchronous_commit, checksums and full_page_writes keep their defaults.
+TUNED = {"shared_buffers": "2GB", "huge_pages": "on", "max_wal_size": "16GB", "checkpoint_timeout": "1h",
+         "wal_init_zero": "off", "wal_recycle": "off"}
 CPU_LATENCY_UNIT = "tyn-cpu-latency.service"
 CPU_LATENCY_CHECK = ["od", "-An", "-v", "-t", "x1", "-N4", "/dev/cpu_dma_latency"]
 CPU_LATENCY_FACT = "cpu_dma_latency_us=0"
@@ -91,6 +96,7 @@ def parse(arguments):
     roles.add_parser("load")
     roles.add_parser("kernel")
     server = roles.add_parser("server")
+    server.add_argument("--tuned", action="store_true")
     server.add_argument("--disk", required=True)
     server.add_argument("--listen", required=True, type=address)
     server.add_argument("--load", required=True, type=address)
@@ -104,6 +110,7 @@ def parse(arguments):
     # A host smaller than H1, for the correctness checks only. The facts say so.
     size.add_argument("--reduced", action="store_true")
     beside = roles.add_parser("beside")
+    beside.add_argument("--tuned", action="store_true")
     beside.add_argument("--listen", required=True, type=address)
     beside.add_argument("--load", required=True, type=address)
     options = parser.parse_args(arguments)
@@ -126,7 +133,7 @@ def login_rules(load):
 def setup(options, run=system, check=device.check, fetch=install_pins.fetch, mount=MOUNT,
           facts=ROOT / "target" / "host-facts.txt", etc=Path("/etc"), cache=install_pins.CACHE,
           release=None, loaded=Path("/sys/module/zfs/version"), user=os.environ.get("SUDO_USER"),
-          cgroups=Path("/sys/fs/cgroup")):
+          cgroups=Path("/sys/fs/cgroup"), wal_mount=WAL_MOUNT):
     pins = tomllib.loads((ROOT / "versions.toml").read_text())
     release = release or platform.release()
     if options.role in ("server", "beside") and not (cgroups / "cgroup.controllers").is_file():
@@ -157,20 +164,35 @@ def setup(options, run=system, check=device.check, fetch=install_pins.fetch, mou
         if not cpu_latency_is_zero(run(CPU_LATENCY_CHECK, capture_output=True, text=True).stdout):
             raise device.Refused("the CPU latency request is not held at zero microseconds")
 
-    def cluster(data, secret, port):
-        """A new PostgreSQL cluster on the dataset, started, with the login rules."""
+    def cluster(data, secret, port, tuned, huge_shares):
+        """A new PostgreSQL cluster on the dataset, started, with the login rules.
+        `huge_shares` is how many tuned servers the huge pages must hold."""
         run(["install", "-d", "-o", "postgres", "-g", "postgres", "-m", "700", str(data)])
         postgres = ["runuser", "-u", "postgres", "--"]
-        run([*postgres, f"{BIN}/initdb", "-D", str(data), "-E", "UTF8", "--locale=C"])
+        log = []
+        if tuned:
+            wal = wal_mount / data.name
+            run(["install", "-d", "-o", "postgres", "-g", "postgres", "-m", "700", str(wal)])
+            log = ["-X", str(wal)]
+        run([*postgres, f"{BIN}/initdb", "-D", str(data), "-E", "UTF8", "--locale=C", *log])
         rules = data / "pg_hba.conf"
         rules.write_text("local all postgres peer\n")  # only until the password is set
         with open(data / "postgresql.conf", "a", encoding="utf-8") as config:
             config.write(f"\nlisten_addresses = '{options.listen}'\nmax_prepared_transactions = 4\nport = {port}\n")
+            if tuned:
+                config.writelines(f"{name} = '{value}'\n" for name, value in TUNED.items())
+        if tuned:
+            pages = run([*postgres, f"{BIN}/postgres", "-D", str(data), "-C", "shared_memory_size_in_huge_pages"],
+                        capture_output=True, text=True).stdout
+            sysctl = etc / "sysctl.d" / "60-tyn-huge-pages.conf"
+            write(sysctl, f"vm.nr_hugepages = {int(pages) * huge_shares}\n")
+            run(["sysctl", "-p", str(sysctl)])
         unit = f"tyn-pg-{port}.service"
         control = f"{BIN}/pg_ctl -D {data}"
         write(etc / "systemd" / "system" / unit,
               f"[Unit]\nDescription=TynBase measured PostgreSQL on port {port}\n"
-              f"AssertPathIsMountPoint={mount}\n\n"
+              f"AssertPathIsMountPoint={mount}\n"
+              + (f"AssertPathIsMountPoint={wal_mount}\n" if tuned else "") + "\n"
               "[Service]\nType=forking\nUser=postgres\nGroup=postgres\nCPUAccounting=yes\nRestart=no\n"
               f"PIDFile={data / 'postmaster.pid'}\n"
               f"ExecStart={control} -l {data / 'server.log'} -w start\n"
@@ -187,7 +209,9 @@ def setup(options, run=system, check=device.check, fetch=install_pins.fetch, mou
             raise device.Refused("run `server` first")
         run(["systemctl", "is-active", "--quiet", f"tyn-pg-{PRIMARY_PORT}.service"])
         # The same password, so the load host needs one.
-        cluster(mount / "pg2", (etc / "tyn" / "pgpassword").read_text().strip(), SECOND_PORT)
+        if options.tuned and not (wal_mount.is_dir() and (mount / "pg" / "pg_wal").is_symlink()):
+            raise device.Refused("`beside --tuned` needs a primary set up with --tuned")
+        cluster(mount / "pg2", (etc / "tyn" / "pgpassword").read_text().strip(), SECOND_PORT, options.tuned, 2)
         return
     if options.role == "server" and release != pins["kernel"]["release"]:
         raise device.Refused(f"the kernel is {release}: run `kernel`, reboot, then run this again")
@@ -264,13 +288,17 @@ def setup(options, run=system, check=device.check, fetch=install_pins.fetch, mou
     run(["zfs", "create", "-o", "mountpoint=/mnt/tyn-workers", "-o", "recordsize=16K", "-o", "compression=lz4",
          "-o", "direct=disabled", "-o", "sync=disabled", "-o", "atime=off", f"{POOL}/workers"])
 
+    if options.tuned:
+        run(["zfs", "create", "-o", f"mountpoint={wal_mount}", "-o", "recordsize=32K", "-o", "compression=lz4",
+             "-o", "direct=disabled", f"{POOL}/wal"])
+
     # The password is made here, kept in a file only root can read, and never printed or passed as an argument.
     secret = secrets.token_urlsafe(32)
     (etc / "tyn").mkdir(mode=0o700, parents=True, exist_ok=True)
     keep = os.open(etc / "tyn" / "pgpassword", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(keep, "w") as out:
         out.write(secret + "\n")
-    cluster(mount / "pg", secret, PRIMARY_PORT)
+    cluster(mount / "pg", secret, PRIMARY_PORT, options.tuned, 1)
 
     facts.parent.mkdir(parents=True, exist_ok=True)
     with open(facts, "w", encoding="utf-8") as out:
@@ -279,6 +307,9 @@ def setup(options, run=system, check=device.check, fetch=install_pins.fetch, mou
             out.write(f"disk_write_bytes_per_second={write_rate}\n")
         for name, value in live_tuning.items():
             out.write(f"{name}={value}\n")
+        if options.tuned:
+            out.writelines(f"postgresql.{name}={value}\n" for name, value in TUNED.items())
+            out.write(f"wal_dataset={POOL}/wal recordsize=32K\n")
         if options.rehearsal:
             out.write(f"{device.REHEARSAL_MARK}: set up with a small disk, never evidence\n")
         if options.reduced:
