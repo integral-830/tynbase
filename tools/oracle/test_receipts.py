@@ -257,15 +257,27 @@ class Receipts(unittest.TestCase):
         (self.root / "undo/C0/ref").write_text("changed")
         self.assertEqual(checked()[1], "pending")
 
+    def test_an_error_before_the_write_under_test_is_not_a_finding(self):
+        def failed(stdout):
+            done = mock.Mock(returncode=3, stdout=stdout, stderr="psql:<stdin>:5: ERROR:  42501")
+            with mock.patch.object(receipts.subprocess, "run", return_value=done):
+                return receipts.attempt_sql("d", "sql", "n22-setup-done")
+
+        with self.assertRaisesRegex(RuntimeError, "setup failed"):
+            failed("")
+        self.assertEqual(failed("n22-setup-done\n"), "42501")
+        self.assertIn("\\echo n22-setup-done\nUPDATE", (receipts.NCASES / "N22/write.sql").read_text())
+
     def test_kill_needs_the_acknowledged_commit(self):
         ack = 'import json,sys,time; json.dump(dict(attempt="x", commit_lsn=sys.argv[2]), open(sys.argv[1], "w"))'
         held = f"{sys.executable} -c '{ack}; time.sleep(1)' {{ack}} 0/2 {{out}} {{attempt}}"
         stale = held.replace(" 0/2 ", " 0/1 ")
-        later = held.replace(" 0/2 ", " 0/4 ")
+        flushed = held.replace(" 0/2 ", " 0/4 ")
+        impossible = held.replace(" 0/2 ", " FFFFFFFF/FFFFFFFF ")
         foreign = held.replace('attempt="x"', 'attempt="y"')
-        left = lambda sql, db: '{"sessions": 0, "prepared": 0}'
+        left = lambda sql, db: "0/4" if "flush" in sql else '{"sessions": 0, "prepared": 0}'
         with mock.patch.object(check, "psql", left):
-            for command, counted in ((held, True), (later, True), (stale, False), (foreign, False),
+            for command, counted in ((held, True), (flushed, True), (impossible, False), (stale, False), (foreign, False),
                                      (f"{sys.executable} -c pass", False)):
                 (self.root / "ack.json").unlink(missing_ok=True)
                 got = receipts.drive_kill(None, self.root, command, 0.5, "x", "0/1")
@@ -299,7 +311,7 @@ class Receipts(unittest.TestCase):
             return trigger if "pg_trigger" in sql else "f" if "has_table_privilege" in sql else "1"
 
         with mock.patch.multiple(check, psql=psql, export=lambda *a: "x", run_script=mock.DEFAULT), \
-                mock.patch.multiple(receipts, rows=lambda *a: table, attempt_sql=lambda db, sql: sent.append(sql),
+                mock.patch.multiple(receipts, rows=lambda *a: table, attempt_sql=lambda db, sql, reached=None: sent.append(sql),
                                     clean_head=lambda: HEAD), \
                 mock.patch.object(receipts.subprocess, "Popen", return_value=session), \
                 mock.patch.object(receipts.subprocess, "run", return_value=mock.Mock(returncode=1)), \

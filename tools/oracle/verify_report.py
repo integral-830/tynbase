@@ -82,9 +82,10 @@ def fields(line):
 
 def only_updates(script):
     """True when no statement can insert, delete or move a key."""
+    # pgbench meta commands: only these two cannot touch the database or the host.
     text = "\n".join(line for line in re.sub(r"--[^\n]*", "", script).splitlines()
-                     if not line.lstrip().startswith("\\"))
-    if '"' in text or "/*" in text or "$" in text:
+                     if not re.match(r"\s*\\(set|sleep)\s", line))
+    if '"' in text or "/*" in text or "$" in text or "\\" in text:
         return False
     for statement in filter(None, (part.strip() for part in text.split(";"))):
         if re.fullmatch(r"(?i)begin|commit|end", statement):
@@ -158,6 +159,8 @@ def observe(query, folder, request):
     busy = one(query, "SELECT (SELECT count(*) FROM pg_stat_activity WHERE usename = 'tyn_agent') + "
                       "(SELECT count(*) FROM pg_prepared_xacts WHERE database = current_database());")
     require(busy == 0, "a writer session or a prepared transaction remains")
+    needed = TABLES if request["profile"] == "unrelated_writes" else ["orders"]
+    require(all(name in request["before_export"] for name in needed), "a before-export is missing")
     found = {}
     for name in TABLES:
         if name not in request["before_export"]:
@@ -184,8 +187,8 @@ def reported(report, mode):
 
 def judge(report, mode, found):
     """[(check name, "match" or "mismatch")] for one report against the observed rows."""
-    if mode != "log" and report["capture_status"] != "complete":
-        return [("capture_complete", "mismatch")]
+    # An incomplete capture states nothing to verify: neither match nor mismatch.
+    require(mode == "log" or report["capture_status"] == "complete", "the capture is incomplete")
     require(mode != "log" or report.get("reducer_status") != "not_run", "the report holds no reduced facts")
     images, lists = reported(report, mode)
     changed = {key for key, (was, now) in found.items() if was != now}

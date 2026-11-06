@@ -130,13 +130,17 @@ def rows(db, table):
         f"SELECT coalesce(json_object_agg(id, row_to_json(t)), '{{}}') FROM {table} AS t;", db))
 
 
-def attempt_sql(db, sql):
-    """Run SQL as the writer. None when it committed, else the SQLSTATE."""
+def attempt_sql(db, sql, reached=None):
+    """Run SQL as the writer. None when it committed, else the SQLSTATE.
+
+    With reached, an error before the script echoed it comes from the setup and is raised."""
     done = subprocess.run(
         ["psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=sqlstate", "-U", check.WRITER, "-d", db],
         input=sql, capture_output=True, encoding="utf-8", env=check.environment("psql"), timeout=120)
     if not done.returncode:
         return None
+    if reached and reached not in done.stdout.splitlines():
+        raise RuntimeError(f"the setup failed before the write under test: {done.stderr.strip()}")
     found = re.search(r"(?:ERROR|FATAL):\s+([0-9A-Z]{5})", done.stderr)
     if not found:
         raise RuntimeError(f"psql failed without a SQLSTATE: {done.stderr.strip()}")
@@ -263,11 +267,12 @@ def drive_kill(db, out, command, wait, attempt, start):
         while held is None and started[0].poll() is None and time.monotonic() < deadline:
             seen = load(ack)
             if seen and seen.get("attempt") == attempt:
-                # A flushed position read after the commit: any later WAL moves it past the script's end,
-                # so only the start of the oracle's own script bounds it.
-                if lsn(start) < lsn(seen["commit_lsn"]):
+                # The value is the method's own claim. It must lie after the start of the oracle's script
+                # and not past what the server has flushed by now. It is judged once.
+                flushed = check.psql("SELECT pg_current_wal_flush_lsn();", db).strip()
+                if lsn(start) < lsn(seen["commit_lsn"]) <= lsn(flushed):
                     held = seen["commit_lsn"]
-                    break
+                break
             time.sleep(0.05)
         end_group(started[0])
         mid = held is not None and started[0].returncode == -signal.SIGKILL and not report.exists()
@@ -347,7 +352,8 @@ def drive(options):
         else:
             sql = f"DELETE FROM {options.ledger};"
         old = rows(db, "public.orders")["8"]
-        truth.update(error=attempt_sql(db, sql), row_changed=rows(db, "public.orders")["8"] != old)
+        truth.update(error=attempt_sql(db, sql, "n22-setup-done" if name == "N22" else None),
+                     row_changed=rows(db, "public.orders")["8"] != old)
     elif name == "P-function":
         if not options.function:
             raise check.UsageError("P-function needs --function")

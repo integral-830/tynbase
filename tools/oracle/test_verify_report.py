@@ -110,7 +110,9 @@ class Verify(unittest.TestCase):
         self.silent(report_sha256="0" * 64)
         self.silent(policy={"orders": {"allowed_ids": [[7, 7]]}})
         for script in ("DELETE FROM orders WHERE id = 7;", "UPDATE orders SET id = 10 WHERE id = 8;",
-                       "UPDATE orders SET (status, id) = (1, 10) WHERE id = 8;"):
+                       "UPDATE orders SET (status, id) = (1, 10) WHERE id = 8;",
+                       "\\shell rm x\n" + SCRIPT, "\\i other.sql\n" + SCRIPT,
+                       "UPDATE orders SET status = 1 WHERE id = 7 \\gexec"):
             self.silent(script=script)
         for attribute, value in (("busy", 1), ("counts", {"n_tup_ins": 1, "n_tup_del": 1}),
                                  ("identity", {**IDENTITY, "data_directory": None}),
@@ -122,6 +124,12 @@ class Verify(unittest.TestCase):
         self.before[1] = row(7, "3")
         self.silent()
         self.silent(profile="wide_rows")
+        self.before[1] = row(7)
+        self.silent(profile="unrelated_writes")
+
+    def test_an_incomplete_capture_gets_no_answer(self):
+        with self.assertRaises(v.NoAnswer):
+            v.judge({"capture_status": "incomplete"}, "key", {})
 
 
 if __name__ == "__main__":
