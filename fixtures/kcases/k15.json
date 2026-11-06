@@ -10,7 +10,7 @@
       "allowed": ["7"],
       "fault": {"kind": "evidence_gap", "drop": 1},
       "script_writes": ["7"],
-      "changes": {"7": ["int4:0", "int4:1"]},
+      "changes": null,
       "committed_keys": null,
       "verdict": "UNKNOWN",
       "reason": "wal_unavailable"

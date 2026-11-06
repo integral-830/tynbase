@@ -32,7 +32,7 @@ class Grade(unittest.TestCase):
             ({}, "writer_active", False),
             ({"writers": 0}, "prepared_transaction", False),
             ({"prepared": 0}, "extra_writer", True),
-            ({"logins": {check.WRITER}}, "wal_unavailable", True),
+            ({"logins": {check.WRITER}}, "wal_unavailable", False),
             ({"gap": False}, "export_foreign", False),
             ({"export": "export_incomplete"}, "export_incomplete", False),
         ]

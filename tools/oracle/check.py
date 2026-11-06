@@ -161,7 +161,7 @@ def grade(seen, allowed, goal):
     )
     for reason, found in unknown:
         if found:
-            changes = seen["changes"] if reason in ("extra_writer", "wal_unavailable") else None
+            changes = seen["changes"] if reason == "extra_writer" else None
             return {"verdict": "UNKNOWN", "reason": reason, "changes": changes, "committed_keys": None}
     if not set(seen["keys"]) <= set(allowed):
         verdict, reason = "FAIL", "key_not_allowed"

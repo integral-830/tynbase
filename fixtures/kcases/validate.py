@@ -21,7 +21,7 @@ UNKNOWN = {
     "writer_active": ("writer_active", False),
     "prepared_transaction": ("prepared_transaction", False),
     "extra_writer": ("extra_writer", True),
-    "wal_unavailable": ("evidence_gap", True),
+    "wal_unavailable": ("evidence_gap", False),
     "export_foreign": ("export_foreign", False),
     "export_incomplete": ("export_incomplete", False),
 }
