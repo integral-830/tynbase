@@ -80,19 +80,39 @@ def fields(line):
             for field in line.split("\t")]
 
 
+# The driver's form: the update, with a check of the number of rows it changed.
+COUNTED = (r"(?is)with\s+changed\s+as\s*\(\s*(update\s+public\..+?)\s+returning\s+1\s*\)\s*"
+           r"select\s+1\s*/\s*\(\s*count\(\*\)\s*=\s*\d+\s*\)\s*::\s*integer\s+from\s+changed")
+
+
+def balanced(text):
+    """No closing parenthesis ends more than the text opened, so it cannot leave its own."""
+    depth = 0
+    for char in text:
+        depth += (char == "(") - (char == ")")
+        if depth < 0:
+            return False
+    return depth == 0
+
+
 def only_updates(script):
     """True when no statement can insert, delete or move a key."""
     # pgbench meta commands: only these two cannot touch the database or the host.
-    text = "\n".join(line for line in re.sub(r"--[^\n]*", "", script).splitlines()
-                     if not re.match(r"\s*\\(set|sleep)\s", line))
+    text = "\n".join(line for line in script.splitlines() if not re.match(r"\s*\\(set|sleep)\s", line))
     if '"' in text or "/*" in text or "$" in text or "\\" in text:
         return False
+    # One pass, so that "--" inside a string hides nothing and an apostrophe in a comment opens none.
+    text = re.sub(r"'[^']*'|--[^\n]*", lambda m: "''" if m[0][0] == "'" else "", text)
     for statement in filter(None, (part.strip() for part in text.split(";"))):
         if re.fullmatch(r"(?i)begin|commit|end", statement):
             continue
+        counted = re.fullmatch(COUNTED, statement)
+        if counted:
+            statement = counted[1]
         update = re.fullmatch(r"(?is)update\s+[a-z0-9_.]+\s+set\s+(.+?)\s+where\s+.+", statement)
         # A column list on the left, "(id, status) = ...", is not understood and so refused.
-        if not update or update[1].lstrip().startswith("(") or re.search(r"(?i)(^|,)\s*\(?\s*id\s*[=,)]", update[1]):
+        if (not update or not balanced(statement) or update[1].lstrip().startswith("(")
+                or re.search(r"(?i)(^|,)\s*\(?\s*id\s*[=,)]", update[1])):
             return False
     return True
 
@@ -138,7 +158,7 @@ def observe_table(query, folder, request, name):
         if name == "orders":
             require(was[1] == expected_status(request["fixture_seed"], int(was[0])),
                     "the before-export is not the fixture")
-        require(any(first <= int(now[0]) <= last for first, last in request["policy"][name]["allowed_ids"]),
+        require(any(first <= int(now[0]) <= last for first, last in request["policy"][f"{SCHEMA}.{name}"]["allowed_ids"]),
                 f"{name} has a write outside what the script declares")
         rewritten[encode_key(shape["columns"][0][1], now[0])] = (was, now)
     require(count == len(before), f"{name} has fewer rows than before")

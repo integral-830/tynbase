@@ -2,6 +2,7 @@
 import hashlib
 import json
 import pathlib
+import shutil
 import sys
 import tempfile
 import unittest
@@ -74,7 +75,7 @@ class Verify(unittest.TestCase):
             "host_facts_sha256": "h", "profile": "P1", "case": None, "fixture_seed": SEED,
             "rows": {"orders": 3}, "seed": {"seed_id": "s", "manifest_digest": "m"},
             "scripts": [{"path": "work.sql", "sha256": sha(script.encode())}],
-            "policy": {"orders": {"allowed_ids": [[7, 8]]}},
+            "policy": {"public.orders": {"allowed_ids": [[7, 8]]}},
             "clone_start": {"next_xid": "100", "tables": {"public.orders": {"n_tup_ins": 0, "n_tup_del": 0}}},
             "before_export": {"orders": {"path": "before.copy", "sha256": sha(before), "rows": 3}},
             "connection": {"user": "tyn_verifier", "live_identity": IDENTITY}, **changes}
@@ -108,7 +109,7 @@ class Verify(unittest.TestCase):
 
     def test_what_cannot_be_checked_gets_no_answer(self):
         self.silent(report_sha256="0" * 64)
-        self.silent(policy={"orders": {"allowed_ids": [[7, 7]]}})
+        self.silent(policy={"public.orders": {"allowed_ids": [[7, 7]]}})
         for script in ("DELETE FROM orders WHERE id = 7;", "UPDATE orders SET id = 10 WHERE id = 8;",
                        "UPDATE orders SET (status, id) = (1, 10) WHERE id = 8;",
                        "\\shell rm x\n" + SCRIPT, "\\i other.sql\n" + SCRIPT,
@@ -127,9 +128,69 @@ class Verify(unittest.TestCase):
         self.before[1] = row(7)
         self.silent(profile="unrelated_writes")
 
+    def test_the_counted_form_and_nothing_looser(self):
+        counted = ("WITH changed AS (UPDATE public.orders SET status = 1 WHERE id = :key RETURNING 1) "
+                   "SELECT 1 / (count(*) = 1)::integer FROM changed;")
+        self.assertTrue(v.only_updates("\\set key random(7, 8)\nBEGIN;\n" + counted + "\nEND;\n"))
+        self.assertTrue(v.only_updates("UPDATE public.orders SET pad = '--)' WHERE id IN (7, 8);"))
+        for script in (counted.replace("public.", ""), counted.replace("SET status", "SET id"),
+                       counted.replace("changed", "other"), counted.replace("FROM changed", "FROM changed, t"),
+                       counted.replace("RETURNING 1", "RETURNING id"), counted.replace("count(*) = 1", "f() = 1"),
+                       counted.replace("id = :key", "true), d AS (DELETE FROM public.orders WHERE true"),
+                       "UPDATE public.orders SET pad = '--' WHERE id = 7; DELETE FROM public.orders;",
+                       "UPDATE public.orders SET pad = E'a\\'' WHERE id = 7; DELETE FROM public.orders; --'"):
+            self.assertFalse(v.only_updates(script), script)
+
     def test_an_incomplete_capture_gets_no_answer(self):
         with self.assertRaises(v.NoAnswer):
             v.judge({"capture_status": "incomplete"}, "key", {})
+
+
+class DriverRequests(unittest.TestCase):
+    """The requests of testdata/s006-requests are in the driver's form; rows and reports are made up."""
+
+    def answer(self, profile, change=None):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        source = pathlib.Path(__file__).parent / "testdata/s006-requests" / profile
+        request = json.loads((source / "request.json").read_text())
+        folder = pathlib.Path(temp.name) / request["attempt"]
+        shutil.copytree(source, folder)
+        report = json.loads((folder / "report.json").read_text())
+        rows = [text.split("\t") for text in (folder / "orders.copy").read_text().splitlines()]
+        rows[0] = report["keys"][0]["last"]  # the trial rewrote id 1; the report is true
+        if change:
+            change(report)
+            (folder / "report.json").write_text(json.dumps(report))
+            request["report_sha256"] = sha((folder / "report.json").read_bytes())
+            (folder / "request.json").write_text(json.dumps(request))
+        others = [text.split("\t") for text in (folder / "s006_unrelated.copy").read_text().splitlines()]
+
+        def query(sql):
+            table = "s006_unrelated" if "s006_unrelated" in sql else "orders"
+            if "pg_control_system" in sql:
+                return [json.dumps(request["connection"]["live_identity"])]
+            if "pg_prepared_xacts" in sql:
+                return ["0"]
+            if "n_tup_ins" in sql:
+                return [json.dumps({"n_tup_ins": 3, "n_tup_del": 0})]
+            if "pg_attribute" in sql:
+                oid, columns = (9, [["id", 23], ["status", 23], ["pad", 25]]) if table == "orders" else (
+                    10, [["id", 23], ["status", 23]])
+                return [json.dumps({"oid": oid, "columns": columns})]
+            if table == "s006_unrelated":
+                return [line(["90", *fields]) for fields in others]
+            return [line(["100" if i == 0 else "90", *fields]) for i, fields in enumerate(rows)]
+        return v.verify(folder, lambda connection: query)
+
+    def test_each_reaches_an_answer_and_a_changed_report_is_a_mismatch(self):
+        def change(report):
+            report["keys"][0]["last"] = ["1", "0", "p"]
+
+        for profile in ("P1", "wide_rows", "unrelated_writes"):
+            with self.subTest(profile):
+                self.assertEqual(self.answer(profile), "match")
+                self.assertEqual(self.answer(profile, change), "mismatch")
 
 
 if __name__ == "__main__":

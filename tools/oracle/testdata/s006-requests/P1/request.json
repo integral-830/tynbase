@@ -1,0 +1,81 @@
+{
+ "run_id": "sample",
+ "attempt": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+ "report_sha256": "ff76a288b5268538700936d7b5f9a0c7e987449628fd144e0600cbe511858a28",
+ "mode": "key",
+ "sha": "cccccccccccccccccccccccccccccccccccccccc",
+ "host_facts_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+ "case": null,
+ "profile": "P1",
+ "pair": null,
+ "fixture_seed": 20260926,
+ "load_seed": 20260926,
+ "rows": {
+  "orders": 3,
+  "s006_unrelated": 3
+ },
+ "policy": {
+  "public.orders": {
+   "allowed_ids": [
+    [
+     1,
+     9
+    ],
+    [
+     11,
+     101
+    ]
+   ],
+   "goal": "status becomes (coalesce(status, 0) + 1) % 4 once for each committed update of the row"
+  }
+ },
+ "clone_start": {
+  "next_xid": "100",
+  "tables": {
+   "public.orders": {
+    "n_tup_ins": 3,
+    "n_tup_upd": 0,
+    "n_tup_del": 0
+   },
+   "public.s006_unrelated": {
+    "n_tup_ins": 3,
+    "n_tup_upd": 0,
+    "n_tup_del": 0
+   }
+  }
+ },
+ "seed": {
+  "seed_id": "sample-seed",
+  "manifest_digest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+ },
+ "before_export": {
+  "orders": {
+   "path": "orders.copy",
+   "sha256": "ce3d5f60a64641c28089080809f8fdd66d14593f890037cd1c36e27233337247",
+   "rows": 3
+  },
+  "s006_unrelated": {
+   "path": "s006_unrelated.copy",
+   "sha256": "f6d41d71b49bd251838a4761ba3b9c0d8a9e0459fb7a5aa2e6c707536a34ccc6",
+   "rows": 3
+  }
+ },
+ "scripts": [
+  {
+   "path": "work.sql",
+   "sha256": "6c0288615def14cba15371160fb075bc46a0526ac03963ec10414a67fca5d1e7"
+  }
+ ],
+ "connection": {
+  "socket_dir": "/sample/socket",
+  "port": 5432,
+  "database": "tyn_orders",
+  "user": "tyn_verifier",
+  "live_identity": {
+   "system_identifier": 1,
+   "database": "tyn_orders",
+   "data_directory": "/sample/data",
+   "server_start_us": 1
+  }
+ }
+}

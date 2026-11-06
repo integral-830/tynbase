@@ -1,0 +1,82 @@
+{
+ "run_id": "sample",
+ "attempt": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+ "report_sha256": "4ded7d13986fa71654cd87d1ccac6b5a78242a2ab9ae6888a25be0c4e0ac21e3",
+ "mode": "key",
+ "sha": "cccccccccccccccccccccccccccccccccccccccc",
+ "host_facts_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+ "case": null,
+ "profile": "wide_rows",
+ "pair": null,
+ "fixture_seed": 20260926,
+ "load_seed": 20260926,
+ "rows": {
+  "orders": 3,
+  "s006_unrelated": 3
+ },
+ "policy": {
+  "public.orders": {
+   "allowed_ids": [
+    [
+     1,
+     9
+    ],
+    [
+     11,
+     1000001
+    ]
+   ],
+   "goal": "pad becomes 2048 letters x; status is unchanged",
+   "committed_updates": 1
+  }
+ },
+ "clone_start": {
+  "next_xid": "100",
+  "tables": {
+   "public.orders": {
+    "n_tup_ins": 3,
+    "n_tup_upd": 0,
+    "n_tup_del": 0
+   },
+   "public.s006_unrelated": {
+    "n_tup_ins": 3,
+    "n_tup_upd": 0,
+    "n_tup_del": 0
+   }
+  }
+ },
+ "seed": {
+  "seed_id": "sample-seed",
+  "manifest_digest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+ },
+ "before_export": {
+  "orders": {
+   "path": "orders.copy",
+   "sha256": "ce3d5f60a64641c28089080809f8fdd66d14593f890037cd1c36e27233337247",
+   "rows": 3
+  },
+  "s006_unrelated": {
+   "path": "s006_unrelated.copy",
+   "sha256": "f6d41d71b49bd251838a4761ba3b9c0d8a9e0459fb7a5aa2e6c707536a34ccc6",
+   "rows": 3
+  }
+ },
+ "scripts": [
+  {
+   "path": "work.sql",
+   "sha256": "d5571a999b4c678e1c5626f43ab08e9aba115e2f71cf22080fb5524df0b800a9"
+  }
+ ],
+ "connection": {
+  "socket_dir": "/sample/socket",
+  "port": 5432,
+  "database": "tyn_orders",
+  "user": "tyn_verifier",
+  "live_identity": {
+   "system_identifier": 1,
+   "database": "tyn_orders",
+   "data_directory": "/sample/data",
+   "server_start_us": 1
+  }
+ }
+}
