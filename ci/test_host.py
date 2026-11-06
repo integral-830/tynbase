@@ -237,6 +237,19 @@ class Setup(Fake):
             unit = self.tmp / "etc" / "systemd" / "system" / f"tyn-pg-{5433 if arguments else 5432}.service"
             self.assertIn(f"AssertPathIsMountPoint={self.tmp / 'wal'}\n", unit.read_text())
 
+    def test_the_untuned_second_server_leaves_the_huge_pages_to_a_tuned_first(self):
+        beside = ["beside", "--listen", "10.0.0.1", "--load", "10.0.0.2"]
+        config = self.tmp / "mnt" / "pg2" / "postgresql.conf"
+        for tuned in (False, True):
+            with self.subTest(tuned=tuned):
+                shutil.rmtree(self.tmp / "mnt", ignore_errors=True)
+                shutil.rmtree(self.tmp / "etc", ignore_errors=True)
+                (self.tmp / "wal").mkdir(exist_ok=True)
+                self.setup_with([*self.ARGS, "--tuned"] if tuned else self.ARGS)
+                self.setup_with(beside)
+                self.assertEqual("huge_pages = 'off'\n" in config.read_text(), tuned)
+                self.assertNotIn("shared_buffers", config.read_text())
+
     def test_clusters_start_in_separate_cpu_accounted_services(self):
         beside = ["beside", "--listen", "10.0.0.1", "--load", "10.0.0.2"]
         for arguments, port, folder in ((self.ARGS, 5432, "pg"), (beside, 5433, "pg2")):

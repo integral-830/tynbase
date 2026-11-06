@@ -181,6 +181,9 @@ def setup(options, run=system, check=device.check, fetch=install_pins.fetch, mou
             config.write(f"\nlisten_addresses = '{options.listen}'\nmax_prepared_transactions = 4\nport = {port}\n")
             if tuned:
                 config.writelines(f"{name} = '{value}'\n" for name, value in TUNED.items())
+            elif (data.parent / "pg" / "pg_wal").is_symlink():
+                # Beside a tuned primary: the reserved huge pages are its alone, or this server would not be as before.
+                config.write("huge_pages = 'off'\n")
         if tuned:
             pages = run([*postgres, f"{BIN}/postgres", "-D", str(data), "-C", "shared_memory_size_in_huge_pages"],
                         capture_output=True, text=True).stdout

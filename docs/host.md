@@ -51,7 +51,7 @@ If the server setup fails after the pool was made, or the measured host is reboo
 | ZFS module | `zfs_bclone_enabled=0`, cache limit 64 GiB, or half the memory of a smaller host |
 | PostgreSQL | stock settings, `max_prepared_transactions=4` |
 
-`--tuned`, on `server` and `beside`, sets up a stock server with the settings below for a measurement. It is not the default, and no plan text prescribes these values. `fsync`, `synchronous_commit`, data checksums and `full_page_writes` stay as they are. The values go to `target/host-facts.txt`. A/A sides run against the same server, and side by side both servers need `--tuned`.
+`--tuned`, on `server` and `beside`, sets up a stock server with the settings below for a measurement. It is not the default, and no plan text prescribes these values. `fsync`, `synchronous_commit`, data checksums and `full_page_writes` stay as they are. The values go to `target/host-facts.txt`. A/A sides run against the same server, and side by side both servers need `--tuned`. A `beside` without it on a tuned host gets `huge_pages=off`, so the reserved pages stay with the tuned server.
 
 | Setting | Value | Reason |
 |---|---|---|
