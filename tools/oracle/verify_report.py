@@ -95,6 +95,15 @@ def balanced(text):
     return depth == 0
 
 
+def set_clause(text):
+    """What precedes the first "where" outside parentheses, or None without one."""
+    for word in re.finditer(r"(?i)\bwhere\b", text):
+        head = text[:word.start()]
+        if head.count("(") == head.count(")"):
+            return head
+    return None
+
+
 def only_updates(script):
     """True when no statement can insert, delete or move a key."""
     # pgbench meta commands: only these two cannot touch the database or the host.
@@ -109,10 +118,11 @@ def only_updates(script):
         counted = re.fullmatch(COUNTED, statement)
         if counted:
             statement = counted[1]
-        update = re.fullmatch(r"(?is)update\s+[a-z0-9_.]+\s+set\s+(.+?)\s+where\s+.+", statement)
+        update = re.fullmatch(r"(?is)update\s+[a-z0-9_.]+\s+set\s+(.+)", statement)
+        clause = set_clause(update[1]) if update else None
         # A column list on the left, "(id, status) = ...", is not understood and so refused.
-        if (not update or not balanced(statement) or update[1].lstrip().startswith("(")
-                or re.search(r"(?i)(^|,)\s*\(?\s*id\s*[=,)]", update[1])):
+        if (not clause or not balanced(statement) or clause.lstrip().startswith("(")
+                or re.search(r"(?i)(^|,)\s*\(?\s*id\s*[=,)]", clause)):
             return False
     return True
 

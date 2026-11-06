@@ -137,6 +137,7 @@ class Verify(unittest.TestCase):
                        counted.replace("changed", "other"), counted.replace("FROM changed", "FROM changed, t"),
                        counted.replace("RETURNING 1", "RETURNING id"), counted.replace("count(*) = 1", "f() = 1"),
                        counted.replace("id = :key", "true), d AS (DELETE FROM public.orders WHERE true"),
+                       "update public.orders set status=(select 1 where true), id=id+100 where id=1;",
                        "UPDATE public.orders SET pad = '--' WHERE id = 7; DELETE FROM public.orders;",
                        "UPDATE public.orders SET pad = E'a\\'' WHERE id = 7; DELETE FROM public.orders; --'"):
             self.assertFalse(v.only_updates(script), script)
