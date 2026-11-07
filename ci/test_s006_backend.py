@@ -35,7 +35,7 @@ class MeasuredBackend(unittest.TestCase):
                 self.assertEqual((asked["profile"], asked["connection"]["user"]), ("hot_key", "tyn_verifier"))
                 self.assertEqual(asked["connection"]["live_identity"], live)
                 self.assertEqual(asked["scripts"], [{"path": str(inbox / "work.sql"), "sha256": sha(inbox / "work.sql")}])
-                self.assertIn("GRANT pg_read_all_data", statements[0])
+                self.assertIn("GRANT pg_read_all_data, pg_read_all_settings", statements[0])
                 self.assertFalse((inbox / "oracle.json").exists())
                 other = {**request, "wait": 5, "binding": {**request["binding"], "attempt": "c" * 32}}
                 with patch("s006_backend.time.sleep",
@@ -145,6 +145,7 @@ class MeasuredBackend(unittest.TestCase):
 
             request = {"attempt": "a" * 32, "port": 49800, "mode": "append", "pg_bin": "/pg", "action": "open"}
             reader = SimpleNamespace(returncode=0, stdout=json.dumps({"report_fsynced_monotonic_ns": 200}))
+            (root / "report.json").write_text("{}")
             with (patch("s006_backend.measured_cell", return_value=(root, "tyn/workers/" + "a" * 32)),
                   patch("s006_backend.host_binding", return_value=("host-boot", 81)),
                   patch("s006_backend.controller_sql", side_effect=controller),
@@ -159,6 +160,8 @@ class MeasuredBackend(unittest.TestCase):
             self.assertLess(revoked, last)
             self.assertEqual((observed["seal_ns"], observed["fsynced_ns"]), (100, 200))
             self.assertIn("bench/rivals/r2_append_ledger/read.py", run.call_args.args[0])
+            published = json.loads((root / "report-binding.json").read_text())
+            self.assertEqual((published["attempt"], published["mode"]), ("a" * 32, "append"))
 
     def test_cleanup_only_probes_the_registered_resources_for_the_leg(self):
         with tempfile.TemporaryDirectory() as tmp:

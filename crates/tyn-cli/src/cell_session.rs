@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tyn_cell::evidence::{EvidenceCapture, LocalEvidence};
 use tyn_cell::postmaster::LocalCell;
 use tyn_cell::seed::Mode;
-use tyn_cell::{Attempt, Cell, Manifest, StartOptions};
+use tyn_cell::{Attempt, Branch, Cell, Manifest, StartOptions};
 use tyn_core::manifest::Capture;
 
 use crate::cell::{
@@ -112,6 +112,33 @@ fn combine(first: Result<(), String>, cleanup: Result<(), String>) -> Result<(),
     }
 }
 
+fn live_identity(
+    options: &StartOptions,
+    branch: &Branch,
+    seed: &Manifest,
+) -> Result<Value, String> {
+    let raw = control(
+        options,
+        "SELECT json_build_object(\
+         'system_identifier', system_identifier::numeric + CASE WHEN system_identifier < 0 \
+         THEN 18446744073709551616 ELSE 0 END, \
+         'database', current_database(), 'data_directory', current_setting('data_directory'), \
+         'server_start_us', (extract(epoch FROM pg_postmaster_start_time()) * 1000000)::bigint) \
+         FROM pg_control_system()",
+    )?;
+    let observed: Value = serde_json::from_str(&raw).map_err(|_| "invalid live trial identity")?;
+    if observed["system_identifier"].as_u64() != Some(seed.system_identifier)
+        || observed["database"].as_str() != Some(options.database.as_str())
+        || observed["data_directory"].as_str() != branch.data_dir.to_str()
+        || !observed["server_start_us"]
+            .as_u64()
+            .is_some_and(|epoch| epoch > 0)
+    {
+        return Err("the ready cell does not identify its owned clone and database".into());
+    }
+    Ok(observed)
+}
+
 fn execute(request: Request) -> Result<(), String> {
     let origin = Instant::now();
     let seed = Manifest::read(&fs::read(&request.manifest).map_err(|e| e.to_string())?)
@@ -195,9 +222,10 @@ fn execute(request: Request) -> Result<(), String> {
                 }
                 None
             };
-            let ready = json!({"event":"ready","attempt":attempt.id,"dataset":attempt.dataset,
+            let ready = json!({"format":"tyn-s006-provision/1","event":"ready","attempt":attempt.id,"dataset":attempt.dataset,
                                "port":port,"socket":options.socket_dir,"clock":clock.trim(),
-                               "mode":request.mode.name(),"seed_manifest_digest":seed.manifest_digest});
+                               "mode":request.mode.name(),"seed_manifest_digest":seed.manifest_digest,
+                               "identity":live_identity(&options, &branch, &seed)?});
             durable(
                 &directory.join("measurement.json"),
                 ready.to_string().as_bytes(),
@@ -237,7 +265,7 @@ fn execute(request: Request) -> Result<(), String> {
                         control_timeout(&options, "CHECKPOINT", 60_000)?;
                         emit(&json!({"event":"checkpoint"}))?;
                     }
-                    "seal" if request.mode == Mode::Log => {
+                    "seal" | "seal client_timeout" if request.mode == Mode::Log => {
                         let start = origin.elapsed().as_nanos();
                         control(&options, "ALTER ROLE tyn_agent NOLOGIN")?;
                         if control(
@@ -249,7 +277,8 @@ fn execute(request: Request) -> Result<(), String> {
                         }
                         // The load ran before SEAL, so decoding is timed from the SEAL request.
                         let mode = CaptureMode {
-                            timed: false,
+                            // Only the driver knows that its client gave up.
+                            timed: command == "seal client_timeout",
                             reduce: true,
                             submitted: Instant::now(),
                         };

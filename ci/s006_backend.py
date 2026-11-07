@@ -38,7 +38,7 @@ from types import SimpleNamespace
 
 from accept_s002 import clean_head, release_build
 from accept_s003 import CellRun, Remote, attempt_path, checked, recorded_dataset, seed_path, seed_receipt
-from accept_s006 import FORMAT, MODES, PROFILE_SEED, artifacts, sha
+from accept_s006 import FORMAT, MODES, PROFILE_SEED, REPORT_BINDING, artifacts, sha
 from s006_driver import (WORKLOAD_LIMIT_S, VERIFIER_WAIT_LIMIT_S, Pending, verify_capture,
                          verify_report)
 
@@ -46,7 +46,7 @@ DATABASE = "tyn_orders"
 VERIFIER = "tyn_verifier"
 # Run by the controller on a sealed, fenced clone. The login can read every table and write none.
 VERIFIER_SQL = (f"CREATE ROLE {VERIFIER} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS; "
-                f"GRANT pg_read_all_data TO {VERIFIER}; GRANT CONNECT ON DATABASE {DATABASE} TO {VERIFIER}; "
+                f"GRANT pg_read_all_data, pg_read_all_settings TO {VERIFIER}; GRANT CONNECT ON DATABASE {DATABASE} TO {VERIFIER}; "
                 f"ALTER ROLE {VERIFIER} SET default_transaction_read_only = on;")
 EXPORTS = {"orders": "id, status, pad FROM public.orders", "s006_unrelated": "id, status FROM public.s006_unrelated"}
 ID = re.compile(r"[0-9a-f]{32}")
@@ -123,6 +123,7 @@ class Measurement(CellRun):
         socket = Path("/tmp") / f"tyn-cell-{self.identity}" / "socket"
         if (event["attempt"] != self.identity or event["dataset"] != f"tyn/workers/{self.identity}"
                 or event["mode"] != self.mode or Path(event["socket"]) != socket
+                or event["format"] != "tyn-s006-provision/1" or not isinstance(event["identity"], dict)
                 or not isinstance(event["clock"], str)
                 or not re.fullmatch(r"[0-9a-f]{64}", event["seed_manifest_digest"])):
             raise ValueError("cell returned another trial's resources")
@@ -325,7 +326,8 @@ def ledger_command(request):
     if action == "fence":
         fence(sql)
         return {"status": "fenced"}
-    if action not in ("open", "seal"):
+    # "hold" and "read" are a seal cut in two, for the case that is killed between the commit and the result.
+    if action not in ("open", "seal", "hold", "read"):
         raise ValueError("unknown ledger operation")
     bound = work / "ledger-boundary.json"
     nonce_path = work / "ledger-nonce"
@@ -346,16 +348,19 @@ def ledger_command(request):
     nonce = nonce_path.read_bytes()
     if len(nonce) != 32:
         raise ValueError("invalid private ledger boundary")
-    if action == "seal":
-        fence(sql)
-    sql(
-        "BEGIN; SET LOCAL synchronous_commit = on; SET LOCAL log_min_error_statement = panic; "
-        "INSERT INTO tyn_capture.markers(kind, attempt_id, generation, nonce, boot_id, pool_load_guid, server_start) "
-        f"VALUES ('{action.upper()}', '{attempt}'::uuid, 0, decode('{nonce.hex()}', 'hex'), "
-        f"'{boot}'::uuid, {guid}, pg_postmaster_start_time()); COMMIT;"
-    )
-    if action == "open":
-        return {"status": "open"}
+    if action != "read":
+        kind = "OPEN" if action == "open" else "SEAL"
+        if kind == "SEAL":
+            fence(sql)
+        sql(
+            "BEGIN; SET LOCAL synchronous_commit = on; SET LOCAL log_min_error_statement = panic; "
+            "INSERT INTO tyn_capture.markers"
+            "(kind, attempt_id, generation, nonce, boot_id, pool_load_guid, server_start) "
+            f"VALUES ('{kind}', '{attempt}'::uuid, 0, decode('{nonce.hex()}', 'hex'), "
+            f"'{boot}'::uuid, {guid}, pg_postmaster_start_time()); COMMIT;"
+        )
+    if action in ("open", "hold"):
+        return {"status": "open" if action == "open" else "held"}
 
     services = "[sealed]\n" + f"host={work / 'socket'}\nport={port}\nuser=tyn_control\ndbname={DATABASE}\n"
     if mode == "key":
@@ -379,10 +384,17 @@ def ledger_command(request):
              "LC_ALL": "C", "PGSERVICEFILE": str(service)},
     )
     if output.returncode:
+        if output.returncode == 3 and (work / "report.json").is_file():
+            bind_report(work, attempt, mode)
+            if action == "read":
+                return {"status": "incomplete", "reason": "the reader published an incomplete report"}
+        if action == "read":
+            return {"status": "unread", "reason": f"the reader exited {output.returncode} without a report"}
         raise ValueError("trigger reader did not publish complete evidence")
     observed = json.loads(output.stdout)
     if not start < observed["report_fsynced_monotonic_ns"] or host_binding(dataset.split("/", 1)[0]) != (boot, guid):
         raise ValueError("measured host clock or pool changed at seal")
+    bind_report(work, attempt, mode)
     return {"status": "sealed", "seal_ns": start, "fsynced_ns": observed["report_fsynced_monotonic_ns"],
             "clock": boot, "helper_cpu_ns": helper_cpu_ns() - cpu_start}
 
@@ -392,8 +404,8 @@ def helper_cpu_ns():
     return time.process_time_ns() + word_time(children.ru_utime + children.ru_stime)
 
 
-def host_call(host, operation, request, timeout=None):
-    command = host.command("target/pins/python/bin/python3", "-B", "ci/s006_backend.py", operation)
+def host_call(host, operation, request, timeout=None, program="ci/s006_backend.py"):
+    command = host.command("target/pins/python/bin/python3", "-B", program, operation)
     result = subprocess.run(command, input=json.dumps(request), capture_output=True, text=True, timeout=timeout or (660 if operation in ("_prepare", "_export") else 265))
     if result.returncode:
         raise ValueError(f"measured {operation} did not finish")
@@ -410,6 +422,13 @@ def measured_clock():
             "seal_ns": time.monotonic_ns()}
 
 
+def bind_report(work, attempt, mode):
+    """Record which measured attempt published these report bytes."""
+    publish_once(work / "report-binding.json", json.dumps(
+        {"format": REPORT_BINDING, "attempt": attempt, "mode": mode,
+         "report_sha256": sha(work / "report.json")}).encode())
+
+
 def publish_log(request):
     stamp = measured_clock()
     cpu_start = helper_cpu_ns()
@@ -424,7 +443,9 @@ def publish_log(request):
     fd = os.open(work, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(fd)
-        return {**stamp, "fsynced_ns": time.monotonic_ns(), "helper_cpu_ns": helper_cpu_ns() - cpu_start}
+        fsynced = time.monotonic_ns()
+        bind_report(work, request["attempt"], "log")
+        return {**stamp, "fsynced_ns": fsynced, "helper_cpu_ns": helper_cpu_ns() - cpu_start}
     finally:
         os.close(fd)
 
@@ -495,6 +516,12 @@ def read_report(cell, directory, context):
         report.flush()
         os.fsync(report.fileno())
     stamp = {"run_id": context["run_id"], "attempt": cell.identity, "report_sha256": sha(path)}
+    command = cell.host.command("cat", "--", cell.socket.parent / "report-binding.json")
+    published = subprocess.run(command, check=True, capture_output=True, timeout=90).stdout
+    if json.loads(published) != {"format": REPORT_BINDING, "attempt": cell.identity, "mode": context["mode"],
+                                 "report_sha256": stamp["report_sha256"]}:
+        raise ValueError("the copied report is not the one this attempt published")
+    publish_once(directory / "report-binding.json", published)
     verify_capture(path, cell.identity, context["mode"])
     return stamp
 
@@ -1000,11 +1027,17 @@ def main(args):
         return 2
     operation, = args
     try:
-        request = json.load(sys.stdin)
+        # "_hold" keeps its input open, so it reads only the request line.
+        request = json.loads(sys.stdin.readline()) if operation == "_hold" else json.load(sys.stdin)
         if operation == "_ledger":
             receipt = ledger_command(request)
         elif operation == "_clock":
             receipt = measured_clock()
+        elif operation == "_hold":
+            # The seal stops here, after its commit. Its caller is killed, which closes this session.
+            print(json.dumps(ledger_command({**request, "action": "hold"})), flush=True)
+            sys.stdin.read()
+            return 0
         elif operation == "_publish_log":
             receipt = publish_log(request)
         elif operation == "_prepare":

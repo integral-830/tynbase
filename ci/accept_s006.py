@@ -42,6 +42,7 @@ LOSERS = {"wide_rows": {"rows": 1_000_000, "row_width_bytes": 2048},
 CHECKS = ("G09", "G10", "N17", "N21", "N22", "N23", "ledger_protections", "commit_before_result",
           "R4", "R6", "prior_gates", "undo")
 FORMAT = "tyn-s006-measurement/1"
+REPORT_BINDING = "tyn-s006-report-binding/1"
 DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
