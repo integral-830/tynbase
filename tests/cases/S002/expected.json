@@ -188,26 +188,105 @@
         "no snapshot is published",
         "the seed is unusable: anything that reads or verifies it as a seed refuses it"
       ]
+    },
+    {
+      "id": "signed_manifest",
+      "from": "S002 card, observable result 'a signed manifest'; founder decision of 29 December 2026 that it is signed now; reasons from the approved signing interface",
+      "check": "python3 tools/oracle/check_seed_signature.py MANIFEST TRUSTED_KEYS (openssl, not the product's code)",
+      "expected": [
+        "seed build writes the manifest and MANIFEST.sig, format tyn-seed-signature/1",
+        "the signature is Ed25519 over the exact bytes of the manifest file, by a key whose id is in the trusted file",
+        "seed verify exits 0, openssl accepts the signature, and a branch starts from the seed"
+      ],
+      "refusals": [
+        {
+          "id": "missing_signature",
+          "inject": "remove MANIFEST.sig",
+          "error": "seed_mismatch: no signature",
+          "expected": "refused before any manifest field is used and before any clone: no new dataset, clone, socket or server process"
+        },
+        {
+          "id": "unknown_key",
+          "inject": "sign with a key that is not in the trusted file",
+          "error": "seed_mismatch: unknown signing key",
+          "expected": "refused before any manifest field is used and before any clone: no new dataset, clone, socket or server process"
+        },
+        {
+          "id": "changed_manifest_byte",
+          "inject": "change one character inside a field value of the manifest, so that it stays JSON and its digest no longer holds",
+          "error": "seed_mismatch: manifest bytes changed",
+          "expected": "refused before any manifest field is used and before any clone: no new dataset, clone, socket or server process"
+        },
+        {
+          "id": "changed_signature_byte",
+          "inject": "change one hex digit of signature in MANIFEST.sig",
+          "error": "seed_mismatch: signature does not match the manifest",
+          "expected": "refused before any manifest field is used and before any clone: no new dataset, clone, socket or server process"
+        },
+        {
+          "id": "redigested_manifest",
+          "inject": "change a field and recompute manifest_digest, keep the old signature; it cannot be told apart from a changed signature",
+          "error": "seed_mismatch: signature does not match the manifest",
+          "expected": "refused before any manifest field is used and before any clone: no new dataset, clone, socket or server process"
+        },
+        {
+          "id": "key_open_to_others",
+          "inject": "seed build with the signing key file at mode 0640, and again at 0604",
+          "error": "seed_mismatch: signing key is open to other users",
+          "expected": "seed build refuses before creating anything: no dataset, snapshot, manifest, signature file or server process"
+        },
+        {
+          "id": "build_without_key",
+          "inject": "seed build with TYN_SEED_SIGNING_KEY unset",
+          "error": "seed_mismatch: no signing key",
+          "expected": "seed build refuses before creating anything: no dataset, snapshot, manifest, signature file or server process"
+        },
+        {
+          "id": "no_trusted_keys",
+          "inject": "read the seed with TYN_SEED_TRUSTED_KEYS unset",
+          "error": "seed_mismatch: no trusted keys",
+          "expected": "refused before any manifest field is used and before any clone: no new dataset, clone, socket or server process"
+        },
+        {
+          "id": "trusted_keys_unreadable",
+          "inject": "trusted file missing, and again with a line that is not 64 hex characters",
+          "error": "seed_mismatch: trusted keys cannot be read",
+          "expected": "refused before any manifest field is used and before any clone: no new dataset, clone, socket or server process"
+        },
+        {
+          "id": "trusted_keys_in_dataset",
+          "inject": "trusted file placed under the seed dataset",
+          "error": "seed_mismatch: trusted keys are inside the seed dataset",
+          "expected": "refused before any manifest field is used and before any clone: no new dataset, clone, socket or server process"
+        },
+        {
+          "id": "signing_key_in_repository_or_dataset",
+          "inject": "seed build with the signing key under a Git work tree, and again under the seed dataset",
+          "error": "seed_mismatch: signing key is in a repository or the seed dataset",
+          "expected": "seed build refuses before creating anything: no dataset, snapshot, manifest, signature file or server process"
+        },
+        {
+          "id": "not_a_signature_file",
+          "inject": "MANIFEST.sig replaced by text that is not the signature format",
+          "error": "seed_mismatch: not a signature file",
+          "expected": "refused before any manifest field is used and before any clone: no new dataset, clone, socket or server process"
+        }
+      ]
     }
   ],
   "earlier_cases": {
     "from": "Cases run for the first time: none. Earlier cases still run. K01 to K20 through the oracle. BM-01.c",
     "command": "python tools/oracle/check.py all",
     "records": "fixtures/kcases, unchanged",
-    "expected": {"exit_code": 0, "status": "match", "oracle_cases_correct": 20, "false_passes": 0}
+    "expected": {
+      "exit_code": 0,
+      "status": "match",
+      "oracle_cases_correct": 20,
+      "false_passes": 0
+    }
   },
   "not_cases": "Budgets (BM-12.b, BM-01.c timing) and the losing case (S026) are not expected results of this file.",
   "open": [
-    {
-      "id": "signed_manifest",
-      "blocks_pass": true,
-      "quotes": [
-        "S002 card, observable result: 'and a signed manifest that names the exact log position where every branch begins'",
-        "DATA_STRUCTURES seed manifest: '| `manifest_digest` | digest | no | Over all fields above |', and no signature field, signer or key is listed",
-        "S002 card, instruction 6: 'Write the manifest with C0, system identifier, version, configuration digest and catalog digest.'"
-      ],
-      "expected": "The card says signed. A digest alone is not a signature, because anyone who changes the file can compute it again. The observable result is not shown until the manifest has a signature that fails on any change, or the owner of the card decides that signed means manifest_digest and changes the text."
-    },
     {
       "id": "digest_inputs",
       "quote": "'Over all fields above' and 'Compared at start and seal'. The byte encoding of manifest_digest and the inputs of the catalog, role, config, publication and build digests are not defined, so no literal digest is expected here."
