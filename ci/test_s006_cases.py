@@ -1,0 +1,315 @@
+"""Pure tests for the S006 K-case runner. No SSH, server or database is started."""
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+import uuid
+from contextlib import ExitStack
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import s006_cases as cases
+from accept_s006 import sha
+from s006_host import Pending
+
+BINDING = "tyn-s006-report-binding/1"
+ATTEMPT = str(uuid.uuid4())
+# Stands in for the independent drive: called with METHOD CASE DIR and options, it leaves truth.json for the marked clone.
+DRIVE = """
+import json, os, pathlib, shlex, sys, uuid
+changes, digest, method, case, root, *options = json.loads(sys.argv[1]), *sys.argv[2:]
+assert options[:3] == ["--db", "tyn_orders", "--host-facts"] and options[3].endswith("host-facts.txt")
+assert os.environ["PGUSER"] == "tyn_control" and os.environ["PATH"].startswith("/pg:")
+if case == "kill-K01":
+    words = shlex.split(options[options.index("--command") + 1])
+    assert words[-7:-4] == ["kill", method, "--run-dir"] and words[-3:] == ["{out}", "{attempt}", "{ack}"]
+root = pathlib.Path(root)
+marker = json.loads((root / "provisions" / method / f"{case}.json").read_text())
+assert marker["attempt"] is None and os.environ["PGPORT"] == "50123" and os.environ["PGHOST"].endswith("socket")
+folder = root / method / case
+folder.mkdir(parents=True)
+truth = {"format": "tyn-s006-truth/1", "method": method, "scenario": case, "attempt": str(uuid.uuid4()),
+         "live_identity": marker["provision"]["identity"], "script_sha256": digest, **changes}
+if "missing" not in changes:
+    (folder / "truth.json").write_text(json.dumps(truth))
+sys.exit(changes.get("exit", 0))
+"""
+
+
+def fake_drive(scenario, **changes):
+    return [sys.executable, "-c", DRIVE, json.dumps(changes), cases.case_input(scenario)[0]]
+
+
+def encoded(value):
+    raw = str(value).encode()
+    return ((23).to_bytes(4, "big") + len(raw).to_bytes(4, "big") + raw).hex()
+
+
+def ledger_report(mode, key="7", last="1"):
+    row = {"relation": 42, "encoded": encoded(key)}
+    columns = [{"name": "id", "type_oid": 20}, {"name": "status", "type_oid": 23}, {"name": "pad", "type_oid": 25}]
+    return {"format": "tyn-rival-facts/1", "mode": mode, "capture_status": "complete", "touched": [row],
+            "differences": [row], "relations": [{"oid": 42, "schema": "public", "name": "orders", "columns": columns}],
+            "keys": [{"key": row, "first": [key, "0", "p"], "last": [key, last, "p"]}]}
+
+
+class FakeHost:
+    """Records every call, and keeps each started clone present until its cell context ends."""
+
+    def __init__(self, folder, report=ledger_report, fail=None):
+        self.calls, self.live, self.report, self.fail, self.stuck = [], set(), report, fail, False
+        self.context = {"run_id": "b" * 32, "sha": "c" * 40, "host_facts_sha256": "d" * 64,
+                        "run_dir": str(folder / "run"), "root": str(folder / "root"), "target": {},
+                        "build": {"seeds": {mode: {"seed_id": mode, "manifest_digest": "e" * 64}
+                                            for mode in ("log", "key", "append", "summary")}}}
+        for name in ("run", "root"):
+            (folder / name).mkdir()
+
+    def start(self, stack, request, _host, _pg_bin, mode, attempt, output, label):
+        self.calls.append(("start", request["attempt"], attempt))
+        self.live.add(attempt)
+        stack.callback(self.live.discard, attempt)
+        provision = {"format": "tyn-s006-provision/1", "event": "ready", "mode": mode, "attempt": attempt,
+                     "dataset": f"tyn/workers/{attempt}", "port": 50123, "seed_manifest_digest": "e" * 64,
+                     "identity": {"system_identifier": 7, "database": "tyn_orders", "server_start_us": 9,
+                                  "data_directory": f"/tyn/workers/{attempt}/data"}}
+        (output / f"{label}.json").write_text(json.dumps(provision))
+        return SimpleNamespace(identity=attempt, port=50123, mode=mode, provision=provision, host=self,
+                               socket=Path("/remote") / attempt / "socket",
+                               command_response=lambda name, _: self.step(name),
+                               clean=lambda: self.step("clean")), provision["dataset"]
+
+    def step(self, name):
+        self.calls.append((name,))
+        if name == self.fail:
+            raise subprocess.TimeoutExpired(name, 1)
+
+    def call(self, _host, operation, request, timeout=None, program=None):
+        self.step(operation)
+        if operation == "_flushed":
+            return "0/2A"
+        return {}
+
+    def ledger(self, _cell, _pg_bin, _mode, action, **_):
+        self.step(action)
+        if action == "seal" and self.report(_mode)["capture_status"] == "incomplete":
+            raise ValueError("measured _ledger did not finish")
+
+    def copy(self, cell, output):
+        report = output / "report.json"
+        report.write_text(json.dumps(self.report(cell.mode)))
+        (output / "report-binding.json").write_text(json.dumps(
+            {"format": BINDING, "attempt": cell.identity, "mode": cell.mode, "report_sha256": sha(report)}))
+
+    def cleanup(self, _request):
+        self.calls.append(("cleanup",))
+        return {"absence_confirmed": not self.live and not self.stuck}
+
+    def patched(self):
+        stack = ExitStack()
+        for name, value in (("remote", lambda _: (self, Path("/pg"))), ("start_cell", self.start),
+                            ("host_call", self.call), ("ledger", self.ledger), ("copy_report", self.copy),
+                            ("cleanup", self.cleanup)):
+            stack.enter_context(patch.object(cases, name, value))
+        stack.enter_context(patch.object(cases.time, "sleep", lambda _: None))
+        stack.enter_context(patch.object(cases.reclaim, "__defaults__", (0,)))
+        return stack
+
+    def names(self):
+        return [call[0] for call in self.calls]
+
+
+class CaseRunner(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name).resolve()
+
+    def test_every_due_case_has_an_input_and_a_supported_fault(self):
+        self.assertEqual(len(cases.SCENARIOS), 17)
+        for scenario in (*cases.SCENARIOS, "kill-K01"):
+            digest, fault = cases.case_input(scenario)
+            self.assertEqual(len(digest), 64)
+            self.assertEqual(fault is not None, scenario in ("K13", "K14"))
+
+    def test_a_case_is_graded_from_its_bound_report_and_never_repeated(self):
+        host = FakeHost(self.folder)
+        with host.patched():
+            rows = cases.run_all(host.context, ["key"], ["K01"], fake_drive("K01"))
+            self.assertEqual((rows["key/K01"]["status"], rows["key/K01"]["verdict"]), ("graded", "PASS"))
+            self.assertEqual(host.names(), ["start", "start", "fence", "open", "seal", "clean", "clean", "cleanup"])
+            self.assertEqual(cases.run_all(host.context, ["key"], ["K01"], fake_drive("K01")), rows)
+            self.assertEqual(host.names().count("start"), 2)
+
+    def test_a_key_outside_the_policy_fails(self):
+        host = FakeHost(self.folder, lambda mode: ledger_report(mode, key="8"))
+        with host.patched():
+            row = cases.run_all(host.context, ["append"], ["K01"], fake_drive("K01"))["append/K01"]
+        self.assertEqual((row["verdict"], row["reason"]), ("FAIL", "key_not_allowed"))
+
+    def test_an_incomplete_ledger_report_is_unknown(self):
+        host = FakeHost(self.folder, lambda mode: {"format": "tyn-rival-facts/1", "mode": mode,
+                                                   "capture_status": "incomplete", "reason": "gap"})
+        with host.patched():
+            row = cases.run_all(host.context, ["summary"], ["K01"], fake_drive("K01"))["summary/K01"]
+        self.assertEqual((row["status"], row["verdict"]), ("graded", "UNKNOWN"))
+
+    def test_the_witness_is_another_clone_without_a_verdict(self):
+        host = FakeHost(self.folder)
+        with host.patched():
+            rows = cases.run_all(host.context, ["append"], ["K05", "K05-witness"], fake_drive("K05"))
+        self.assertEqual(rows["append/K05-witness"]["status"], "witnessed")
+        self.assertNotIn("verdict", rows["append/K05-witness"])
+        self.assertFalse((self.folder / "root/append/K05-witness/report.json").exists())
+        homes = {json.loads((self.folder / f"root/provisions/append/{name}.json").read_text())
+                 ["provision"]["identity"]["data_directory"] for name in ("K05", "K05-witness")}
+        self.assertEqual(len(homes), 2)
+
+    def test_a_client_timeout_is_named_at_the_log_seal(self):
+        host = FakeHost(self.folder)
+        with host.patched():
+            for scenario in ("K13", "K01"):
+                cases.run_all(host.context, ["log"], [scenario], fake_drive(scenario))
+        self.assertEqual([name for name in host.names() if name.startswith("seal")], ["seal client_timeout", "seal"])
+        session = (cases.ROOT / "crates/tyn-cli/src/cell_session.rs").read_text()
+        self.assertIn('"seal" | "seal client_timeout"', session)
+
+    def test_a_failed_or_timed_out_case_is_cleaned_and_stays_pending(self):
+        for number, step in enumerate(("open", "seal", "clean")):
+            with self.subTest(step=step):
+                folder = self.folder / str(number)
+                folder.mkdir()
+                host = FakeHost(folder, fail=step)
+                with host.patched():
+                    row = cases.run_all(host.context, ["append"], ["K01"], fake_drive("K01"))["append/K01"]
+                self.assertEqual(row["status"], "pending")
+                self.assertNotIn("verdict", row)
+                self.assertEqual((host.names()[-1], host.live), ("cleanup", set()))
+                self.assertFalse((folder / "root/append/K01/report.json").exists())
+
+    def test_without_a_matching_truth_the_case_is_pending(self):
+        for number, changes in enumerate(({"missing": True}, {"exit": 3}, {"script_sha256": "0" * 64},
+                                          {"format": "tyn-s006-execution/1"}, {"live_identity": {}})):
+            with self.subTest(changes=changes):
+                folder = self.folder / str(number)
+                folder.mkdir()
+                host = FakeHost(folder)
+                with host.patched():
+                    row = cases.run_all(host.context, ["append"], ["K01"], fake_drive("K01", **changes))["append/K01"]
+                self.assertEqual(row["status"], "pending")
+                self.assertNotIn("seal", host.names())
+                self.assertEqual((host.names()[-1], host.live), ("cleanup", set()))
+                self.assertFalse((folder / "root/append/K01/report.json").exists())
+
+    def test_leftovers_stop_the_run_before_the_next_case(self):
+        host = FakeHost(self.folder)
+        host.stuck = True
+        with host.patched(), self.assertRaises(cases.Leftover):
+            cases.run_all(host.context, ["append"], ["K01", "K02"], fake_drive("K01"))
+        rows = json.loads((self.folder / "run/kcases.json").read_text())
+        self.assertEqual(list(rows), ["append/K01"])
+        self.assertEqual(rows["append/K01"]["status"], "pending")
+
+    def test_an_interrupted_case_is_reclaimed_and_not_rerun(self):
+        host = FakeHost(self.folder)
+        (self.folder / "run/append/K01").mkdir(parents=True)
+        with host.patched():
+            row = cases.run_all(host.context, ["append"], ["K01"], fake_drive("K01"))["append/K01"]
+        self.assertEqual((row["status"], host.names()), ("pending", ["cleanup"]))
+
+    def killed(self, found):
+        """Drive a kill case: the first method call is killed holding the seal, the second recovers it."""
+        host, held = FakeHost(self.folder), []
+        out, ack = self.folder / "out.json", self.folder / "ack.json"
+
+        class Killed(BaseException):
+            pass
+
+        class Held:
+            def wait(self, timeout):
+                raise Killed
+
+            def kill(self):
+                host.calls.append(("released",))
+
+        def hold(_host, request):
+            host.calls.append(("hold", request["mode"]))
+            return Held()
+
+        def call(_host, operation, request, timeout=None, program=None):
+            host.step(operation if operation != "_ledger" else request["action"])
+            return "0/2A" if operation == "_flushed" else found
+
+        def drive(_command, _context, method, _scenario, cell, *_):
+            held.append(cell.identity)
+            with self.assertRaises(Killed):
+                cases.kill(host.context, method, out, ATTEMPT, ack)
+            self.assertEqual(json.loads(ack.read_text()), {"attempt": ATTEMPT, "commit_lsn": "0/2A"})
+            self.assertFalse(out.exists())
+            cases.kill(host.context, method, out, ATTEMPT, ack)
+            with self.assertRaisesRegex(ValueError, "another attempt"):
+                cases.kill(host.context, method, out, str(uuid.uuid4()), ack)
+
+        def bound(_root, _method, _scenario, _attempt):
+            return {"provision": {}}
+
+        with host.patched(), patch.object(cases, "drive", drive), patch.object(cases, "hold_seal", hold), \
+                patch.object(cases, "host_call", call), patch.object(cases, "bind_execution", bound), \
+                patch.object(cases, "bound_capture", lambda _binding, path: json.loads(path.read_text())), \
+                patch.object(cases, "grade_capture", lambda capture, *_: ("PASS", None, ["7"])
+                             if capture["capture_status"] == "complete" else ("UNKNOWN", None, None)):
+            row = cases.run_all(host.context, ["append"], ["kill-K01"], [])["append/kill-K01"]
+        self.assertEqual(row, {"status": "driven"})
+        self.assertEqual(host.names(), ["start", "open", "hold", "_flushed", "released", "read", "clean", "cleanup"])
+        result = json.loads(out.read_text())
+        self.assertEqual((result["attempt"], result["capture_attempt"]), (ATTEMPT, held[0]))
+        return result
+
+    def test_a_killed_attempt_is_read_again_and_answers_from_that_read(self):
+        result = self.killed({"status": "sealed"})
+        self.assertEqual((result["status"], result["verdict"], result["touched"]), ("complete", "PASS", ["7"]))
+
+    def test_a_killed_attempt_that_cannot_be_read_is_unknown_with_the_reason(self):
+        result = self.killed({"status": "unread", "reason": "the reader exited 1 without a report"})
+        self.assertEqual((result["status"], result["verdict"], result["reason"]),
+                         ("incomplete", "UNKNOWN", "the reader exited 1 without a report"))
+
+    def test_the_log_kill_case_stays_pending_with_its_reason(self):
+        host = FakeHost(self.folder)
+        with host.patched():
+            row = cases.run_all(host.context, ["log"], ["kill-K01"], [])["log/kill-K01"]
+        self.assertEqual(row["status"], "pending")
+        self.assertIn("cell process", row["reason"])
+        self.assertEqual(host.live, set())
+
+    def test_the_drive_is_given_the_kill_command(self):
+        host = FakeHost(self.folder)
+        with host.patched():
+            row = cases.run_all(host.context, ["append"], ["kill-K01"], fake_drive("kill-K01"))["append/kill-K01"]
+        self.assertEqual(row, {"status": "driven"})
+
+    def test_a_timed_out_drive_is_asked_to_stop_and_nothing_is_sealed(self):
+        host, marker = FakeHost(self.folder), self.folder / "stopped"
+        command = [sys.executable, "-c", "import pathlib, signal, sys, time\n"
+                   f"signal.signal(signal.SIGTERM, lambda *_: (pathlib.Path({str(marker)!r}).touch(), sys.exit(4)))\n"
+                   "time.sleep(60)"]
+        with host.patched(), patch.object(cases, "DRIVE_LIMIT_S", 2):
+            row = cases.run_all(host.context, ["append"], ["K01"], command)["append/K01"]
+        self.assertTrue(marker.exists())
+        self.assertEqual(row["status"], "pending")
+        self.assertNotIn("seal", host.names())
+        self.assertEqual(host.live, set())
+
+    def test_a_cleanup_error_ends_the_run_and_records_it(self):
+        host = FakeHost(self.folder)
+
+        def broken(_request):
+            raise ValueError("invalid trial inventory")
+
+        with host.patched(), patch.object(cases, "cleanup", broken), self.assertRaises(cases.Leftover):
+            cases.run_all(host.context, ["append"], ["K01", "K02"], fake_drive("K01"))
+        recovery = json.loads((self.folder / "run/append/K01/recovery.json").read_text())
+        self.assertEqual((recovery["absence_confirmed"], recovery["error"]), (False, "ValueError"))
