@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 import accept
 from accept import DATABASE, Accept, Stop
@@ -87,6 +88,11 @@ class S001(Accept):
 
     def preflight(self, host, facts):
         against = super().preflight(host, facts)
+        if self.local:  # one server: the side-by-side pairs are a timing check
+            self.summary["postgres"] = {
+                "fsync": self.summary["server"]["fsync"],
+                "interrupted_run": "SIGKILL of the harness process group; the server keeps running"}
+            return against
         reason = self.second_server()
         self.beside = not reason
         reasons = [reason] if reason else []
@@ -116,8 +122,8 @@ class S001(Accept):
         return None
 
     def load(self, extra=None):
-        rows = 10000 if self.dry else accept.FULL_ROWS
-        size = ["--rows", str(rows)] if self.dry else ["--full"]
+        rows = 10000 if self.dry or self.local else accept.FULL_ROWS
+        size = ["--rows", str(rows)] if self.dry or self.local else ["--full"]
         line = self.tool("load", [self.py, "-B", "fixtures/orders/generate.py", "--database", DATABASE, *size], extra)
         if line["status"] != "match":
             raise Stop(line["status"], "the fixture could not be loaded")
@@ -187,6 +193,7 @@ class S001(Accept):
             self.open.append("the side-by-side pairs were not run: no second server")
             return
         if self.load() != self.load(SECOND):
+            self.kind = "correctness"
             raise Stop("mismatch", "the side-by-side fixtures have different checksums")
         cores = sorted(set(filter(None, json.loads(self.sql("cores", CORES)))),
                        key=lambda threads: int(re.split("[,-]", threads)[0]))
@@ -227,6 +234,8 @@ class S001(Accept):
     def bm00b(self):
         if not super().bm00b():
             return
+        if self.local or self.host == accept.REDUCED:
+            return
         # The demonstration of the card: `compare` must fail the injected delay too.
         status = self.compare("bm00b-delay-compare", self.folders["bm00b-delay-01"])["status"]
         if self.dry or status == "mismatch":
@@ -247,7 +256,7 @@ class S001(Accept):
         before = set(self.run_folders())
         try:
             out = self.interrupt(self.bench("run", "BM-00", "--profile", "P0", "--host",
-                                            "dry" if self.dry else self.host, "--database", DATABASE, *self.short()),
+                                            self.bench_host(), "--database", DATABASE, *self.short()),
                                  self.env, self.root)
             (self.stage / "logs" / "interrupted.log").write_text(self.scrub(out), encoding="utf-8")
             new = [f for f in self.run_folders() if f not in before]
@@ -264,6 +273,24 @@ class S001(Accept):
             entry["status"] = "failed"
         finally:
             self.collect()
+
+    def previous_build(self):
+        """The card's undo: without the comparison command, K01 and K02 of the previous build still hold.
+
+        K15 is first due at S007.
+        """
+        with tempfile.TemporaryDirectory(prefix="tyn-previous-") as temporary:
+            tree = Path(temporary) / "tree"
+            self.ask("previous-build-add", ["git", "worktree", "add", "--detach", tree, accept.PREVIOUS["revision"]])
+            try:
+                for case in ("K01", "K02"):
+                    line = self.tool(f"previous-{case}", [self.py, "-B", tree / "tools/oracle/check.py", case.lower()])
+                    if line["status"] != "match":
+                        raise Stop(line["status"], f"the previous build does not hold {case}")
+            finally:
+                self.ask("previous-build-remove", ["git", "worktree", "remove", "--force", tree])
+        self.summary["previous_build"] = {**accept.PREVIOUS, "cases": ["K01", "K02"],
+                                          "not_due": {"K15": "S007"}}
 
     def record_writing(self):
         """The component limit of the card: writing the run record adds under 1 ms per run.
@@ -286,7 +313,9 @@ class S001(Accept):
                 raise Stop("mismatch", f"undo left on the second server: {left}")
         super().undo()
 
-    STEPS = (load, Accept.cases, aa_groups, side_by_side, bm00b, interrupted, record_writing, undo)
+    STEPS = (load, Accept.cases, aa_groups, side_by_side, bm00b, interrupted, record_writing, previous_build, undo)
+    LOCAL_STEPS = (load, Accept.cases, bm00b, interrupted, previous_build, undo)
+    TIMING_STEPS = ("aa_groups", "side_by_side", "record_writing")
 
 
 if __name__ == "__main__":

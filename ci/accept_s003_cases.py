@@ -1,4 +1,4 @@
-"""Compare branch fixture facts while verdict coverage remains pending."""
+"""Close each branch case by its final rows against stock. No branch verdict is issued yet."""
 
 import json
 import subprocess
@@ -6,7 +6,7 @@ import sys
 from types import SimpleNamespace
 from pathlib import Path
 
-from accept import ROOT, Stop
+from accept import ROOT, Stop, verify_seed_manifest
 from accept_s003 import fixture_directory, seed_path
 from accept_s004 import (CASES, FAULTS, capture_case, check_case, fixture, initial_rows,
                          observed_trace, position, verified_rows, verify_sql)
@@ -20,11 +20,11 @@ def oracle_table(rows):
 
 
 def branch_fixture_agreement(capture, initial, rows, run, status):
-    # The fixture facts have independent row and WAL checks. No writer identity history or
-    # interval-wide write fence is available, so this runner cannot issue a branch verdict.
+    # The case closes on final rows equal to stock. No writer identity history or interval-wide
+    # write fence is available, so the verdict itself stays UNKNOWN.
     result = {"status": "pending", "verdict": "UNKNOWN", "reason": "coverage_incomplete",
               "fixture_facts": "pending"}
-    if status != "match":
+    if status != "match" or run["changes"] is None:
         return result
     changes = compare(oracle_table(initial), oracle_table(rows))
     keys = []
@@ -37,7 +37,7 @@ def branch_fixture_agreement(capture, initial, rows, run, status):
             raise ValueError("noncanonical captured bigint key")
         keys.append(key)
     if changes == run["changes"] and sorted(keys, key=int) == run["committed_keys"]:
-        result["fixture_facts"] = "match"
+        result.update(status="match", fixture_facts="match")
     else:
         result.update(status="mismatch", fixture_facts="mismatch")
     return result
@@ -46,6 +46,7 @@ def branch_fixture_agreement(capture, initial, rows, run, status):
 def run_branch(directory, pg_bin, database, seed, label, receipt=None):
     path = fixture_directory(directory)
     options = SimpleNamespace(pg_bin=pg_bin, database=database, seed=seed)
+    verify_seed_manifest(ROOT / seed_path(seed))
     manifest = json.loads((ROOT / seed_path(seed)).read_text())
     orders = [table for table in manifest["tables"] if table["schema"] == "public" and table["name"] == "orders"]
     if len(orders) != 1 or orders[0]["identity"] != "full" or manifest["capture"]["kind"] != "log":

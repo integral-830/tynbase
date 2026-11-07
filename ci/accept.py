@@ -18,6 +18,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -98,8 +99,12 @@ def small_host_size(facts):
 class Accept:
     STEP = "S000"  # names the folder of the results; ci/accept_s001.py changes it
 
-    def __init__(self, root=ROOT, dry=False, run=system, python_version=platform.python_version()):
+    LOCAL_STEPS = ()  # steps that need only a PostgreSQL server: no host setup, ZFS or load host
+    local = False
+
+    def __init__(self, root=ROOT, dry=False, run=system, python_version=platform.python_version(), local=False):
         self.root, self.dry, self.run, self.python_version = root, dry, run, python_version
+        self.local = local
         attempt = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         self.attempt = f"{attempt}-{os.getpid()}"
         self.stage = root / "target" / "ci" / "accept" / self.attempt
@@ -180,7 +185,7 @@ class Accept:
         home = self.results / ("S001" if paired else "S000")
         try:
             line = self.tool(name, self.bench("run", benchmark, "--profile", "P0", "--host",
-                                              "dry" if self.dry else self.host, "--database", DATABASE, *options))
+                                              self.bench_host(), "--database", DATABASE, *options))
             folder = self.root / line["run_dir"] if line.get("run_dir") else None
             if folder is None or folder.parent != home:
                 raise Stop(line["status"] if line["status"] in ("usage", "unfinished") else "unfinished",
@@ -192,11 +197,12 @@ class Accept:
             raise Stop(line["status"], f"{name}: {record.get('note')}")
         if record.get("status") != line["status"]:
             raise Stop("unfinished", f"{name}: run.json and the last line disagree")
-        if not self.dry:
+        if not (self.dry or self.local):
             if record.get("shortened") is not False or record.get("not_evidence") != []:
                 # Such a run can show neither a pass nor a fault.
                 raise Stop("inconclusive", f"{name}: the record says it is not evidence: "
                                        f"{record.get('not_evidence') or record.get('note')}")
+        if not self.dry:
             if record.get("versions", {}).get("git_sha") != self.sha:
                 raise Stop("mismatch", f"{name}: the run is not of the checked-out commit")
         return line, record
@@ -220,6 +226,8 @@ class Accept:
 
     def preflight(self, host, facts):
         """Every reason against starting. A dry run starts anyway and records them."""
+        if self.local:
+            return self.local_preflight()
         try:
             server = json.loads(self.sql("server", SERVER))
         except Stop as stop:  # no server at the start is a missing prerequisite
@@ -277,6 +285,26 @@ class Accept:
             return []
         return against
 
+    def local_preflight(self):
+        """The pins that decide correctness. The host setup is not one of them."""
+        server = self.summary["server"] = json.loads(self.sql("server", SERVER))
+        pins = tomllib.loads((ROOT / "versions.toml").read_text())
+        self.sha = self.summary["sha"] = self.ask("git-head", ["git", "rev-parse", "HEAD"])
+        dirty = self.ask("git-status", ["git", "status", "--porcelain", "--untracked-files=all", "--", ".",
+                                        ":(exclude)bench/results", ":(exclude)tests/results"])
+        rustc = self.ask("rustc", ["rustc", "-V"]).split()
+        checks = {
+            "the tree has changes": not dirty,
+            f"Python is {self.python_version}, not the pin": self.python_version == pins["python"]["version"],
+            "rustc is not the pin": rustc[1:2] == [pins["rust"]["version"]],
+            f"the server is {server['version']}, not the pin":
+                server["version"].split()[0] == pins["postgresql"]["version"],
+        }
+        return [reason for reason, good in checks.items() if not good]
+
+    def bench_host(self):
+        return "dry" if self.dry or self.local else self.host
+
     # The steps, in order
 
     def loads(self):
@@ -333,11 +361,14 @@ class Accept:
         self.server_test("truncated-export", "test_truncated_export_is_refused")
 
     def short(self):
-        return ["--pairs", "2", "--seconds", "1"] if self.dry else []
+        return ["--pairs", "2", "--seconds", "1"] if self.dry or self.local else []
 
     def miss(self, what, record):
         """A missed timing limit. Wrong rows or checksums are a mismatch on every host."""
-        if self.host != SMALL or {"wrong_row", "checksum"} & set(record.get("detected", [])):
+        if {"wrong_row", "checksum"} & set(record.get("detected", [])):
+            self.kind = "correctness"
+            raise Stop("mismatch", what)
+        if self.host != SMALL:
             raise Stop("mismatch", what)
         self.open.append(f"{what}. Not decided on {SMALL}, repeat on H1")
 
@@ -364,11 +395,14 @@ class Accept:
 
     def bm00b(self):
         """Count from run.json and return False if saturation prevents judging the delay."""
-        counts = {"budget": "BM-00.b", "wrong_row": [], "delay": "not measured" if self.host == REDUCED else []}
-        counts["host"] = self.host or "dry"
+        untimed = self.local or self.host == REDUCED
+        counts = {"budget": "BM-00.b", "wrong_row": [], "delay": "not measured" if untimed else []}
+        counts["host"] = "postgres" if self.local else self.host or "dry"
         injections = (("wrong_row", "wrong-row"), ("delay", "delay:0.10"))
-        # The wrong row is a correctness check. The delay is a timing check, which a reduced host leaves out.
-        for name, inject in injections[:1] if self.host == REDUCED else injections:
+        # The wrong row is a correctness check. The delay is a timing check, which some runs leave out.
+        for name, inject in injections[:1] if untimed else injections:
+            if name == "delay":
+                self.kind = "timing"
             # A wrong-row run takes no timing options.
             options = [] if name == "wrong_row" else self.short()
             for number in range(1, INJECTIONS + 1):
@@ -400,6 +434,49 @@ class Accept:
             raise Stop("mismatch", f"undo left: {left}")
 
     STEPS = (loads, scripts, cases, broken_k02, killed_server, truncated_export, bm00a, bm00b, undo)
+    TIMING_STEPS = ("bm00a",)
+    late = None  # a timing stop that waits for the correctness steps
+    kind = "correctness"  # what the running step judges; its open items and stops count there
+
+    def skips(self, host, step):
+        if self.local:
+            return step not in self.LOCAL_STEPS
+        return host == REDUCED and step is Accept.bm00a
+
+    def run_steps(self, host, found):
+        """Run the steps. A stop in a timing step is returned at the end, so the correctness steps still run."""
+        late = self.late = None
+        for step in self.STEPS:
+            if self.skips(host, step):
+                continue
+            if late and step.__name__ in self.TIMING_STEPS:
+                continue  # a later timing step reads what the stopped one should have left
+            entry = {"step": step.__name__, "done": False}
+            self.summary["steps"].append(entry)
+            planned = self.kind = "timing" if step.__name__ in self.TIMING_STEPS else "correctness"
+            opened = len(self.open)
+            gap = {"correctness": "pending", "timing": "inconclusive"}
+            try:
+                step(self)
+                entry["done"] = True
+                state = gap[self.kind] if len(self.open) > opened else "match"
+            except Stop as stop:
+                state = "mismatch" if stop.status == "mismatch" else gap[self.kind]
+                if self.kind != "timing":
+                    found[self.kind].append(state)
+                    if late and late.status == "mismatch":
+                        raise late from stop
+                    raise
+                if not late or stop.status == "mismatch":
+                    late = self.late = stop
+            if planned != self.kind:
+                found[planned].append("match")  # that part of the step was complete
+            found[self.kind].append(state)
+            self.write("accept.json", self.summary)
+        return late
+
+    def due(self, host):
+        return sum(not self.skips(host, step) for step in self.STEPS)
 
     def accept(self, host=None, facts=None):
         """Run everything and return the status. A dry run can never return `match`."""
@@ -409,10 +486,14 @@ class Accept:
         if host == REDUCED:  # said in every result, so that it is never read as a pass on H1
             scope = {"host": REDUCED, "scope": "correctness-only", "not_measured": NOT_MEASURED}
             self.summary.update(scope)
+        elif self.local:
+            scope = {"host": "postgres", "scope": "correctness-only", "not_measured": "every timing limit"}
+            self.summary.update(scope)
         elif host == SMALL:
             scope = {"host": SMALL, "scope": "small-host"}
             self.summary.update(scope)
-        status, problem, started = "match", None, False
+        status, problem, started, finished = "match", None, False, False
+        found = {"correctness": [], "timing": []}
         try:
             against = self.preflight(host, facts)
             if against:
@@ -420,23 +501,28 @@ class Accept:
             started = True
             if facts:
                 shutil.copyfile(facts, self.stage / "host-facts.txt")
-            for step in self.STEPS:
-                if host == REDUCED and step is Accept.bm00a:
-                    continue
-                entry = {"step": step.__name__, "done": False}
-                self.summary["steps"].append(entry)
-                step(self)
-                entry["done"] = True
-                self.write("accept.json", self.summary)
+            late = self.run_steps(host, found)
+            finished = True
+            if late:
+                status, problem = late.status, str(late)
         except Stop as stop:
             status, problem = stop.status, str(stop)
         except BaseException as error:  # never a verdict
             status, problem = "unfinished", f"{type(error).__name__}: {error}"
-        if status == "match" and (self.open or self.dry):
-            status, problem = "inconclusive", "; ".join(self.open) or "a dry run is not evidence"
+            if self.late and self.late.status == "mismatch":  # what was already found stays found
+                status, problem = "mismatch", f"{self.late}; then {problem}"
+        if status == "match" and (self.open or self.dry or self.local):
+            status, problem = "inconclusive", "; ".join(self.open) or (
+                "a dry run is not evidence" if self.dry else "no timing limit was measured")
         if problem:
             problem = self.scrub(problem)
-        self.summary.update(status=status, problem=problem)
+        ran = [entry for entry in self.summary["steps"] if entry["done"]]
+        if self.dry or not (finished or len(ran) == len(self.summary["steps"]) == self.due(host)):
+            found["correctness"].append("pending")
+            if found["timing"]:
+                found["timing"].append("inconclusive")
+        judged = verdicts(found["correctness"], found["timing"])
+        self.summary.update(status=status, problem=problem, **judged)
         self.write("accept.json", self.summary)
         folder = self.stage
         if self.dry:
@@ -447,8 +533,115 @@ class Accept:
         seal(folder)
         if problem:
             print(f"accept: {problem}", file=sys.stderr)
-        print(json.dumps({"tool": TOOL, "status": status, "evidence": not self.dry, "results": str(folder), **scope}), flush=True)
+        print(json.dumps({"tool": TOOL, "status": status, "evidence": not self.dry, "results": str(folder), **judged, **scope}), flush=True)
         return status
+
+
+def verdicts(correct, timed):
+    """Correctness and timing, judged apart. A list holds one state for each part that ran."""
+    correctness = ("mismatch" if "mismatch" in correct else
+                   "match" if correct and set(correct) == {"match"} else "pending")
+    timing = ("mismatch" if "mismatch" in timed else "not measured" if not timed else
+              "match" if set(timed) == {"match"} else "inconclusive")
+    return {"correctness": correctness, "timing": timing}
+
+
+# S000 is the step before S001 and S002, so their undo goes back to its build. K15 is first due at S007.
+PREVIOUS = {"revision": "25854dec2f7e01b4bee134de6f86c46977c4e0d8", "step": "S000"}
+
+
+def run_server_command(command, cwd, env, timeout, grace=60):
+    """subprocess.run for a command that owns a cluster of ci/with_postgres.py: a timeout leaves nothing behind.
+
+    It is asked to end and stop its server first. Then its process group and any postmaster still in its
+    folder are killed, and the folder is removed.
+    """
+    own = tempfile.mkdtemp(prefix="tyns", dir="/tmp")  # short, because a socket path lies below it
+    try:
+        process = subprocess.Popen(command, cwd=cwd, env={**env, "TYN_PG_TMP": own}, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, start_new_session=True)
+        try:
+            output, errors = process.communicate(timeout=timeout)
+        except BaseException:
+            process.terminate()
+            try:
+                process.communicate(timeout=grace)
+            except subprocess.TimeoutExpired:
+                pass
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            process.wait()
+            raise
+        return subprocess.CompletedProcess(command, process.returncode, output, errors)
+    finally:
+        # A postmaster leads a group of its own, so the kill above does not reach it.
+        for record in Path(own).glob("*/data/postmaster.pid"):
+            try:
+                os.kill(int(record.read_text().split()[0]), signal.SIGKILL)
+            except (OSError, ValueError, IndexError):
+                pass
+        shutil.rmtree(own, ignore_errors=True)
+
+
+def stock_case(tree, case, folder, pg_bin):
+    """One K case by the checker of `tree`, on a server of its own. Keeps what it printed and how it ended."""
+    try:
+        # This revision's with_postgres.py, which cleans up after a kill; the checker is that of `tree`.
+        done = run_server_command([sys.executable, "-B", str(ROOT / "ci/with_postgres.py"), sys.executable, "-B",
+                                   "tools/oracle/check.py", case.lower()], tree,  # the checker knows no capitals
+                                  {**os.environ, "TYN_PG_BIN": str(pg_bin)}, 600)
+    except (OSError, subprocess.SubprocessError):  # the other cases still run and keep what they found
+        return "unfinished"
+    (folder / f"{case}.json").write_text(json.dumps(
+        {"exit_code": done.returncode, "stdout": done.stdout, "stderr": done.stderr}, indent=1) + "\n")
+    try:
+        status = json.loads(done.stdout.strip().splitlines()[-1])["status"]
+        return status if EXIT[status] == done.returncode else "unfinished"
+    except (IndexError, KeyError, TypeError, ValueError):
+        return "unfinished"
+
+
+def previous_build(folder, pg_bin, root=ROOT, previous=PREVIOUS, due=("K01", "K02"), not_due={"K15": "S007"}):
+    """The due cases of the previous build, from a worktree of it. K01 and K02 of S000 unless told otherwise."""
+    with tempfile.TemporaryDirectory(prefix="tyn-previous-") as temporary:
+        tree = Path(temporary) / "tree"
+        subprocess.run(["git", "worktree", "add", "--detach", tree, previous["revision"]], cwd=root, check=True,
+                       capture_output=True, timeout=120)
+        try:
+            cases = {case: stock_case(tree, case, folder, pg_bin) for case in due}
+        finally:
+            subprocess.run(["git", "worktree", "remove", "--force", tree], cwd=root, check=True,
+                           capture_output=True, timeout=120)
+    found = set(cases.values())
+    return {**previous, "cases": cases, "not_due": not_due,
+            "status": "match" if found == {"match"} else "mismatch" if "mismatch" in found else "unfinished"}
+
+
+def earlier_build_refusal(revision, step, root=ROOT):
+    """Why `revision` cannot be the build from before `step`, or None when it can."""
+    def git(*command):
+        return subprocess.run(["git", "-C", str(root), *command], capture_output=True, text=True, timeout=60)
+
+    shallow = git("rev-parse", "--is-shallow-repository")
+    if shallow.returncode or shallow.stdout.strip() != "false":
+        return "this checkout has no full history, so no earlier build can be rerun: leave the option out"
+    if git("merge-base", "--is-ancestor", revision, "HEAD").returncode:
+        return f"{revision} is not an ancestor of HEAD"
+    if git("cat-file", "-e", f"{revision}:tests/cases/{step}/expected.json").returncode == 0:
+        return f"{revision} already holds {step}: name a commit from before the step"
+    return None
+
+
+def verify_seed_manifest(path, root=ROOT):
+    """A runner reads a seed manifest only after the product has checked its signature."""
+    version = tomllib.loads((root / "versions.toml").read_text())["rust"]["version"]
+    done = subprocess.run(["rustup", "run", version, "cargo", "run", "--quiet", "--release", "--locked", "--bin",
+                           "tynbase", "--", "seed", "verify", "--manifest", str(path)],
+                          cwd=root, capture_output=True, text=True, timeout=600)
+    if done.returncode:
+        raise ValueError(f"the seed manifest is not accepted: {done.stderr.strip()[-200:]}")
 
 
 def main(arguments, kind=Accept):
@@ -457,11 +650,15 @@ def main(arguments, kind=Accept):
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--host", help="H1, H1-S for a small measured host, or H1-reduced for correctness only")
     mode.add_argument("--dry-run", action="store_true")
+    if kind.LOCAL_STEPS:
+        mode.add_argument("--postgres", action="store_true",
+                          help="the correctness checks that need only a PostgreSQL server")
     parser.add_argument("--host-facts", type=Path)
     options = parser.parse_args(arguments)
     # A time limit sends SIGTERM. Leave through the publishing of what there is.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(4))
-    return EXIT[kind(dry=options.dry_run).accept(options.host, options.host_facts)]
+    local = getattr(options, "postgres", False)
+    return EXIT[kind(dry=options.dry_run, local=local).accept(options.host, options.host_facts)]
 
 
 if __name__ == "__main__":

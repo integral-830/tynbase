@@ -5,6 +5,7 @@ Usage: ci/run <local|check|prep|clean-build>
        ci/run accept S000 --host H1 --host-facts <file>    (see ci/accept.py)
        ci/run accept S001 --host H1 --host-facts <file>    (see ci/accept_s001.py)
        ci/run accept S002|S003 --help                     (see docs/host.md)
+       ci/run accept S005 --postgres                      (see ci/accept_s005.py)
        ci/run accept S006 --help                          (see ci/accept_s006.py)
 Writes target/ci/<suite>/log.txt and result.json. Exit codes are in docs/testing.md.
 """
@@ -157,7 +158,9 @@ def main():
     if sys.argv[1:2] == ["accept"]:
         step = sys.argv[2] if len(sys.argv) > 2 else ""
         runner_step = "S004" if step == "S005" else step
-        script = f"accept_{runner_step.lower()}.py" if runner_step in {"S001", "S002", "S003", "S004", "S006"} else "accept.py"
+        if step == "S005" and "--postgres" in sys.argv:
+            runner_step = "S005"
+        script = f"accept_{runner_step.lower()}.py" if runner_step in {"S001", "S002", "S003", "S004", "S005", "S006"} else "accept.py"
         os.execv(sys.executable, [*PY, str(ROOT / "ci" / script), *sys.argv[2:]])
     name = sys.argv[1] if len(sys.argv) == 2 else ""
     if name in NEEDS_HOST:

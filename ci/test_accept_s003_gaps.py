@@ -10,14 +10,67 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from accept_s002 import MOUNT, cleanup
-from accept_s003 import helper_recovery, oracle_cleanup_complete, record_host_case, supervise_helper, supervised_response
+import accept_s003
+from accept_s003 import (REFUSALS, STARTS, helper_recovery, oracle_cleanup_complete, record_host_case, small_template,
+                         supervise_helper, supervised_response)
 from accept_s003_cases import branch_fixture_agreement, load
-from accept_s003_drills import destroy_drill, inactive, run_drill
+from accept_s003_drills import destroy_drill, inactive, run_drill, run_refusal
 from accept_s004 import CASES, verified_rows
 from test_accept_s004 import synthetic
 
 
 class RunnerGaps(unittest.TestCase):
+    def test_a_refusal_counts_only_when_the_expected_startup_check_made_it(self):
+        attempt = "a" * 32
+        refused = f"attempt {attempt} dataset tyn/workers/{attempt} (x)\nready: seed_mismatch: the worker failed seed or role verification; diagnostics in /tmp/x"
+        said = {kind: f"{reason or ''}\nERROR:  seed_mismatch\n" for kind, reason in REFUSALS.items()}
+
+        def grade(kind, log, code=4, stdout="", listed=""):
+            with tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "socket").mkdir()
+                (Path(tmp) / "postgresql.seed-check.stderr").write_text(log)
+                with (patch("accept_s003_drills.subprocess.run",
+                            return_value=subprocess.CompletedProcess([], code, stdout, refused)),
+                      patch("accept_s003_drills.attempt_path", return_value=Path(tmp)),
+                      patch("accept_s003_drills.recorded_dataset", return_value=f"tyn/workers/{attempt}"),
+                      patch("accept_s003_drills.zfs", return_value=listed)):
+                    return run_refusal("tynbase", "dev", "db", "/pg", "noop.sql", kind, {"recovery": {}})["status"]
+
+        for kind in REFUSALS:
+            with self.subTest(kind=kind):
+                self.assertEqual(grade(kind, said[kind]), "match")
+                self.assertEqual(grade(kind, "ERROR:  connection refused\n"), "unfinished")
+                self.assertEqual(grade(kind, said[kind], code=0), "mismatch")
+                self.assertEqual(grade(kind, said[kind], stdout='{"event":"ready"}'), "mismatch")
+                self.assertEqual(grade(kind, said[kind], listed=f"tyn/workers/{attempt}"), "mismatch")
+        self.assertEqual(grade("wrong-role", said["wrong-identifier"]), "unfinished")
+
+    def test_postgres_mode_leaves_correctness_pending_and_reports_a_failed_rerun(self):
+        cases = dict.fromkeys(accept_s003.PENDING_CASES, "match")
+        for rerun, status, checks in (("match", "inconclusive", "match"), ("mismatch", "mismatch", "mismatch"),
+                                      ("unfinished", "unfinished", "pending")):
+            with (self.subTest(rerun=rerun), tempfile.TemporaryDirectory() as tmp,
+                  patch("accept_s003.ROOT", Path(tmp)), patch("accept_s003.clean_head", return_value="f" * 40),
+                  patch("accept_s003.tomllib.loads", return_value={"postgresql": {"version": "18"}, "python": {"version": "3"}}),
+                  patch("accept_s003.platform.python_version", return_value="3"),
+                  patch("accept_s003.checked", return_value="postgres (PostgreSQL) 18"),
+                  patch("accept_s003.stock_oracle", return_value={"status": "match", "cases": cases}),
+                  patch("accept_s003.undo_rerun", return_value={"status": rerun, "cases": {"all": rerun}}), patch("builtins.print")):
+                (Path(tmp) / "versions.toml").write_text("")
+                accept_s003.main(["S003", "--postgres"])
+                result = json.loads(next(Path(tmp).glob("tests/results/S003/*/cases.json")).read_text())
+                self.assertEqual((result["status"], result["postgres_checks"], result["timing"]),
+                                 (status, checks, "not measured"))
+                self.assertEqual(result["correctness"], "mismatch" if rerun == "mismatch" else "pending")
+
+    def test_small_template_needs_every_sample_and_durable_writes(self):
+        measured = {"fsync": "on", "database_bytes": 1, "samples_ns": [1000] * STARTS}
+        self.assertEqual(small_template(measured, [2] * STARTS)["faster"], "template")
+        for broken, branch in (({**measured, "fsync": "off"}, [2] * STARTS), (measured, [2]),
+                               ({**measured, "samples_ns": [1]}, [2] * STARTS)):
+            with self.assertRaises(ValueError):
+                small_template(broken, branch)
+
     def test_seed_destroy_is_checked_after_commands_succeed(self):
         dataset = "tyn/seeds/fixture"
         snapshot = f"{dataset}@seed"
@@ -38,7 +91,7 @@ class RunnerGaps(unittest.TestCase):
             capture.update(agent_sessions_gone_at_seal=True, prepared_empty_at_seal=True)
             with self.subTest(case=case):
                 result = branch_fixture_agreement(capture, list(initial.values()), rows, run, "match")
-                self.assertEqual(result, {"status": "pending", "verdict": "UNKNOWN", "reason": "coverage_incomplete", "fixture_facts": "match"})
+                self.assertEqual(result, {"status": "match", "verdict": "UNKNOWN", "reason": "coverage_incomplete", "fixture_facts": "match"})
                 self.assertEqual(branch_fixture_agreement(capture, list(initial.values()), rows, run, "pending")["fixture_facts"], "pending")
         capture, verification, _, _, _, initial, _ = synthetic("K02")
         capture.update(agent_sessions_gone_at_seal=True, prepared_empty_at_seal=True, touched=[])
@@ -91,6 +144,7 @@ class RunnerGaps(unittest.TestCase):
                 kwargs["stderr"].flush()
                 return SimpleNamespace()
             with (patch("accept_s003_drills.seed_path", return_value=manifest),
+                  patch("accept_s003_drills.verify_seed_manifest"),
                   patch("accept_s003_drills.seed_identity", return_value=("1", "2", "on")),
                   patch("accept_s003_drills.subprocess.Popen", side_effect=launch),
                   patch("accept_s003_drills.event", side_effect=ValueError("malformed checkpoint")),

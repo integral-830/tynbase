@@ -200,6 +200,8 @@ class Runners(unittest.TestCase):
                       mock.patch("accept_s002.cleanup", return_value="destroyed"),
                       mock.patch("accept_s002.stock_suite", return_value=object()),
                       mock.patch("accept_s002.stock_regression", side_effect=regression),
+                      mock.patch("accept_s002.stock_case", return_value="match"),
+                      mock.patch("accept_s002.previous_build", return_value={"status": "match", "cases": {"all": "match"}}),
                       mock.patch("accept_s002.signal.signal"), mock.patch("sys.stdout", new=io.StringIO())):
                     self.assertEqual(seed_main(args), 3)
                 path, = (root / "bench/results/S002").glob("*/run.json")

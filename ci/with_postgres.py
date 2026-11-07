@@ -3,6 +3,7 @@
 
 Usage: ci/with_postgres.py <command> [args...]
 The server listens only on a socket in a private folder. TYN_PG_BIN names the program folder.
+TYN_PG_OPTIONS adds server options.
 A version other than the pinned one is refused unless TYN_PG_ANY_VERSION=1 is set for a local try.
 """
 import json
@@ -34,11 +35,12 @@ def main():
         return 2
     print(f"with_postgres: PostgreSQL {found}", flush=True)
     # A socket path must stay short, so the folder is in /tmp and not in TMPDIR.
-    with tempfile.TemporaryDirectory(prefix="tynpg", dir="/tmp") as tmp:
+    # A caller that may have to kill this program names the folder's parent, so that it can clean up.
+    with tempfile.TemporaryDirectory(prefix="tynpg", dir=os.environ.get("TYN_PG_TMP", "/tmp")) as tmp:
         data, log = f"{tmp}/data", f"{tmp}/server.log"
         subprocess.run([bin_dir / "initdb", "-D", data, "-U", "postgres", "-A", "trust", "-E", "UTF8", "--locale=C", "-N"],
                        check=True, stdout=subprocess.DEVNULL)
-        options = f"-k {tmp} -c listen_addresses='' -c max_prepared_transactions=4 -c fsync=off"
+        options = f"-k {tmp} -c listen_addresses='' -c max_prepared_transactions=4 -c fsync=off {os.environ.get('TYN_PG_OPTIONS', '')}"
         ctl = [bin_dir / "pg_ctl", "-D", data, "-w"]
         try:
             subprocess.run([*ctl, "-l", log, "-o", options, "start"], check=True, stdout=subprocess.DEVNULL)

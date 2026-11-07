@@ -4,10 +4,12 @@
 import argparse
 import errno
 import hashlib
+import importlib.util
 import json
 import os
 import platform
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -19,7 +21,8 @@ import tomllib
 import uuid
 from pathlib import Path
 
-from accept import EXIT, REDUCED_MARK, REHEARSAL_MARK, ROOT, SMALL, Stop, seal, small_host_size
+from accept import (EXIT, REDUCED_MARK, REHEARSAL_MARK, ROOT, SMALL, Stop, previous_build, seal, small_host_size,
+                    stock_case, verdicts)
 from accept_baseline import compare
 from device import MIN_BYTES, REDUCED_BYTES
 from host_setup import arc_bytes
@@ -47,12 +50,14 @@ def write(path, data):
 def clean_head(seed_path=None):
     changes = invoke("git", "status", "--porcelain", "--untracked-files=all", "--", ".",
                      ":(exclude)bench/results", ":(exclude)tests/results").splitlines()
-    if any(seed_path is None or change != f"?? {seed_path}" for change in changes):
+    seed_files = () if seed_path is None else (f"?? {seed_path}", f"?? {seed_path}.sig")
+    if any(change not in seed_files for change in changes):
         raise ValueError("the measurement checkout must be clean")
     return invoke("git", "rev-parse", "HEAD").strip()
 
 
 def measured_versions(pg_bin, host):
+    """The pins and dataset settings always. The host sizes only for a run that names H1 or H1-S."""
     pins = tomllib.loads((ROOT / "versions.toml").read_text())
     versions = {"kernel": platform.release(), "python": platform.python_version(),
                 "zfs": Path("/sys/module/zfs/version").read_text().strip().split("-", 1)[0],
@@ -67,7 +72,7 @@ def measured_versions(pg_bin, host):
         raise ValueError("the tyn pool needs one online data disk")
     disk_bytes = int(invoke("lsblk", "-bndo", "SIZE", "-s", devices[0]).splitlines()[-1])
     arc = int(Path("/sys/module/zfs/parameters/zfs_arc_max").read_text())
-    if disk_bytes < (REDUCED_BYTES if host == SMALL else MIN_BYTES) or arc != arc_bytes():
+    if (host and disk_bytes < (REDUCED_BYTES if host == SMALL else MIN_BYTES)) or arc != arc_bytes():
         raise ValueError("the measured disk or live ZFS cache limit disagrees with host setup")
     return {**versions, "disk_bytes": disk_bytes, "arc_max_bytes": arc,
             "versions_sha256": hashlib.sha256((ROOT / "versions.toml").read_bytes()).hexdigest()}
@@ -196,6 +201,128 @@ def verify_seed(options, dataset, manifest, relation):
             "properties": properties, "manifest_digest": manifest["manifest_digest"], "system_identifier": system_id}
 
 
+def fixture_checksum():
+    """The query that the loader itself checks its table with."""
+    spec = importlib.util.spec_from_file_location("orders_generate", ROOT / "fixtures/orders/generate.py")
+    generate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(generate)
+    return generate.CHECKSUM
+
+
+def scratch_checks(options, data, manifest):
+    """Start copies of the published seed: slot position, fixture checksum, K01 by hand, and the seed afterwards."""
+    expected = json.loads((ROOT / "tests/cases/S002/expected.json").read_text())["fixture"]
+    wanted = [str(expected["rows"]), expected["checksum"]]
+    found = {}
+    with tempfile.TemporaryDirectory(prefix="tyn-scratch-", dir="/tmp") as temporary:
+        temporary = Path(temporary)
+
+        def on_copy(name, work):
+            copy = temporary / name
+            invoke("cp", "-a", data, copy)
+            invoke(options.pg_bin / "pg_ctl", "-D", copy, "-w", "-l", temporary / f"{name}.log", "-o",
+                   f"-k {temporary} -p 5432 -c listen_addresses=''", "start")
+            try:
+                def sql(*text):
+                    return invoke(options.pg_bin / "psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-h", temporary,
+                                  "-p", "5432", "-U", "tyn_control", "-d", DATABASE, *text).strip()
+
+                return work(sql)
+            finally:
+                invoke(options.pg_bin / "pg_ctl", "-D", copy, "-w", "-m", "immediate", "stop")
+
+        def rows(sql):
+            return [sql("-c", "SELECT count(*) FROM orders"), sql("-c", fixture_checksum())]
+
+        def first(sql):
+            found["slot_position"] = sql("-c", "SELECT confirmed_flush_lsn FROM pg_replication_slots "
+                                              "WHERE slot_name = 'tyn_ev'")
+            found["rows"] = rows(sql)
+            status = "SELECT status FROM orders WHERE id = 7"
+            before = sql("-c", status)
+            sql("-f", ROOT / "fixtures/kcases/k01.sql")
+            found["k01_by_hand"] = [before, sql("-c", status), sql("-c", "SELECT count(*) FROM orders")]
+
+        on_copy("first", first)
+        on_copy("again", lambda sql: found.update(rows_after=rows(sql)))
+    checks = {"slot position is C0": found["slot_position"] == manifest["start_position"],
+              "rows are the fixture": found["rows"] == wanted,
+              "K01 by hand": found["k01_by_hand"] == ["0", "1", wanted[0]],
+              "the published seed is unchanged": found["rows_after"] == wanted}
+    wrong = [name for name, held in checks.items() if not held]
+    if wrong:
+        raise Stop("mismatch", f"a scratch copy of the seed differs: {', '.join(wrong)}")
+    return {"status": "match", "checks": list(checks)}
+
+
+def signing_checks(options, manifest_path, folder):
+    """The product's own refusals, run for real. Every command's exit code and error text is kept."""
+    folder.mkdir()
+    record = folder / "signing.json"
+    refused = f"tyn/seeds/refused-{uuid.uuid4().hex}"
+    with tempfile.TemporaryDirectory(prefix="tyn-signing-", dir="/tmp") as temporary:
+        temporary = Path(temporary)
+        other, exposed = temporary / "other.key", temporary / "open.key"
+        for key, mode in ((other, 0o600), (exposed, 0o644)):
+            key.write_text(secrets.token_hex(32) + "\n")
+            key.chmod(mode)
+        environment = {**os.environ, "LC_ALL": "C"}
+        trusted = environment.get("TYN_SEED_TRUSTED_KEYS", "")
+
+        def run(command, **changes):
+            chosen = {name: value for name, value in {**environment, **changes}.items() if value is not None}
+            done = subprocess.run([str(part) for part in command], cwd=ROOT, env=chosen, capture_output=True,
+                                  text=True, stdin=subprocess.DEVNULL, timeout=600)
+            return {"command": [str(part) for part in command], "exit_code": done.returncode,
+                    "stdout": done.stdout, "stderr": done.stderr}
+
+        strangers = temporary / "strangers"
+        strangers.write_text(run([options.tynbase, "seed", "public-key"], TYN_SEED_SIGNING_KEY=str(other))["stdout"])
+        original, signature = manifest_path.read_bytes(), Path(f"{manifest_path}.sig").read_bytes()
+
+        def copy(name, data=original, detached=signature):
+            path = temporary / f"{name}.json"
+            path.write_bytes(data)
+            if detached is not None:
+                Path(f"{path}.sig").write_bytes(detached)
+            return path
+
+        def verify(path, **changes):
+            return run([options.tynbase, "seed", "verify", "--manifest", path], **changes)
+
+        at = signature.index(b'"signature":"') + len(b'"signature":"')
+        flipped = signature[:at] + (b"1" if signature[at:at + 1] == b"0" else b"0") + signature[at + 1:]
+        changed = original.replace(b"tyn-seed/1", b"tyn-seed/2", 1)
+        cases = {
+            "missing signature": ("no signature", verify(copy("unsigned", detached=None))),
+            "unknown key": ("unknown signing key", verify(copy("unknown"), TYN_SEED_TRUSTED_KEYS=str(strangers))),
+            "changed manifest byte": ("manifest bytes changed", verify(copy("manifest-byte", data=changed))),
+            "changed signature byte": ("signature does not match the manifest",
+                                       verify(copy("signature-byte", detached=flipped))),
+            "trusted file missing": ("trusted keys cannot be read",
+                                     verify(copy("untrusted"), TYN_SEED_TRUSTED_KEYS=str(temporary / "absent"))),
+            "open private key": ("signing key is open to other users",
+                                 run([options.tynbase, "seed", "public-key"], TYN_SEED_SIGNING_KEY=str(exposed))),
+            "build without a key": ("no signing key", run(
+                [options.tynbase, "seed", "build", "--pg-bin", options.pg_bin, "--dataset", refused,
+                 "--database", DATABASE, "--tenant", uuid.uuid4(), "--project", uuid.uuid4(),
+                 "--manifest", temporary / "refused.json", "--", "true"], TYN_SEED_SIGNING_KEY=None)),
+        }
+        wrong = [name for name, (reason, done) in cases.items()
+                 if done["exit_code"] != 4 or f"seed_mismatch: {reason}" not in done["stderr"]]
+        if (temporary / "refused.json").exists() or refused in datasets():
+            wrong.append("build without a key left something behind")
+        judge = ROOT / "tools/oracle/check_seed_signature.py"
+        independent = {"status": "pending", "reason": "the checker is not in this checkout"}
+        if judge.is_file():
+            independent = run([sys.executable, "-B", judge, manifest_path, trusted])
+            independent["status"] = {0: "match", 1: "mismatch"}.get(independent["exit_code"], "pending")
+    write(record, {"refusals": {name: done for name, (_, done) in cases.items()}, "independent": independent})
+    if wrong or independent["status"] == "mismatch":
+        raise Stop("mismatch", f"seed signing: {', '.join(wrong) or 'the independent checker disagrees'}")
+    return {"status": "match", "refusals": len(cases), "independent": independent["status"]}
+
+
 def build(options, directory, dataset, sample, interrupt=False):
     with tempfile.TemporaryDirectory(prefix="tyn-seed-timing-") as temp:
         binaries = Path(temp)
@@ -239,8 +366,13 @@ def build(options, directory, dataset, sample, interrupt=False):
         sample["prepare_ns"] = duration(loaded, stopped)
         sample["loaded_ns"], sample["stopped_ns"] = (int(path.read_text()) for path in (loaded, stopped))
         sample["fixture"] = json.loads(loaded.with_suffix(".json").read_text())
+        invoke(options.tynbase, "seed", "verify", "--manifest", manifest_path)
         manifest = json.loads(manifest_path.read_text())
         sample["seed"] = verify_seed(options, dataset, manifest, sample["fixture"].pop("relation"))
+        if options.check_scratch:
+            data = Path(sample["seed"]["properties"]["mountpoint"]) / "data"
+            sample["scratch"] = scratch_checks(options, data, manifest)
+            sample["signing"] = signing_checks(options, manifest_path, directory.parent / "signing")
 
 
 def cleanup(dataset):
@@ -334,10 +466,109 @@ def timing_result(result, baseline=None, accepted_baseline=None):
     return "mismatch" if relative == "mismatch" else "inconclusive"
 
 
+TIMINGS = ("build_ns", "prepare_ns", "loaded_ns", "stopped_ns")
+# The checks this run can close, by the name they are listed under while they are open.
+SUITE, SCRATCH, CHECKER, UNDONE = ("stock PostgreSQL regression suite", "scratch seed checks",
+                                  "K01 by the stock checker", "previous-build K01/K02 after undo")
+REFUSALS, SIGNED = "seed signing refusals", "seed signature by the independent checker"
+BUDGETS = "BM-01.c on the previous build after undo"  # the checker's "all" case on that build
+
+
+def stock_checks(options, folder, result, suite):
+    """The checks that use a stock server: the regression suite, K01 by the checker, and the previous build."""
+    pending = result["pending_checks"]
+    def attempt(check, *arguments, failed="unfinished"):
+        try:  # one check that cannot run must not hide what another one found
+            return check(*arguments)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            print(f"accept S002: {type(error).__name__}: {error}", file=sys.stderr)
+            return failed
+
+    result["oracle_k01"] = attempt(stock_case, ROOT, "K01", folder, options.pg_bin)
+    result["previous_build"] = attempt(lambda: previous_build(folder, options.pg_bin, due=("K01", "K02", "all")),
+                                       failed={"status": "unfinished"})
+    if suite is not None:
+        result["stock_regression"] = attempt(stock_regression, suite, folder / "stock-regression",
+                                             result["versions"]["postgresql"], failed={"status": "unfinished"})
+    states = {CHECKER: result["oracle_k01"], UNDONE: result["previous_build"]["status"],
+              BUDGETS: result["previous_build"].get("cases", {}).get("all"), SUITE: result["stock_regression"]["status"]}
+    for name, state in states.items():
+        if state == "match" and name in pending:
+            pending.remove(name)
+    found = set(states.values())
+    return next((state for state in ("mismatch", "unfinished", "pending") if state in found), "match")
+
+
+def two_verdicts(result, failed):
+    """Correctness from the builds, the stock suite and the checks left open; timing from the build times."""
+    wanted = [name for name in result["pending_checks"] if name != "relative baseline"]
+    done = all(result.get(name, {}).get("status") == "match" for name in ("stock_regression", "undo"))
+    correct = ["mismatch" if failed else "pending" if wanted or not done else "match"]
+    measured = any("prepare_ns" in sample for sample in result["samples"])
+    relative = result.get("relative_baseline", {}).get("status")
+    return verdicts(correct, ["mismatch" if relative == "mismatch" else "inconclusive"] if measured else [])
+
+
+SEED_TEST = "a_seed_is_built"
+ZFS_DUE = [REFUSALS, SIGNED, BUDGETS, "16 KiB recordsize and block size", "one read-only snapshot",
+           "interrupted build on a dataset",
+           "scratch copy of the published seed", "destroy by exact name after listing clones"]
+
+
+def postgres_run(options):
+    """The seed builder on a plain folder and the stock checks. It fills no check that the card asks of ZFS."""
+    pins = tomllib.loads((ROOT / "versions.toml").read_text())
+    try:
+        sha = clean_head()
+        found = invoke(options.pg_bin / "postgres", "--version").split()[2]
+        if (found, platform.python_version()) != (pins["postgresql"]["version"], pins["python"]["version"]):
+            raise ValueError("PostgreSQL or Python is not the pin")
+        suite = (stock_suite(options.pg_regress_build.resolve(), found)
+                 if options.pg_regress_build is not None else None)
+    except (OSError, RuntimeError, ValueError, IndexError) as error:
+        print(f"accept S002: {error}", file=sys.stderr)
+        return EXIT["usage"]
+    folder = ROOT / "tests/results/S002" / uuid.uuid4().hex
+    folder.mkdir(parents=True)
+    result = {"host": "postgres", "scope": "correctness-only", "sha": sha, "zfs_due": ZFS_DUE,
+              "versions": {"postgresql": found}, "stock_regression": {"status": "pending"},
+              "pending_checks": [SUITE, CHECKER, UNDONE],
+              "open_differences": []}
+    try:
+        done = subprocess.run(
+            [sys.executable, "-B", "ci/with_postgres.py", "rustup", "run", pins["rust"]["version"], "cargo", "test",
+             "--release", "--locked", "-p", "tyn-cell", "--test", "seed", "--", "--ignored", "--exact", SEED_TEST],
+            cwd=ROOT, env={**os.environ, "TYN_PG_BIN": str(options.pg_bin)}, capture_output=True, text=True,
+            timeout=900)
+        (folder / "seed-test.log").write_text(done.stdout + done.stderr)
+        ran = re.findall(rf"^test {SEED_TEST} \.\.\. (\S+)$", done.stdout, re.M)
+        result["seed_test"] = ("match" if done.returncode == 0 and ran == ["ok"] else
+                               "mismatch" if ran == ["FAILED"] else "unfinished")
+        checked = stock_checks(options, folder, result, suite)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        result["seed_test"], checked = result.get("seed_test", "unfinished"), "unfinished"
+        result["reason"] = f"incomplete run ({type(error).__name__})"
+    wrong = "mismatch" in (checked, result["seed_test"])
+    passed = result["seed_test"] == "match" and not result["pending_checks"]
+    # Correctness stays pending: the ZFS checks above are part of it.
+    result.update(status="mismatch" if wrong else "inconclusive", timing="not measured",
+                  correctness="mismatch" if wrong else "pending", postgres_checks=
+                  "mismatch" if wrong else "match" if passed else "pending")
+    write(folder / "run.json", result)
+    seal(folder)
+    print(json.dumps({name: result[name] for name in ("status", "correctness", "timing", "postgres_checks", "host")}
+                     | {"results": str(folder)}))
+    return EXIT[result["status"]]
+
+
 def preflight(options):
     facts = options.host_facts.read_text()
     if platform.system() != "Linux" or not facts.strip() or REHEARSAL_MARK in facts:
         raise ValueError("BM-12.b requires a measured Linux host")
+    if options.correctness_only:
+        cpus, memory = os.cpu_count(), os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+        options.host = f"correctness-only-{cpus}vcpu-{memory // 2**30}GiB"
+        return facts, measured_versions(options.pg_bin, None)
     if options.host == SMALL and (REDUCED_MARK not in facts or not small_host_size(facts)):
         raise ValueError("H1-S requires reduced setup, at least 4 vCPU and 30 GiB visible RAM")
     if options.host == "H1" and REDUCED_MARK in facts:
@@ -356,8 +587,12 @@ def main(args):
         return interrupt_after_slot(args[1], Path(args[2]), args[3:])
     parser = argparse.ArgumentParser(prog="ci/run accept", allow_abbrev=False)
     parser.add_argument("step", choices=["S002"])
-    parser.add_argument("--host", choices=["H1", SMALL], required=True)
-    parser.add_argument("--host-facts", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--host", choices=["H1", SMALL])
+    mode.add_argument("--correctness-only", action="store_true",
+                      help="any ZFS host with the pinned versions and dataset settings; no timing")
+    mode.add_argument("--postgres", action="store_true", help="the checks that need only PostgreSQL; no ZFS")
+    parser.add_argument("--host-facts", type=Path)
     parser.add_argument("--pg-bin", type=lambda path: Path(path).resolve(), default=Path("/usr/lib/postgresql/18/bin"))
     parser.add_argument("--baseline", type=Path, help="sealed BM-12.b paired timing receipt on the same host type")
     parser.add_argument("--accepted-baseline", nargs=2, metavar=("SHA", "BINARY_SHA256"),
@@ -365,6 +600,13 @@ def main(args):
     parser.add_argument("--pg-regress-build", type=Path,
                         help="configured, built stock PostgreSQL source tree at the pinned release")
     options = parser.parse_args(args)
+    options.check_scratch = False
+    if options.pg_regress_build is None:
+        print("accept S002: no --pg-regress-build, so the stock regression suite stays pending", file=sys.stderr)
+    if options.postgres:
+        return postgres_run(options)
+    if options.host_facts is None:
+        parser.error("--host-facts is required")
     try:
         facts, versions = preflight(options)
         sha = clean_head()
@@ -383,18 +625,20 @@ def main(args):
     result = {"benchmark": "BM-12.b", "profile": "P1", "host": options.host, "sha": sha,
               "versions": versions, "run_id": run_id, "limit_ns": LIMIT_NS,
               "interrupted_build": fault, "samples": samples, "stock_regression": {"status": "pending"},
-              "pending_checks": ["relative baseline", "stock PostgreSQL regression suite",
-                                 "scratch seed checks", "previous-build K01/K02/K15 and budget reruns after undo"],
+              "pending_checks": ["relative baseline", SUITE, SCRATCH, CHECKER, UNDONE, REFUSALS, SIGNED, BUDGETS],
+              "open_differences": [],
               "undo": {"status": "pending"}}
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(EXIT["unfinished"]))
     status = "unfinished"
+    failed = False
     release = tempfile.TemporaryDirectory(prefix="tyn-bm12b-")
     try:
         result["build"] = release_build(Path(release.name), sha)
         result["binary_sha256"] = result["build"]["binary_sha256"]
         options.tynbase = Path(release.name) / "tynbase"
-        for number in range(BUILDS + 1):
+        for number in range(2 if options.correctness_only else BUILDS + 1):
             interrupt = number == 0
+            options.check_scratch = number == 1
             dataset = f"{PARENT}/bm12b-{run_id}-{number}"
             if dataset in datasets():
                 raise RuntimeError("seed dataset already exists")
@@ -407,6 +651,12 @@ def main(args):
             try:
                 build(options, directory, dataset, sample, interrupt)
                 sample["status"] = "match"
+                if "scratch" in sample:
+                    result["pending_checks"].remove(SCRATCH)
+                if "signing" in sample:
+                    result["pending_checks"].remove(REFUSALS)
+                    if sample["signing"]["independent"] == "match":
+                        result["pending_checks"].remove(SIGNED)
             except Stop as error:
                 sample["status"] = error.status
                 raise
@@ -422,20 +672,23 @@ def main(args):
             if not interrupt and sample["cleanup"] == "destroyed" and sample["status"] == "match":
                 result["undo"] = {"status": "match", "dataset": dataset,
                                   "snapshot": f"{dataset}@seed", "dependent_clones": 0, "both_absent": True}
-        status = timing_result(result, options.baseline, options.accepted_baseline)
-        result["reason"] = ("the relative seed-build limit was exceeded" if status == "mismatch"
-                            else "S002 has outstanding checks and review")
-        if suite is not None:
-            regression = stock_regression(suite, folder / "stock-regression", versions["postgresql"])
-            result["stock_regression"] = regression
-            if regression["status"] in ("match", "mismatch"):
-                result["pending_checks"].remove("stock PostgreSQL regression suite")
-            if regression["status"] == "mismatch":
-                status, result["reason"] = "mismatch", "the stock PostgreSQL regression suite failed"
-            elif regression["status"] == "unfinished" and status != "mismatch":
-                status, result["reason"] = "unfinished", regression["reason"]
+        if options.correctness_only:
+            for sample in samples:  # no time of this run can reach a verdict or a baseline
+                for name in TIMINGS:
+                    sample.pop(name, None)
+            status, result["reason"] = "inconclusive", "no timing on a correctness-only host"
+        else:
+            status = timing_result(result, options.baseline, options.accepted_baseline)
+            result["reason"] = ("the relative seed-build limit was exceeded" if status == "mismatch"
+                                else "S002 has outstanding checks and review")
+        checked = stock_checks(options, folder, result, suite)
+        if checked == "mismatch":
+            status, result["reason"], failed = "mismatch", "a stock server check failed", True
+        elif checked == "unfinished" and status != "mismatch":
+            status, result["reason"] = "unfinished", "a stock server check did not finish"
     except Stop as error:
         status = error.status
+        failed = status == "mismatch"
         result["reason"] = str(error)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, SystemExit, KeyboardInterrupt, subprocess.TimeoutExpired) as error:
         if status != "mismatch":
@@ -443,10 +696,11 @@ def main(args):
         result["reason"] = "interrupted or timed out" if isinstance(error, (SystemExit, KeyboardInterrupt, subprocess.TimeoutExpired)) else str(error)
     finally:
         release.cleanup()
-        result["status"] = status
+        result.update(status=status, **two_verdicts(result, failed))
         write(folder / "run.json", result)
         seal(folder)
-    print(json.dumps({"status": status, "host": options.host, "results": str(folder)}))
+    print(json.dumps({"status": status, "correctness": result["correctness"], "timing": result["timing"],
+                      "host": options.host, "results": str(folder)}))
     return EXIT[status]
 
 

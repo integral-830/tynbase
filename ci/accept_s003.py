@@ -17,7 +17,8 @@ import tomllib
 import uuid
 from pathlib import Path
 
-from accept import CASES, EXIT, REDUCED_MARK, REHEARSAL_MARK, ROOT, SMALL, Stop, seal, small_host_size
+from accept import (CASES, EXIT, REDUCED_MARK, REHEARSAL_MARK, ROOT, SMALL, Stop, previous_build, seal, small_host_size,
+                    verdicts, verify_seed_manifest)
 from accept_baseline import compare
 from accept_s002 import clean_head, dataset_properties, measured_versions, release_build, stop_group
 from generate import CHECKSUM
@@ -30,6 +31,22 @@ FINISH_TIMEOUT = 180
 PENDING_CASES = [case.upper() for case in CASES]
 TIMINGS = ("clone_us", "submission_to_ready_us", "launch_to_first_log_us", "first_log_to_ready_us",
            "ready_to_noticed_us", "first_session_us", "control_write_us", "removal_us")
+# Test-only startup substitutions and the reason each refusal must give; the role digest check gives none.
+REFUSALS = {"wrong-position": "worker does not have the inherited evidence slot at C0",
+            "wrong-identifier": "wrong system identifier", "wrong-role": None}
+# The last commit before the first S003 change. BM-01.c is the oracle over all cases.
+S002_BUILD = {"revision": "793978a4c8d0cda2f594fd8a4e73e4fbf31aaf1e", "step": "S002"}
+SUBSTITUTIONS, ORACLE = "startup verification substitutions", "stock PostgreSQL oracle K01 to K20"
+UNDONE = "previous-build K01/K02/K15 after undo"
+BUDGETS = "earlier budget reruns after undo"  # BM-01.c: the "all" case of undo_rerun
+# Timing limits stay owed (founder, 27 December), so this one is no part of correctness.
+NOT_MEASURED = ["not measured: BM-04.a on the previous build after an undo"]
+TEMPLATE = "small-template comparison"
+ZFS_DUE = [BUDGETS, "K01 final rows in a branch and in the seed", "destroy leaves no dataset, process or socket",
+           "branch settings and dataset properties", "startup checks and control write", SUBSTITUTIONS,
+           "seed unchanged across two branches and after 100 cycles", "killed session ends as server_restarted",
+           "acknowledged commit recovered by hand", "cell killed before start", "branch final rows K01 to K14 and K19",
+           "undo: clone destroyed, seed kept"]
 
 
 def write(path, value):
@@ -53,6 +70,7 @@ class Remote:
         self.settings = options
         self.attempts = []
         self.seen = set()
+        self.untimed = getattr(options, "correctness_only", False)
 
     def command(self, *parts):
         remote = f"cd {shlex.quote(self.settings.remote_root)} && exec {shlex.join(map(str, parts))}"
@@ -77,7 +95,7 @@ class Remote:
 def helper_paths(parts):
     mode, directory, _, _, _, label = parts
     path = fixture_directory(str(directory))
-    if (mode == "_drill" and label in ("before-start", "sync-crash")
+    if (mode == "_drill" and label in ("before-start", "sync-crash", *REFUSALS)
             or mode == "_branch_case" and (label == "baseline" or re.fullmatch(r"K(?:0[1-9]|1[0-4]|19)", label))):
         name = f"{mode[1:]}-{label}"
         return path / f"{name}.json", path / f"{name}-transcript"
@@ -326,6 +344,7 @@ def seed_path(seed):
 
 
 def seed_receipt(path):
+    verify_seed_manifest(ROOT / path)
     data = (ROOT / path).read_bytes()
     manifest = json.loads(data)
     dataset = manifest["dataset"]
@@ -361,6 +380,89 @@ def prepare_baseline(directory, binary, digest):
     target.chmod(0o700)
 
 
+def undo_rerun(folder, pg_bin):
+    return previous_build(folder, pg_bin, previous=S002_BUILD, due=("K01", "K02", "K15", "all"), not_due={})
+
+
+def template_times(pg_bin):
+    """The losing case: an empty-sized database copied from a template on a running server, to a read-back write."""
+    def sql(database, text):
+        return checked(Path(pg_bin) / "psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-d", database, "-c", text,
+                       timeout=30).strip()
+
+    sql("postgres", "CREATE DATABASE tyn_small")
+    sql("tyn_small", "CREATE TABLE t AS SELECT 1 AS id, 0 AS status")
+    size = int(sql("postgres", "SELECT pg_database_size('tyn_small')"))
+    samples = []
+    for number in range(1, STARTS + 1):
+        begun = time.monotonic_ns()
+        sql("postgres", "CREATE DATABASE tyn_copy TEMPLATE tyn_small")
+        sql("tyn_copy", f"UPDATE t SET status={number}")
+        if sql("tyn_copy", "SELECT status FROM t") != str(number):
+            raise ValueError("the template copy lost its control write")
+        samples.append(time.monotonic_ns() - begun)
+        sql("postgres", "DROP DATABASE tyn_copy")
+    print(json.dumps({"database_bytes": size, "fsync": sql("postgres", "SHOW fsync"), "samples_ns": samples}))
+
+
+def small_template(measured, branch_us):
+    """Both sides are timed on the measured host. It records which is faster and judges nothing."""
+    samples = measured["samples_ns"]
+    if measured["fsync"] != "on" or len(branch_us) != STARTS:
+        raise ValueError("the template comparison needs fsync on and every branch start")
+    template, branch = ranks(samples)["p95_ns"], sorted(branch_us)[189] * 1000
+    return {**measured, "template_p95_ns": template, "branch_p95_ns": branch,
+            "faster": "template" if template < branch else "branch",
+            "branch_database": "the full seed; no small seed was built"}
+
+
+def untimed(receipt):
+    for name in (*TIMINGS, "client_ready_ns", "submitted_ns"):
+        receipt.pop(name, None)
+
+
+def postgres_run(options):
+    """The stock oracle and the undo rerun. It fills no check that the card asks of ZFS."""
+    pins = tomllib.loads((ROOT / "versions.toml").read_text())
+    try:
+        sha = clean_head()
+        found = checked(Path(options.pg_bin) / "postgres", "--version").split()[2]
+        if (found, platform.python_version()) != (pins["postgresql"]["version"], pins["python"]["version"]):
+            raise ValueError("PostgreSQL or Python is not the pin")
+    except (OSError, RuntimeError, ValueError, IndexError, subprocess.SubprocessError) as error:
+        print(f"accept S003: {error}", file=sys.stderr)
+        return EXIT["usage"]
+    folder = ROOT / "tests/results/S003" / uuid.uuid4().hex
+    folder.mkdir(parents=True)
+    result = {"host": "postgres", "scope": "correctness-only", "sha": sha, "zfs_due": ZFS_DUE,
+              "versions": {"postgresql": found}, "pending_checks": [ORACLE, UNDONE, BUDGETS],
+              "not_measured": NOT_MEASURED}
+    states = []
+    try:
+        oracle = result["stock_oracle"] = stock_oracle(folder / "stock-oracle", options.pg_bin)
+        states.append(oracle_state(oracle))
+        result["previous_build"] = undo_rerun(folder, options.pg_bin)
+        states.append(result["previous_build"]["status"])
+        for name, state in zip((ORACLE, UNDONE), states):
+            if state == "match":
+                result["pending_checks"].remove(name)
+        if result["previous_build"]["cases"]["all"] == "match":
+            result["pending_checks"].remove(BUDGETS)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, SystemExit, KeyboardInterrupt) as error:
+        states.append("unfinished")
+        result["reason"] = failure_reason(error)
+    wrong = "mismatch" in states
+    # Correctness stays pending: the ZFS checks above are part of it.
+    result.update(status="mismatch" if wrong else "inconclusive" if not result["pending_checks"] else "unfinished",
+                  timing="not measured", correctness="mismatch" if wrong else "pending",
+                  postgres_checks="mismatch" if wrong else "pending" if result["pending_checks"] else "match")
+    write(folder / "cases.json", result)
+    seal(folder)
+    print(json.dumps({name: result[name] for name in ("status", "correctness", "timing", "postgres_checks", "host")}
+                     | {"results": str(folder)}))
+    return EXIT[result["status"]]
+
+
 def preflight(options, remote):
     """Check the load and measured hosts before timing; return the host facts and the clean revision."""
     facts = options.host_facts.read_text()
@@ -371,7 +473,7 @@ def preflight(options, remote):
     seed_path(options.seed)
     sha = clean_head()
     boot_file = Path("/proc/sys/kernel/random/boot_id")
-    if boot_file.read_text().strip() == checked(*remote.command("cat", boot_file)).strip():
+    if not options.correctness_only and boot_file.read_text().strip() == checked(*remote.command("cat", boot_file)).strip():
         raise ValueError("BM-04.a needs a separate load host")
     pins = tomllib.loads((ROOT / "versions.toml").read_text())
     if platform.python_version() != pins["python"]["version"]:
@@ -449,6 +551,8 @@ def run_once(remote, directory, script, label, verify=None, inject_crash=False):
     finally:
         if "cell" in locals():
             receipt["exit_code"] = cell.process.returncode
+        if getattr(remote, "untimed", False):
+            untimed(receipt)
         write(remote.attempts_path, remote.attempts)
 
 
@@ -469,6 +573,20 @@ def timing_result(timing, baseline=None, accepted_baseline=None):
     return "mismatch" if "mismatch" in (outcome, relative) else "inconclusive"
 
 
+# Branch cases that a later step judges. They stay listed and are never a match.
+NOT_DUE = {"K15": "S007", "K16": "S010", "K17": "S011", "K18": "S008", "K20": "S010"}
+
+
+def two_verdicts(correctness, timing, failed, complete):
+    """Correctness from the cases, drills and checks left open; timing from the branch starts."""
+    left = [name for name in ("faults_pending", "pending_checks") if correctness[name]]
+    left += set(correctness["branch_verdicts_pending"]) - set(NOT_DUE)
+    correct = ["mismatch" if failed else "pending" if left or not complete else "match"]
+    relative = timing.get("relative_baseline", {}).get("status")
+    missed = "mismatch" in (timing.get("absolute_outcome"), relative) and "upper_ns" in timing
+    return verdicts(correct, ["mismatch" if missed else "inconclusive"] if timing["samples"] else [])
+
+
 def oracle_cleanup_complete(oracle):
     teardown = oracle.get("teardown")
     if not isinstance(teardown, dict) or set(teardown) != set(PENDING_CASES):
@@ -485,13 +603,22 @@ def oracle_cleanup_complete(oracle):
     return True
 
 
-def stock_oracle(folder):
+def oracle_state(oracle):
+    if oracle.get("status") == "match" and oracle.get("cases") == dict.fromkeys(PENDING_CASES, "match"):
+        return "match"
+    return "mismatch" if oracle.get("status") == "mismatch" else "unfinished"
+
+
+def stock_oracle(folder, pg_bin=None):
+    """The checker over all cases, on the configured server, or on a new one when pg_bin is given."""
     from accept_s004 import transcript_text
     folder.mkdir(mode=0o700)
     out_path, err_path = folder / "stdout.log", folder / "stderr.log"
     code = EXIT["unfinished"]
     with out_path.open("xb") as output, err_path.open("xb") as errors:
-        process = subprocess.Popen([sys.executable, "-B", "tools/oracle/check.py", "all"], cwd=ROOT,
+        server = [sys.executable, "-B", "ci/with_postgres.py"] if pg_bin else []
+        process = subprocess.Popen([*server, sys.executable, "-B", "tools/oracle/check.py", "all"], cwd=ROOT,
+                                   env={**os.environ, "TYN_PG_BIN": str(pg_bin)} if pg_bin else None,
                                    stdin=subprocess.DEVNULL, stdout=output, stderr=errors, start_new_session=True)
         try:
             code = process.wait(timeout=FINISH_TIMEOUT)
@@ -505,7 +632,8 @@ def stock_oracle(folder):
         finally:
             stop_group(process)
     try:
-        oracle = json.loads(transcript_text(out_path))
+        printed = transcript_text(out_path)
+        oracle = json.loads(printed.partition("\n")[2] if pg_bin else printed)  # with_postgres prints one line first
         if not isinstance(oracle, dict):
             oracle = {}
     except (ValueError, TypeError):
@@ -541,6 +669,9 @@ def main(args):
     if helper == ["_properties"]:
         print(json.dumps(dataset_properties(recorded_dataset(attempt_path(args[1]), args[1]))))
         return 0
+    if helper == ["_template"]:
+        template_times(args[1])
+        return 0
     if helper == ["_crash"]:
         crash(*args[1:])
         return 0
@@ -562,7 +693,12 @@ def main(args):
             signal.signal(sig, lambda *_: sys.exit(EXIT["unfinished"]))
         directory, pg_bin, database, seed, label = args[1:]
         try:
-            if helper == ["_drill"]:
+            if helper == ["_drill"] and label in REFUSALS:
+                from accept_s003_drills import run_refusal
+                path = fixture_directory(directory)
+                receipt["fault"] = label
+                run_refusal(path / "drill-build/tynbase", seed, database, pg_bin, path / "noop.sql", label, receipt)
+            elif helper == ["_drill"]:
                 from accept_s003_drills import run_drill
                 path = fixture_directory(directory)
                 receipt["fault"] = label
@@ -579,17 +715,30 @@ def main(args):
         return 0
     parser = argparse.ArgumentParser(prog="ci/run accept", allow_abbrev=False)
     parser.add_argument("step", choices=["S003"])
-    parser.add_argument("--host", choices=["H1", SMALL], required=True)
-    parser.add_argument("--host-facts", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--host", choices=["H1", SMALL])
+    mode.add_argument("--correctness-only", action="store_true",
+                      help="any ZFS host with the pinned versions and dataset settings; no timing")
+    mode.add_argument("--postgres", action="store_true", help="the checks that need only PostgreSQL; no ZFS")
+    parser.add_argument("--host-facts", type=Path)
     parser.add_argument("--baseline", type=Path, help="sealed BM-04.a paired timing receipt on the same host type")
     parser.add_argument("--accepted-baseline", nargs=2, metavar=("SHA", "BINARY_SHA256"),
                         help="approved reference revision and binary digest for --baseline")
-    parser.add_argument("--measured", required=True, help="SSH alias of the measured host")
-    parser.add_argument("--remote-root", required=True)
+    parser.add_argument("--measured", help="SSH alias of the measured host")
+    parser.add_argument("--remote-root")
     parser.add_argument("--pg-bin", default="/usr/lib/postgresql/18/bin")
-    parser.add_argument("--seed", required=True)
+    parser.add_argument("--seed")
     parser.add_argument("--database", default="tyn_orders")
     options = parser.parse_args(args)
+    if options.postgres:
+        return postgres_run(options)
+    missing = [name for name in ("host_facts", "measured", "remote_root", "seed") if getattr(options, name) is None]
+    if missing:
+        parser.error("this mode needs " + ", ".join("--" + name.replace("_", "-") for name in missing))
+    if options.correctness_only:
+        if options.baseline or options.accepted_baseline:
+            parser.error("--correctness-only takes no timing baseline")
+        options.host = "correctness-only"
     if not re.fullmatch(r"[a-zA-Z0-9_]+", options.database):
         parser.error("--database must be a plain database name")
     if not Path(options.remote_root).is_absolute():
@@ -610,18 +759,21 @@ def main(args):
     (bench / "host-facts.txt").write_text(facts)
     remote.attempts_path = cases / "attempts.json"
     correctness = {"host": options.host, "sha": sha, "run_id": run_id,
-                   "branch_verdicts_pending": PENDING_CASES,
+                   "branch_verdicts_pending": list(PENDING_CASES), "branch_verdicts_not_due": NOT_DUE,
                    "faults_pending": ["manual postmaster restart after acknowledged commit", "cell killed before start"],
                    "fault_drills": [], "branch_verdicts": [], "undo": {"status": "pending"},
-                   "pending_checks": ["startup verification substitutions", "previous-build K01/K02/K15 and earlier budget reruns after undo"]}
+                   "startup_refusals": [], "pending_checks": [SUBSTITUTIONS, UNDONE, BUDGETS],
+                   "not_measured": NOT_MEASURED}
     samples = []
     timing = {"benchmark": "BM-04.a", "profile": "P1", "host": options.host, "sha": sha,
               "run_id": run_id, "limit_ns": LIMIT_NS, "samples": samples, "status": "unfinished",
-              "pending_checks": ["relative baseline", "small-template comparison"]}
+              "pending_checks": ["relative baseline", TEMPLATE]}
     status = "unfinished"
+    failed = complete = False
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(EXIT["unfinished"]))
     try:
-        receipt = json.loads(remote.helper("_prepare", remote_dir, options.pg_bin, options.host, options.seed, sha, timeout=660))
+        sized = "" if options.correctness_only else options.host  # empty: pins and dataset settings, no host size
+        receipt = json.loads(remote.helper("_prepare", remote_dir, options.pg_bin, sized, options.seed, sha, timeout=660))
         if (receipt["build"]["sha"] != sha or receipt["build"]["profile"] != "release"
                 or not re.fullmatch(r"[0-9a-f]{64}", receipt["build"]["binary_sha256"])):
             raise ValueError("invalid measured release build receipt")
@@ -631,8 +783,8 @@ def main(args):
         raw.mkdir(mode=0o700)
         oracle = stock_oracle(raw / "stock-oracle")
         correctness["stock_oracle"] = oracle
-        if oracle.get("status") != "match" or oracle.get("cases") != dict.fromkeys(PENDING_CASES, "match"):
-            raise Stop("mismatch" if oracle.get("status") == "mismatch" else "unfinished",
+        if oracle_state(oracle) != "match":
+            raise Stop(oracle_state(oracle),
                        "the stock oracle did not complete all cases and verified teardown")
         correctness["stock_oracle"].update(correct=len(PENDING_CASES), false_passes=0)
         _, before = run_once(remote, remote_dir, remote_dir / "noop.sql", "seed_before", remote_dir / "seed.sql")
@@ -667,6 +819,14 @@ def main(args):
             if observed["status"] == "match":
                 correctness["faults_pending"].remove(description)
             write(cases / "cases.json", correctness)
+        for fault in REFUSALS:
+            observed = json.loads(remote.helper("_drill", remote_dir, options.pg_bin, options.database,
+                                                options.seed, fault, timeout=180))
+            correctness["startup_refusals"].append(observed)
+            record_host_case(remote, observed)
+            write(cases / "cases.json", correctness)
+        if [observed["status"] for observed in correctness["startup_refusals"]] == ["match"] * len(REFUSALS):
+            correctness["pending_checks"].remove(SUBSTITUTIONS)
         baseline = json.loads(remote.helper("_branch_case", remote_dir, options.pg_bin, options.database,
                                             options.seed, "baseline", timeout=550))
         correctness["branch_baseline"] = baseline
@@ -687,7 +847,14 @@ def main(args):
             correctness["undo"] = {"status": "match", "seed_checksum_unchanged": True,
                                    "seed_manifest_unchanged": True, "drill_clones_removed": True}
         write(cases / "cases.json", correctness)
-        for sequence in range(1, STARTS + 1):
+        rerun = correctness["previous_build"] = undo_rerun(raw, options.pg_bin)
+        if rerun["status"] != "match":
+            raise Stop(rerun["status"], "the previous build did not pass after undo")
+        correctness["pending_checks"].remove(UNDONE)
+        correctness["pending_checks"].remove(BUDGETS)
+        write(cases / "cases.json", correctness)
+        complete = True  # every correctness part ran; what follows is timing
+        for sequence in range(1, 1 if options.correctness_only else STARTS + 1):
             sample = {"sequence": sequence, "status": "unfinished"}
             samples.append(sample)
             try:
@@ -696,22 +863,36 @@ def main(args):
             finally:
                 sample["attempt_receipt"] = len(remote.attempts)
                 write(bench / "run.json", timing)
+        if not options.correctness_only:
+            command = remote.command("env", f"TYN_PG_BIN={options.pg_bin}", "TYN_PG_OPTIONS=-c fsync=on",
+                                     "target/pins/python/bin/python3", "-B", "ci/with_postgres.py",
+                                     "target/pins/python/bin/python3", "-B", "ci/accept_s003.py", "_template", options.pg_bin)
+            measured = json.loads(checked(*command, timeout=900).strip().splitlines()[-1])
+            timing["small_template"] = small_template(measured, [sample["submission_to_ready_us"] for sample in samples])
+            timing["pending_checks"].remove(TEMPLATE)
         if remote.helper("_manifest", options.seed).strip() != receipt["seed"]["file_sha256"]:
             raise Stop("mismatch", "the seed manifest changed during the run")
-        status = timing_result(timing, options.baseline, options.accepted_baseline)
+        if options.correctness_only:
+            status, correctness["reason"] = "inconclusive", "no timing on a correctness-only host"
+            timing["status"] = status
+        else:
+            status = timing_result(timing, options.baseline, options.accepted_baseline)
     except Stop as error:
         status = error.status
+        failed = status == "mismatch"
         correctness["reason"] = str(error)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError, SystemExit, KeyboardInterrupt) as error:
         correctness["reason"] = failure_reason(error)
     finally:
-        correctness["status"] = status
+        judged = two_verdicts(correctness, timing, failed, complete)
+        correctness.update(status=status, **judged)
+        timing.update(judged)
         write(remote.attempts_path, remote.attempts)
         write(cases / "cases.json", correctness)
         write(bench / "run.json", timing)
         seal(cases)
         seal(bench)
-    print(json.dumps({"status": status, "host": options.host, "tests": str(cases), "benchmark": str(bench)}))
+    print(json.dumps({"status": status, **judged, "host": options.host, "tests": str(cases), "benchmark": str(bench)}))
     return EXIT[status]
 
 

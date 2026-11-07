@@ -233,5 +233,25 @@ class Kill(unittest.TestCase):
         self.assertFalse((root / "bench/results/S001/x/run.json").exists())
 
 
+class PostgresOnly(unittest.TestCase):
+    """The checks that need one PostgreSQL server: no host facts, second server or load host."""
+
+    def test_the_interrupted_run_and_the_previous_build_need_no_timing(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        hosts = Hosts(pathlib.Path(folder.name))
+        run = accept_s001.S001(hosts.root, run=hosts, python_version=test_accept.PINS["python"]["version"], local=True,
+                   interrupt=hosts.interrupt)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            status = run.accept()
+        judged = run.summary["correctness"], run.summary["timing"]
+        self.assertEqual((status, judged), ("inconclusive", ("match", "not measured")), run.summary)
+        self.assertEqual([step["step"] for step in run.summary["steps"]],
+                         ["load", "cases", "bm00b", "interrupted", "previous_build", "undo"])
+        self.assertEqual(sum("delay:0.10" in command for command in hosts.commands), 0)
+        self.assertEqual(run.summary["previous_build"]["cases"], ["K01", "K02"])
+        self.assertEqual(run.summary["postgres"]["fsync"], "on")  # what the server says; with_postgres.py gives off
+        self.assertIn("SIGKILL", run.summary["postgres"]["interrupted_run"])
+
 if __name__ == "__main__":
     unittest.main()

@@ -71,7 +71,7 @@ def read_baseline(path, candidate, accepted_baseline):
             or reference["sha"] == candidate["sha"]):
         raise ValueError("the paired receipt identifies different builds")
     if (reference["sha"], reference["binary_sha256"]) != tuple(accepted_baseline):
-        raise ValueError("the paired receipt does not use the designated accepted reference build")
+        raise ValueError("the paired receipt does not use the designated approved reference build")
     provenance = {"sha": reference["sha"], "binary_sha256": reference["binary_sha256"],
                   "run_id": baseline["run_id"], "host": baseline["host"], "record_sha256": digest}
     return baseline["pairs"], provenance
@@ -103,7 +103,7 @@ def compare(record, path, count, accepted_baseline=None):
         comparison["reason"] = "no baseline record supplied"
         return "pending"
     if accepted_baseline is None:
-        comparison["reason"] = "no accepted baseline build designated"
+        comparison["reason"] = "no approved baseline build designated"
         return "pending"
     try:
         pairs, provenance = read_baseline(path, record, accepted_baseline)

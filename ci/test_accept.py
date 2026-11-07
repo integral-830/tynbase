@@ -56,6 +56,8 @@ class Hosts:
             status, detected = self.broken if "--script" in cmd else self.audits.get(cmd[-1], ("match", []))
             return self.reply(status, detected=detected)
         case = cmd[-1]
+        if case not in accept.CASES:  # as the checker does; a Mac folder would find K01.json for k01.json
+            return self.reply("usage")
         record = json.loads((accept.ROOT / "fixtures" / "kcases" / f"{case}.json").read_text())
         runs = [{"verdict": r["verdict"], "reason": r["reason"]} for r in record["runs"]]
         status, runs = self.verdicts.get(case, ("match", runs))
@@ -240,8 +242,32 @@ class Rehearsal(unittest.TestCase):
         self.assertEqual([s["step"] for s in run.summary["steps"] if s["step"] == "bm00a"], [])
         self.assertEqual((run.summary["host"], run.summary["scope"]), ("H1-reduced", "correctness-only"))
         self.assertEqual(run.summary["not_measured"], accept.NOT_MEASURED)
+        self.assertEqual((run.summary["correctness"], run.summary["timing"]), ("match", "not measured"))
         results = root / "tests" / "results" / "S000" / run.attempt
         self.assertEqual(json.loads((results / "bm00b.json").read_text())["delay"], "not measured")
+
+    def test_a_timing_miss_on_h1_leaves_correctness_whole(self):
+        status, run, hosts, _ = self.run_accept(
+            lambda h: h.records.update(aa={"status": "mismatch", "detected": ["delay"]}))
+        self.assertEqual((status, run.summary["correctness"], run.summary["timing"]), ("mismatch", "match", "mismatch"))
+        self.assertEqual(self.ran(hosts, "DROP"), 1)  # the undo still ran
+
+    def test_an_error_after_a_timing_miss_leaves_the_mismatch(self):
+        def change(hosts):
+            hosts.records.update(aa={"status": "mismatch", "detected": ["delay"]})
+            real = hosts.__class__.__call__
+
+            class Broken(hosts.__class__):
+                def __call__(self, cmd, env, cwd):
+                    if "DROP" in cmd[-1]:
+                        raise OSError("gone")
+                    return real(self, cmd, env, cwd)
+
+            hosts.__class__ = Broken
+
+        status, run, _, _ = self.run_accept(change)
+        judged = status, run.summary["correctness"], run.summary["timing"]
+        self.assertEqual(judged, ("mismatch", "pending", "mismatch"), run.summary)
 
     def test_a_small_host_runs_the_timing_checks_and_names_itself(self):
         status, run, hosts, _ = self.run_accept(self.reduced, host="H1-S")

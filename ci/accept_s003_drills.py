@@ -3,6 +3,7 @@
 import fcntl
 import json
 import os
+import re
 import select
 import signal
 import stat
@@ -11,9 +12,9 @@ import tempfile
 import time
 from pathlib import Path
 
-from accept import EXIT, ROOT, Stop
+from accept import EXIT, ROOT, Stop, verify_seed_manifest
 from accept_s002 import stop_group
-from accept_s003 import attempt_path, checked, recorded_dataset, seed_path
+from accept_s003 import REFUSALS, attempt_path, checked, recorded_dataset, seed_path
 from accept_s004 import recovery_receipt, transcript_text
 
 
@@ -172,6 +173,42 @@ def manual_recovery(directory, data, port, database, pg_bin, old_pid, diagnose=N
             stop_group(process)
 
 
+def run_refusal(binary, seed, database, pg_bin, script, kind, receipt):
+    """One start that expects another C0, identifier or role than the clone has. It must be refused."""
+    try:
+        done = subprocess.run([binary, "cell", "drill", kind, "--seed", seed, "--script", script], cwd=ROOT,
+                              env={**os.environ, "PGDATABASE": database, "TYN_PG_BIN": pg_bin},
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+        attempt, = re.findall(r"^attempt ([0-9a-f]{32}) dataset ", done.stderr, re.M)
+        receipt["attempt"] = attempt
+        directory = attempt_path(attempt)
+        dataset = recorded_dataset(directory, attempt)
+        present = zfs("list", "-H", "-r", "-o", "name", dataset.rsplit("/", 1)[0]).splitlines()
+        receipt["cleanup"] = {"dataset_present": dataset in present,
+                              "socket_entries": sum(1 for _ in (directory / "socket").glob(".s.PGSQL.*"))}
+        ready = '"event":"ready"' in done.stdout
+        log = directory / "postgresql.seed-check.stderr"
+        said = log.read_text() if log.exists() else ""
+        # A digest refusal prints no reason of its own, so it must not carry one of the startup script's.
+        reason = REFUSALS[kind]
+        proved = ("seed_mismatch" in said and (reason in said if reason else
+                  not any(other in said for other in (*filter(None, REFUSALS.values()), "unsafe worker roles"))))
+        if done.returncode == 0 or ready or any(receipt["cleanup"].values()):
+            receipt.update(status="mismatch", reason="a substituted branch became ready or was left behind")
+        elif (done.returncode == EXIT["unfinished"]
+                and "ready: seed_mismatch: the worker failed seed or role verification" in done.stderr and proved):
+            receipt["status"] = "match"
+        else:
+            receipt.update(status="unfinished", reason="the refusal did not come from the expected startup check")
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyboardInterrupt, SystemExit) as error:
+        receipt.update(status="unfinished", reason=f"startup substitution incomplete ({type(error).__name__})")
+    if receipt.get("cleanup") != {"dataset_present": False, "socket_entries": 0}:
+        receipt["recovery"]["status"] = "required"
+    else:
+        receipt["recovery"] = {"status": "confirmed_clean"}
+    return receipt
+
+
 def run_drill(binary, seed, database, pg_bin, script, kind, receipt, diagnose=None):
     transcript = Path(receipt["transcript_directory"]) if "transcript_directory" in receipt else Path(tempfile.mkdtemp(prefix=f"drill-{kind}-", dir=binary.parent))
     info = transcript.stat(follow_symlinks=False)
@@ -182,6 +219,7 @@ def run_drill(binary, seed, database, pg_bin, script, kind, receipt, diagnose=No
     cleaned = False
     with (transcript / "stderr.log").open("xb") as errors_file:
         try:
+            verify_seed_manifest(ROOT / seed_path(seed))
             manifest = json.loads((ROOT / seed_path(seed)).read_text())
             before = seed_identity(manifest)
             process = subprocess.Popen([binary, "cell", "drill", kind, "--seed", seed, "--script", script],
