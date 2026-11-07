@@ -69,6 +69,34 @@ impl std::str::FromStr for Mode {
     }
 }
 
+/// The record `tyn-s004-seed-record/1`: the row version of every capture trigger, ledger function,
+/// ledger table and ledger sequence as the seed was built, bound to its manifest.
+fn seed_record(catalog: &str, manifest_digest: &str) -> Result<String> {
+    let value: serde_json::Value =
+        serde_json::from_str(catalog).map_err(|_| "invalid protected capture catalog")?;
+    let mut versions = serde_json::Map::new();
+    for row in value["catalog_versions"]
+        .as_array()
+        .ok_or("missing protected capture versions")?
+    {
+        let kind = match (row["kind"].as_str(), row["definition"]["kind"].as_str()) {
+            (Some(kind @ ("trigger" | "function")), _) => kind,
+            (Some("relation"), Some("r" | "p" | "S")) => "table",
+            _ => continue,
+        };
+        let oid = row["object_oid"]
+            .as_u64()
+            .ok_or("missing capture object OID")?;
+        let xmin = row["row_xmin"]
+            .as_str()
+            .ok_or("missing capture row version")?;
+        versions.insert(format!("{kind}:{oid}"), xmin.into());
+    }
+    Ok(serde_json::json!({"format": "tyn-s004-seed-record/1",
+        "manifest_digest": manifest_digest, "catalog_versions": versions})
+    .to_string())
+}
+
 pub(crate) fn capture_catalog(text: &str) -> Result<(Mode, Vec<CatalogRow>)> {
     let value: serde_json::Value =
         serde_json::from_str(text).map_err(|_| "invalid protected capture catalog")?;
@@ -277,6 +305,11 @@ impl Build {
         if self.manifest.exists() {
             return Err(format!("{} already exists", self.manifest.display()));
         }
+        // Found now, not after the manifest is published.
+        let record = self.manifest.with_extension("record.json");
+        if record.exists() {
+            return Err(format!("{} already exists", record.display()));
+        }
         if !is_uuid(&self.tenant_id) || !is_uuid(&self.project_id) {
             return Err("tenant and project must be UUIDs".into());
         }
@@ -384,6 +417,7 @@ impl Build {
         }
 
         let tables = tables(&sql(include_str!("../../../sql/seed/tables.sql"))?)?;
+        let mut ledger_catalog = None;
         let (capture, start) = match mode {
             Mode::Log => {
                 sql(&format!(
@@ -412,10 +446,12 @@ impl Build {
                     mode.name(),
                     include_str!("../../../sql/controls/install.sql")
                 ))?;
-                let (observed_mode, rows) = capture_catalog(&sql(CAPTURE_CATALOG)?)?;
+                let catalog = sql(CAPTURE_CATALOG)?;
+                let (observed_mode, rows) = capture_catalog(&catalog)?;
                 if observed_mode != mode {
                     return Err("installed capture mode differs".into());
                 }
+                ledger_catalog = Some(catalog);
                 (Capture::Trigger { rows }, None)
             }
         };
@@ -505,7 +541,15 @@ impl Build {
         };
         let bytes = manifest.write().map_err(|e| e.to_string())?;
         publish_file(&self.manifest, &bytes)?;
-        Manifest::read(&bytes).map_err(|e| e.to_string())
+        let published = Manifest::read(&bytes).map_err(|e| e.to_string())?;
+        if let Some(catalog) = ledger_catalog {
+            let record = seed_record(&catalog, &published.manifest_digest)?;
+            publish_file(
+                &self.manifest.with_extension("record.json"),
+                record.as_bytes(),
+            )?;
+        }
+        Ok(published)
     }
 
     fn sql(&self, socket: &Path, text: &str) -> Result<String> {
@@ -696,6 +740,76 @@ fn is_uuid(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Untouched;
+
+    impl Storage for Untouched {
+        fn dataset(&self) -> &str {
+            "untouched"
+        }
+        fn create(&self) -> Result<PathBuf> {
+            Err("the build started".into())
+        }
+        fn block_size(&self, _: &Path) -> Result<u64> {
+            Err("unused".into())
+        }
+        fn publish(&self) -> Result<String> {
+            Err("unused".into())
+        }
+        fn bytes(&self) -> Result<u64> {
+            Err("unused".into())
+        }
+    }
+
+    #[test]
+    fn a_leftover_seed_record_stops_a_build_before_it_starts() -> Result<()> {
+        let folder = std::env::temp_dir().join(format!("tyn-seed-record-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+        let manifest = folder.join("seed.json");
+        std::fs::write(manifest.with_extension("record.json"), "{}").map_err(|e| e.to_string())?;
+        let build = Build {
+            pg_bin: folder.clone(),
+            database: "d".into(),
+            load: Vec::new(),
+            tenant_id: "t".into(),
+            project_id: "p".into(),
+            manifest,
+            fault: None,
+        };
+        let refused = build.run_with_capture(&Untouched, Mode::Log).err();
+        std::fs::remove_dir_all(&folder).map_err(|e| e.to_string())?;
+        assert!(
+            refused
+                .as_ref()
+                .is_some_and(|why| why.ends_with("seed.record.json already exists")),
+            "{refused:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_seed_record_holds_triggers_functions_tables_and_sequences() -> Result<()> {
+        let row = |kind: &str, relkind: &str, oid: u32| {
+            format!(
+                r#"{{"kind":"{kind}","object_oid":{oid},"row_xmin":"804","definition":{{"kind":"{relkind}"}}}}"#
+            )
+        };
+        let rows = [
+            row("schema", "", 1),
+            row("relation", "r", 2),
+            row("relation", "i", 3),
+            row("relation", "S", 4),
+            row("function", "", 5),
+            row("trigger", "", 6),
+            row("owner", "", 7),
+        ];
+        let catalog = format!(r#"{{"catalog_versions":[{}]}}"#, rows.join(","));
+        assert_eq!(
+            seed_record(&catalog, "d")?,
+            r#"{"catalog_versions":{"function:5":"804","table:2":"804","table:4":"804","trigger:6":"804"},"format":"tyn-s004-seed-record/1","manifest_digest":"d"}"#
+        );
+        Ok(())
+    }
 
     #[test]
     fn ids_and_names_are_checked() {

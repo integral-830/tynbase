@@ -176,6 +176,14 @@ Results are in `tests/results/S001/<attempt>/` and `bench/results/S001/<run id>/
 
 `--dry-run` in place of `--host H1` works as for S000. S001 has no reduced mode: `--host H1-reduced` is refused.
 
+### S001 correctness alone
+
+The interrupted run, the K cases, the wrong-row runs and the undo need only one PostgreSQL server of the pinned version, on any Linux, as an ordinary user, with no load host:
+
+    ci/with_postgres.py ci/run accept S001 --postgres
+
+The result names the host `postgres`. Its `correctness` verdict covers these checks, its `timing` verdict is `not measured`, and its status is never `match`. The undo reruns K01 and K02 with the checker of the S000 build, which `git worktree` takes from this repository.
+
 ## S002: seed datasets
 
 The pool root has `mountpoint=none`. The `server` setup mounts `tyn/seeds` at `/mnt/tyn-seeds` (`compression=lz4`, `direct=disabled`). It also mounts `tyn/workers` at `/mnt/tyn-workers` for branch clones (`recordsize=16K`, `compression=lz4`, `direct=disabled`, `sync=disabled`, `atime=off`). Pass a fresh child such as `tyn/seeds/s002-run1` to the [seed builder](seed.md) as `--dataset`.
@@ -197,6 +205,38 @@ target/pins/python/bin/python3 ci/run accept S002 --host H1-S \
 
 The runner first interrupts a scratch build after slot creation and checks that it publishes no manifest or snapshot. It then builds five fresh seeds. It verifies the full fixture, time from completed load to confirmed fast shutdown, 16 KiB table blocks and the read-only snapshot, and records the whole-build time separately. It checks for dependent clones before destroying the snapshot and destroys only its exact scratch dataset after the server is down. The samples, fixture checksums, manifests and host facts go to `bench/results/S002/<run-id>/`. The report gives the observed fixed limit comparison and leaves acceptance open for the baseline and the remaining S002 checks.
 
+### S002 correctness alone
+
+```sh
+ci/run accept S002 --postgres --pg-regress-build <built PostgreSQL 18.7 source>
+python3 ci/run accept S002 --correctness-only --host-facts target/host-facts.txt --pg-regress-build <built source>
+```
+
+The first needs no ZFS: the seed builder on a plain folder, the stock suite, K01 by the stock checker and K01/K02
+of the previous build. The second runs on any host with a ZFS dataset, adds one interrupted and one complete
+build with the scratch copy checks, and records no time. Both end at best `inconclusive`: the relative baseline
+needs a measured host.
+
+### Seed signing keys
+
+Every seed manifest is signed, and nothing reads a manifest without checking it. On the host that builds and
+reads seeds, outside any Git work tree:
+
+```sh
+umask 077 && openssl rand -hex 32 > ~/seed-signing.key
+export TYN_SEED_SIGNING_KEY=$HOME/seed-signing.key
+tynbase seed public-key > ~/seed-trusted-keys
+export TYN_SEED_TRUSTED_KEYS=$HOME/seed-trusted-keys
+```
+
+`seed build` needs the first variable. Every command that reads a manifest needs the second, so set it for
+commands that arrive over SSH as well. To rotate, add the new public key, rebuild the seeds, remove the old one.
+The key file never goes into an evidence copy.
+
+## S004 drills
+
+`ci/run accept S004` takes `--host H1|H1-S --host-facts F`, `--correctness-only` (any ZFS host, no timing) or `--postgres` (only PostgreSQL, no seed). The drills use the signed seeds `s006-key`, `s006-append`, `s006-summary`, `s006-off` and, for the wide-row read, `s004-wide` (1,000,000 rows with 2 KiB of `pad`). `--previous-sha` names the earlier build for the reruns. A part without its seed, build or judge stays pending. The trigger controls also stay pending until seed build writes a seed record.
+
 ## S003 branch checks and BM-04.a
 
 Use the same clean revision on both hosts. On the measured host, place the verified S002 manifest at `seeds/<id>.json`, keep the mounted `tyn/workers` parent, and prepare the Cargo cache as for S002. On the load host, keep the stock PostgreSQL connection settings used for S000 and an SSH alias for the measured operator with its host key already verified.
@@ -206,6 +246,10 @@ target/pins/python/bin/python3 ci/run accept S003 --host H1-S --host-facts ../ho
   --measured <ssh-alias> --remote-root <absolute-checkout> \
   --seed <id> --database tyn_orders
 ```
+
+Two other modes record no time and judge none. `--correctness-only` takes the same options without `--host`, on any ZFS host with the pinned versions and dataset settings. `--postgres` needs no other option and no ZFS: it runs the stock checker and the K01, K02, K15 and all-case rerun on the S002 build, on new servers of its own. Correctness stays pending there.
+
+A full run also starts three branches that expect another slot position, identifier or role digest and requires each refusal, reruns the S002 build after undo (the load host needs the pinned PostgreSQL programs under `--pg-bin`), and times copies of a smallest template database on the measured host against the branch starts.
 
 The load host reruns the stock K01–K20 checker, verifies K01's final rows in a fresh agent session, checks the seed checksum across 100 cycles and runs an isolated backend-crash drill. Branch verdicts K01–K20 and the test-build restart and killed-cell drills remain pending. The start run makes 200 fresh submissions and times each one to the flushed ready event at the load host. A sample needs a unique attempt ID, a successful exit and every timing phase. The absolute timing observation is recorded while the benchmark verdict remains inconclusive pending the relative comparison. Correctness results, including incomplete attempts and their cleanup observations, go to `tests/results/S003/<run-id>/`. Benchmark results go to `bench/results/S003/<run-id>/`. Check both `SHA256SUMS` files on export. Private per-attempt diagnostics remain on the measured host. A timed-out submission cancels the remote process group and retains any recovery records.
 

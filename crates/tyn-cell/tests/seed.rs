@@ -345,6 +345,8 @@ fn a_seed_is_built() {
     assert_eq!(value(peek), "0|0");
     value(include_str!("../../../fixtures/kcases/k01.sql"));
     assert_eq!(value(peek), "1|1");
+    let done = "SELECT status, (SELECT count(*) FROM orders) FROM orders WHERE id = 7";
+    assert_eq!(value(done), "1|2000", "K01 by hand on the scratch copy");
 
     let mut stop = Command::new(&pg_ctl);
     assert!(
@@ -355,5 +357,24 @@ fn a_seed_is_built() {
             .unwrap()
             .success()
     );
+
+    // Read the published seed again: what ran on the copy did not reach it.
+    let again = root.join("again");
+    assert!(
+        out(Command::new("cp")
+            .arg("-a")
+            .arg(folder.root.join("data"))
+            .arg(&again))
+        .0
+    );
+    let pg = |action: &[&str]| {
+        let mut command = Command::new(&pg_ctl);
+        command.arg("-D").arg(&again).arg("-w").args(action);
+        command.status().unwrap().success()
+    };
+    let log = root.join("again.log");
+    assert!(pg(&["-o", &options, "-l", log.to_str().unwrap(), "start"]));
+    assert_eq!(value(CHECKSUM), stock.trim(), "the seed is unchanged");
+    assert!(pg(&["-m", "fast", "stop"]));
     std::fs::remove_dir_all(root).unwrap();
 }

@@ -4,7 +4,7 @@
 //! or digit and continues with ASCII letters, digits, hyphens or underscores.
 //! Resolve it to `seeds/<id>.json` in the operator's working directory. The
 //! file holds the manifest produced by `tynbase seed build --manifest`. Read it
-//! with `tyn_cell::Manifest::read` before creating an attempt. The verified
+//! with `sign::read_manifest`, which checks its signature, before creating an attempt. The verified
 //! manifest supplies the canonical seed UUID and the exact snapshot to clone.
 //! The seed's pool needs a mounted `workers` dataset. Set `PGDATABASE` for
 //! seeds whose database differs from `tyn_orders`, or `TYN_PG_BIN` to select
@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::sign;
 use serde_json::{Value as Json, json};
 use tyn_cell::evidence::{Evidence, EvidenceCapture, LocalEvidence, Opened};
 use tyn_cell::postmaster::LocalCell;
@@ -71,12 +72,21 @@ pub fn capture(args: &[&str]) -> Result<String, (u8, String)> {
 
 #[cfg(feature = "acceptance-drills")]
 pub fn drill(args: &[&str]) -> Result<String, (u8, String)> {
+    if let ["decode-capture", copy, tables] = args {
+        return decode_capture(Path::new(copy), tables).map_err(|why| (4, why));
+    }
+    if let ["reduce-ledger", ledger, tables] = args {
+        return reduce_ledger(Path::new(ledger), Path::new(tables)).map_err(|why| (4, why));
+    }
     if let ["decode-recovery", directory] = args {
         return decode_recovery(Path::new(directory)).map_err(|why| (4, why));
     }
-    let usage = "usage: tynbase cell drill <before-start|sync-crash|capture-crash|capture-only> --seed <id> --script <file> [--verify <file>]";
-    let Some((fault @ ("before-start" | "sync-crash" | "capture-crash" | "capture-only"), args)) =
-        args.split_first().map(|(fault, args)| (*fault, args))
+    let usage = "usage: tynbase cell drill <before-start|sync-crash|capture-crash|capture-only|wrong-position|wrong-identifier|wrong-role> --seed <id> --script <file> [--verify <file>]";
+    let Some((
+        fault @ ("before-start" | "sync-crash" | "capture-crash" | "capture-only"
+        | "wrong-position" | "wrong-identifier" | "wrong-role"),
+        args,
+    )) = args.split_first().map(|(fault, args)| (*fault, args))
     else {
         return Err((2, usage.into()));
     };
@@ -85,6 +95,120 @@ pub fn drill(args: &[&str]) -> Result<String, (u8, String)> {
         return Err((2, usage.into()));
     }
     execute(&manifest, script, verify, Instant::now(), None, Some(fault)).map_err(|why| (4, why))
+}
+
+/// A slot read saved by a test on a plain server, in the form a capture reports it.
+/// `-` in place of the tables file leaves the reducer out.
+#[cfg(feature = "acceptance-drills")]
+fn decode_capture(copy: &Path, tables: &str) -> Result<String, String> {
+    let input = fs::read(copy).map_err(|_| "read COPY")?;
+    let frames = tyn_core::pgoutput::decode_copy(
+        &input,
+        DecodeLimits {
+            max_copy_bytes: EVIDENCE_LIMIT,
+            max_frames: 1_000_000,
+        },
+    )
+    .map_err(|_| "decode incomplete")?;
+    let mut result = json!({"frames": frames.iter().map(frame).collect::<Vec<_>>()});
+    if tables == "-" {
+        result["reducer_status"] = json!("not_run");
+    } else {
+        let tables: Vec<tyn_core::manifest::Table> =
+            serde_json::from_slice(&fs::read(tables).map_err(|_| "read tables")?)
+                .map_err(|_| "invalid tables")?;
+        let reduced = reduce::reduce(
+            &frames,
+            &tables,
+            &|_| None,
+            ReduceLimits {
+                max_state_bytes: reduce::MAX_STATE_BYTES,
+            },
+        )
+        .map_err(|_| "evidence reduction incomplete")?;
+        add_facts(&mut result, &reduced);
+    }
+    Ok(result.to_string())
+}
+
+/// The rows an append trigger ledger kept, in its order, through the reducer the log goes through.
+/// An old image is a delete and a new image an insert, so no two rows have to be paired.
+#[cfg(feature = "acceptance-drills")]
+fn reduce_ledger(ledger: &Path, tables: &Path) -> Result<String, String> {
+    use tyn_core::pgoutput::{Column, Frame, Lsn, OldTuple, ReplicaIdentity, Value};
+    let input = fs::read(ledger).map_err(|_| "read ledger")?;
+    if input.len() > EVIDENCE_LIMIT {
+        return Err("ledger too large".into());
+    }
+    let mut ledger: Json = serde_json::from_slice(&input).map_err(|_| "invalid ledger")?;
+    let columns: Vec<(String, u32)> =
+        serde_json::from_value(ledger["columns"].take()).map_err(|_| "invalid columns")?;
+    let records: Vec<(String, Vec<Option<String>>)> =
+        serde_json::from_value(ledger["records"].take()).map_err(|_| "invalid records")?;
+    let tables: Vec<tyn_core::manifest::Table> =
+        serde_json::from_slice(&fs::read(tables).map_err(|_| "read tables")?)
+            .map_err(|_| "invalid tables")?;
+    let relation = ledger["relation"]
+        .as_u64()
+        .and_then(|oid| u32::try_from(oid).ok())
+        .ok_or("invalid relation")?;
+    let table = tables.iter().find(|table| table.object_id == relation);
+    let Some(table) = table.filter(|_| ledger["format"] == "tyn-append-ledger/1") else {
+        return Err("unknown ledger format or relation".into());
+    };
+    let mut frames = vec![
+        Frame::Begin {
+            xid: 1,
+            final_lsn: Lsn(1),
+            commit_time: 0,
+        },
+        Frame::Relation {
+            oid: relation,
+            schema: table.schema.clone(),
+            name: table.name.clone(),
+            identity: ReplicaIdentity::Full,
+            columns: columns
+                .into_iter()
+                .map(|(name, type_oid)| Column {
+                    name,
+                    type_oid,
+                    type_modifier: -1,
+                    key: true,
+                })
+                .collect(),
+        },
+    ];
+    for (kind, row) in records {
+        let row = row
+            .into_iter()
+            .map(|text| text.map_or(Value::Null, Value::Text))
+            .collect();
+        frames.push(match kind.as_str() {
+            "old" => Frame::Delete {
+                relation,
+                old: OldTuple::Row(row),
+            },
+            "new" => Frame::Insert { relation, new: row },
+            _ => return Err("the ledger holds a record that is not a row image".into()),
+        });
+    }
+    frames.push(Frame::Commit {
+        commit_lsn: Lsn(1),
+        end_lsn: Lsn(2),
+        commit_time: 0,
+    });
+    let reduced = reduce::reduce(
+        &frames,
+        &tables,
+        &|_| None,
+        ReduceLimits {
+            max_state_bytes: reduce::MAX_STATE_BYTES,
+        },
+    )
+    .map_err(|_| "ledger reduction incomplete")?;
+    let mut result = json!({});
+    add_facts(&mut result, &reduced);
+    Ok(result.to_string())
 }
 
 #[cfg(feature = "acceptance-drills")]
@@ -121,6 +245,21 @@ fn decode_recovery(directory: &Path) -> Result<String, String> {
     serde_json::to_writer(output, &frames.iter().map(frame).collect::<Vec<_>>())
         .map_err(|_| "write diagnostic frames")?;
     Ok("diagnostic frames written; capture coverage remains incomplete".into())
+}
+
+// Change one expected value after the signature check, so the unchanged clone must be refused.
+#[cfg(feature = "acceptance-drills")]
+fn substitute(fault: &str, position: &mut Option<String>, identifier: &mut u64, role: &mut String) {
+    let other = |text: &mut String| {
+        let last = text.pop();
+        text.push(if last == Some('0') { '8' } else { '0' });
+    };
+    match fault {
+        "wrong-position" => position.iter_mut().for_each(other),
+        "wrong-identifier" => *identifier ^= 1,
+        "wrong-role" => other(role),
+        _ => {}
+    }
 }
 
 // The host supervisor drives these test-only checkpoints, with a bounded wait.
@@ -197,9 +336,18 @@ fn execute(
     capture: Option<bool>,
     drill: Option<&str>,
 ) -> Result<String, String> {
-    let seed =
-        Manifest::read(&fs::read(manifest).map_err(|e| format!("{}: {e}", manifest.display()))?)
-            .map_err(|e| e.to_string())?;
+    let seed = sign::read_manifest(manifest, std::env::var_os(sign::TRUSTED_KEYS))?;
+    #[cfg(feature = "acceptance-drills")]
+    let seed = {
+        let mut seed = seed;
+        substitute(
+            drill.unwrap_or_default(),
+            &mut seed.start_position,
+            &mut seed.system_identifier,
+            &mut seed.role_digest,
+        );
+        seed
+    };
     let script = sql_file(script)?;
     let verify = verify.map(sql_file).transpose()?;
     let pg_bin = std::env::var_os("TYN_PG_BIN").map_or_else(
@@ -556,7 +704,19 @@ pub(crate) fn read_capture(
             },
             Instant::now() + Duration::from_secs(90),
         )
-        .map_err(|_| "evidence read incomplete".into())
+        .map_err(|error| read_failure(&error))
+}
+
+/// A refusal at the reader's own limit says so, because a size run accepts no other failed read.
+fn read_failure(error: &tyn_cell::evidence::EvidenceError) -> String {
+    use tyn_cell::evidence::EvidenceError;
+    use tyn_core::pgoutput::FrameError;
+    match error {
+        EvidenceError::Frame(FrameError::LimitExceeded) => {
+            "evidence read incomplete: over the reader's limit".into()
+        }
+        _ => "evidence read incomplete".into(),
+    }
 }
 
 pub(crate) fn capture_report(
@@ -613,25 +773,27 @@ pub(crate) fn capture_report(
         "agent_sessions_gone_at_seal":true,"prepared_empty_at_seal":true,
         "wal_relations":locator,"timeline":timeline});
     if let Some(reduced) = reduced {
-        let key =
-            |key: &reduce::RowKey| json!({"relation": key.relation, "key": hex(&key.encoded)});
-        result["keys"] = json!(reduced.keys.iter().map(|state| {
-            let image = |row: &reduce::Row<'_>| row.iter().map(|v| value(v)).collect::<Vec<_>>();
-            json!({"relation":state.key.relation,"key":hex(&state.key.encoded),"first":state.first.as_ref().map(image),"last":state.last.as_ref().map(image)})
-        }).collect::<Vec<_>>());
-        result["differences"] = json!(
-            reduced
-                .differences()
-                .map(|state| key(&state.key))
-                .collect::<Vec<_>>()
-        );
-        result["touched"] = json!(reduced.touched().map(key).collect::<Vec<_>>());
-        result["unchanged_touched"] =
-            json!(reduced.unchanged_touched().map(key).collect::<Vec<_>>());
+        add_facts(&mut result, &reduced);
     } else {
         result["reducer_status"] = json!("not_run");
     }
     Ok(result)
+}
+
+fn add_facts(result: &mut Json, reduced: &reduce::Reduction<'_>) {
+    let key = |key: &reduce::RowKey| json!({"relation": key.relation, "key": hex(&key.encoded)});
+    result["keys"] = json!(reduced.keys.iter().map(|state| {
+        let image = |row: &reduce::Row<'_>| row.iter().map(|v| value(v)).collect::<Vec<_>>();
+        json!({"relation":state.key.relation,"key":hex(&state.key.encoded),"first":state.first.as_ref().map(image),"last":state.last.as_ref().map(image)})
+    }).collect::<Vec<_>>());
+    result["differences"] = json!(
+        reduced
+            .differences()
+            .map(|state| key(&state.key))
+            .collect::<Vec<_>>()
+    );
+    result["touched"] = json!(reduced.touched().map(key).collect::<Vec<_>>());
+    result["unchanged_touched"] = json!(reduced.unchanged_touched().map(key).collect::<Vec<_>>());
 }
 
 fn export_wal(
@@ -947,6 +1109,22 @@ mod tests {
     #[cfg(feature = "acceptance-drills")]
     #[test]
     fn drill_cli_requires_an_explicit_known_fault() {
+        let before = (Some("0/1A2B3C8".to_owned()), 7u64, "40".to_owned());
+        for (fault, changed) in [
+            ("before-start", [false, false, false]),
+            ("wrong-position", [true, false, false]),
+            ("wrong-identifier", [false, true, false]),
+            ("wrong-role", [false, false, true]),
+        ] {
+            let mut after = before.clone();
+            substitute(fault, &mut after.0, &mut after.1, &mut after.2);
+            let found = [
+                after.0 != before.0,
+                after.1 != before.1,
+                after.2 != before.2,
+            ];
+            assert_eq!(found, changed, "{fault}");
+        }
         for args in [
             vec![],
             vec!["unknown", "--seed", "dev", "--script", "case.sql"],
@@ -962,6 +1140,71 @@ mod tests {
         ] {
             assert_eq!(drill(&args).err().map(|error| error.0), Some(2));
         }
+    }
+
+    #[cfg(feature = "acceptance-drills")]
+    #[test]
+    fn ledger_images_reduce_to_the_three_facts() {
+        let folder = std::env::temp_dir().join(format!("tyn-reduce-ledger-{}", std::process::id()));
+        fs::create_dir_all(&folder).expect("test folder");
+        let (ledger, tables) = (folder.join("ledger.json"), folder.join("tables.json"));
+        fs::write(
+            &tables,
+            r#"[{"schema":"public","name":"orders","object_id":5,"key_columns":["id"],"identity":"full",
+                "eligible":true,"reason":null,"partition_root":null,"widest_row_bytes":0,
+                "converted_from_unlogged":false}]"#,
+        )
+        .expect("test tables");
+        // Key 7 changes, key 8 is written and restored, key 9 is inserted and deleted.
+        let records = r#"[["old",["7","0"]],["new",["7","1"]],["old",["8","0"]],["new",["8","1"]],
+            ["old",["8","1"]],["new",["8","0"]],["new",["9",null]],["old",["9",null]]]"#;
+        let reduced = |records: &str| {
+            let text = format!(
+                r#"{{"format":"tyn-append-ledger/1","relation":5,"columns":[["id",20],["status",23]],"records":{records}}}"#
+            );
+            fs::write(&ledger, text).expect("test ledger");
+            drill(&[
+                "reduce-ledger",
+                ledger.to_str().expect("path"),
+                tables.to_str().expect("path"),
+            ])
+        };
+        let facts: Json = serde_json::from_str(&reduced(records).expect("reduced")).expect("facts");
+        let count = |name: &str| facts[name].as_array().expect("list").len();
+        assert_eq!(
+            (
+                count("differences"),
+                count("touched"),
+                count("unchanged_touched")
+            ),
+            (1, 3, 2)
+        );
+        assert!(reduced(r#"[["truncate",[]]]"#).is_err());
+        fs::remove_dir_all(folder).expect("test cleanup");
+    }
+
+    #[test]
+    fn only_a_refusal_at_the_limit_names_the_limit() {
+        use tyn_cell::evidence::EvidenceError;
+        use tyn_core::pgoutput::FrameError;
+        let limit = read_failure(&EvidenceError::Frame(FrameError::LimitExceeded));
+        assert_eq!(limit, "evidence read incomplete: over the reader's limit");
+        let other = read_failure(&EvidenceError::Frame(FrameError::Incomplete { offset: 0 }));
+        assert_eq!(other, "evidence read incomplete");
+    }
+
+    #[cfg(feature = "acceptance-drills")]
+    #[test]
+    fn capture_decode_refuses_non_copy() {
+        let path = std::env::temp_dir().join(format!("tyn-decode-capture-{}", std::process::id()));
+        fs::write(&path, b"not a binary COPY").expect("test COPY");
+        assert_eq!(
+            drill(&["decode-capture", path.to_str().expect("path"), "-"])
+                .err()
+                .map(|error| error.0),
+            Some(4)
+        );
+        fs::remove_file(path).expect("test cleanup");
     }
 
     #[cfg(feature = "acceptance-drills")]

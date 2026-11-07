@@ -141,8 +141,10 @@ fn live_identity(
 
 fn execute(request: Request) -> Result<(), String> {
     let origin = Instant::now();
-    let seed = Manifest::read(&fs::read(&request.manifest).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    let seed = crate::sign::read_manifest(
+        &request.manifest,
+        std::env::var_os(crate::sign::TRUSTED_KEYS),
+    )?;
     if !matches!(
         (&seed.capture, request.mode),
         (Capture::Log, Mode::Log)

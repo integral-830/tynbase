@@ -1,7 +1,12 @@
-//! `tynbase seed build`. Exit 2 is a wrong call, exit 4 a build that did not finish
+//! `tynbase seed build`, `verify` and `public-key`. Exit 2 is a wrong call, exit 4 a build that did not finish
 //! (docs/testing.md).
 
+use std::io::Write;
+use std::path::Path;
+
 use tyn_cell::seed::{Build, Mode, Zfs};
+
+use crate::sign;
 
 pub const USAGE: &str = "usage: tynbase seed build --pg-bin <folder> --dataset <pool/name> \
 --database <name> --tenant <uuid> --project <uuid> --manifest <file> \
@@ -9,15 +14,58 @@ pub const USAGE: &str = "usage: tynbase seed build --pg-bin <folder> --dataset <
 
 pub fn build(args: &[&str]) -> Result<String, (u8, String)> {
     let (build, storage, mode) = parse(args).map_err(|why| (2, format!("{why}\n{USAGE}")))?;
+    // Before anything is created: no key, no seed.
+    let dataset = args
+        .iter()
+        .skip_while(|a| **a != "--dataset")
+        .nth(1)
+        .copied();
+    let key =
+        sign::signing_key(std::env::var_os(sign::SIGNING_KEY), dataset).map_err(|why| (4, why))?;
+    let signature = sign::signature_path(&build.manifest);
+    if signature.exists() {
+        return Err((4, format!("{} already exists", signature.display())));
+    }
     let manifest = build
         .run_with_capture(&storage, mode)
         .map_err(|why| (4, why))?;
+    write_signature(&build.manifest, &signature, &key).map_err(|why| (4, why))?;
     Ok(format!(
         "seed {} snapshot {} start {}",
         manifest.seed_id,
         manifest.snapshot,
         manifest.start_position.unwrap_or_default()
     ))
+}
+
+/// Signs the manifest as it is on disk. An existing signature file is never replaced.
+fn write_signature(
+    manifest: &Path,
+    signature: &Path,
+    key: &ed25519_dalek::SigningKey,
+) -> Result<(), String> {
+    let bytes = std::fs::read(manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    std::fs::File::create_new(signature)
+        .and_then(|mut file| {
+            file.write_all(sign::sign(key, &bytes).as_bytes())?;
+            file.sync_all()
+        })
+        .map_err(|e| format!("{}: {e}", signature.display()))
+}
+
+pub fn verify(args: &[&str]) -> Result<String, (u8, String)> {
+    let ["--manifest", manifest] = args else {
+        return Err((2, sign::VERIFY_USAGE.into()));
+    };
+    let seed = sign::read_manifest(Path::new(manifest), std::env::var_os(sign::TRUSTED_KEYS))
+        .map_err(|why| (4, why))?;
+    Ok(format!("seed {} is signed by a trusted key", seed.seed_id))
+}
+
+pub fn public_key() -> Result<String, (u8, String)> {
+    let key =
+        sign::signing_key(std::env::var_os(sign::SIGNING_KEY), None).map_err(|why| (4, why))?;
+    Ok(sign::public_key(&key))
 }
 
 fn parse(args: &[&str]) -> Result<(Build, Zfs, Mode), String> {
