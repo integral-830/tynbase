@@ -40,7 +40,7 @@ class Arguments(unittest.TestCase):
         self.refused("--database", "tyn_a", "--rows", "100", "--password", "x")
 
     def test_good_arguments_reach_psql(self):
-        for size in (("--rows", "9"), ("--rows", "33000000"), ("--full",)):
+        for size in (("--rows", "9"), ("--rows", "33000000"), ("--full",), ("--rows", "9", "--wide")):
             code, status, message = run("--database", "tyn_" + "a" * 59, *size)
             self.assertEqual((code, status), (2, "usage"))
             self.assertIn("psql is not installed", message)

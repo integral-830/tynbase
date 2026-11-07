@@ -44,7 +44,7 @@ CREATE TABLE orders (id bigint, status integer, pad text NOT NULL);
 INSERT INTO orders
 SELECT id,
        CASE WHEN id IN (7, 8) THEN 0 WHEN id = 9 THEN NULL ELSE get_byte(h, 0) % 4 END,
-       encode(h, 'hex')
+       {pad}
 FROM (SELECT id, sha512(convert_to(:'seed' || ':' || id, 'UTF8')) AS h
       FROM generate_series(1, :'rows'::bigint + 1) AS id
       WHERE id <> 10
@@ -53,6 +53,11 @@ ALTER TABLE orders ADD PRIMARY KEY (id);
 COMMIT;
 VACUUM (FREEZE, ANALYZE) orders;
 """
+
+# --wide puts 16 such hashes of h in pad, 2,048 digits, for the wide-row reads.
+PAD = "encode(h, 'hex')"
+WIDE_PAD = ("(SELECT string_agg(encode(sha512(h || int4send(n)), 'hex'), '' ORDER BY n) "
+            "FROM generate_series(1, 16) AS n)")
 
 # SHA-256 over the SHA-256 of each row in id order. A row is '<id>:<status>:<pad>'
 # with 'null' for SQL NULL. An absent row adds nothing, so it differs from NULL.
@@ -114,6 +119,7 @@ def generate(arguments):
     size = parser.add_mutually_exclusive_group(required=True)
     size.add_argument("--rows", type=row_count)
     size.add_argument("--full", action="store_true", help="a table of 1 GiB")
+    parser.add_argument("--wide", action="store_true", help="a pad of 2,048 characters in place of 128")
     options = parser.parse_args(arguments)
     rows = FULL_ROWS if options.full else options.rows
     seed = tomllib.loads(VERSIONS.read_text())["fixture"]["seed"]
@@ -123,7 +129,7 @@ def generate(arguments):
     except ConnectionError as error:
         raise UsageError(str(error)) from None
     psql(CREATE, db=options.database)
-    psql(LOAD, options.database, seed=seed, rows=rows)
+    psql(LOAD.format(pad=WIDE_PAD if options.wide else PAD), options.database, seed=seed, rows=rows)
     checksum = psql(CHECKSUM, options.database)
     count, heap_bytes = map(int, psql(FACTS, options.database).split("|"))
     if count != rows:
