@@ -1,27 +1,32 @@
 """Additional measured-host S004/S005 checks, with explicit outstanding dependencies."""
 
+import errno
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import struct
 import statistics
 import math
 import subprocess
 import sys
+import threading
+import time
 from types import SimpleNamespace
 
 from accept import ROOT, Stop, seal
-from accept_s003 import attempt_path, oracle_cleanup_complete, write
+from accept_s003 import attempt_path, checked, oracle_cleanup_complete, write
 from accept_s004 import (capture_case, full_trace, observed_trace, position, projection, reduce_matches,
                          run_command, sha, transcript_text, verified_rows, verify_sql, wal_counts)
 
 # The card's due conditions are distinct from cases due at later steps.
 COMMON = {
     "stock_oracle_regression": "needs a sealed S003 stock-oracle receipt from this exact revision and host class",
-    "BM-04.a": "requires a complete accepted S003 timing comparison with the earlier-build baseline",
-    "earlier_build_rerun": "requires the accepted previous-build identity and K01/K02/K15 where due plus earlier budgets",
+    "BM-04.a": "requires a complete approved S003 timing comparison with the earlier-build baseline",
+    "earlier_build_rerun": "requires the approved previous-build identity and K01/K02/K15 where due plus earlier budgets",
 }
 S004 = {
     "BM-01.c": "requires exact-revision stock oracle correct verdicts for all 20 K cases and zero false passes",
@@ -38,40 +43,62 @@ S004 = {
     "live_marker_epoch": "SEAL postmaster start epoch has not been substituted in a complete live binary COPY",
     "live_marker_missing": "SEAL marker has not been removed from an otherwise complete live COPY",
     "live_marker_order": "the first and last marker kinds have not been swapped in a complete live COPY",
-    "quota_during_read": "capture has a 64 MiB and one-million-frame cap; a larger bounded reader and isolated quota fault with a concurrent control trial are required",
+    "quota_during_read": "a read under a too small clone quota, with a control trial beside it, has not run",
     "crash_before_seal": "the test-only OPEN/acknowledged-commit crash and manual recovery diagnostic has not run",
-    "trigger_controls": "requires separately provisioned replica-WAL seeds with catalog-version, role, partition/cascade, TRUNCATE and protected marker checks; LocalCell accepts only log manifests",
-    "million_row_resources": "one million row records exceed the capture artifact/frame limits; collect decode temp bytes, result bytes, peak memory and available space on a bounded larger reader",
-    "wide_row_lose_case": "requires the 1M by 2 KiB fixture and bounded capture larger than the existing 64 MiB cap",
-    "BM-02.a": "requires paired P1 capture-off/log commit p99s at matched throughput and the accepted baseline interval",
-    "BM-02.c": "requires 16/40/100/400/1000-byte same-page update fixtures, WAL bytes excluding page images, and the accepted comparison interval",
-    "BM-02.e": "requires paired P1 capture-off/log mean and CPU per commit and the accepted comparison interval",
+    "after_undo_budget_reruns": "not measured: BM-04.a on the previous build after an undo",
+    "trigger_controls": "needs the key, append and summary trigger seeds and the drill judge",
+    "million_row_resources": "the million-row read has not run",
+    "wide_row_lose_case": "needs the 1M by 2 KiB seed s004-wide",
+    "BM-02.a": "only the 5% total ceiling applies at S004; the paired capture-off/log P1 run is not made by this runner",
+    "BM-02.c": "the 16/40/100/400/1000-byte same-page updates have not been counted",
+    "BM-02.e": "only the 5% total ceiling applies at S004; the paired capture-off/log mean and CPU run is not made by this runner",
     "five_mode_components": "requires off, log, key, append and summary trial provisioning plus commit, WAL and decode CPU counters",
     "submission_to_decoded_output": "the submission-to-decode receipt has not been collected from all 15 live cases",
-    "capture_off_undo": "requires a replica-WAL seed without a slot and a verified branch path for that mode",
+    "capture_off_undo": "needs the capture-off seed s006-off and the drill judge",
 }
 S005 = {
+    "after_undo_budget_reruns": "not measured: BM-02.a and BM-04.a on the previous build after an undo",
     "branch_policy_verdicts": "the log path does not prove writer identity, exclusion and fencing over the entire interval",
     "BM-01.c": "requires independently graded product verdicts for the 15 due K cases, including zero false passes",
     "reducer_contract": "pinned host executable has not exercised cut/reordered/TRUNCATE and TOAST/key-move refusal tests",
     "generated_histories": "100000 independent model histories must run in the pinned host executable",
     "G04_log": "live G04 log capture, independent table comparison and WAL counts have not run",
     "G04_ledger_negatives": "requires tuned trigger seeds and the actual replica-role/private-ledger integrity checks",
+    "removed_first_image_check": "K02 has not been shown to fail with the first image taken on every change",
     "component_replay": "ten one-core replays per 100/10000/1000000-key and one-million-write single-key workload have not run",
-    "BM-07.a": "requires the accepted previous-build replay and deciding throughput interval",
-    "BM-07.b": "requires the accepted previous-build replay and deciding peak-memory interval",
+    "BM-07.a": "requires the approved previous-build replay and deciding throughput interval",
+    "BM-07.b": "requires the approved previous-build replay and deciding peak-memory interval",
     "BM-02.a": "requires the earlier capture-on/off P1 paired comparison at this revision",
     "capture_mode_parity": "requires the same live K/G04 facts and complete coverage from independently provisioned log and ledger seeds",
     "reducer_undo": "the test-only capture-only K01/K02 undo demonstration has not run",
 }
+# Conditions that yield only timing or resource timing numbers. Every other condition is a correctness check.
+TIMING = {"BM-02.a", "BM-02.e", "BM-04.a", "BM-07.a", "BM-07.b", "five_mode_components", "after_undo_budget_reruns"}
+# A time, but no budget of its own: it neither holds correctness open nor decides timing.
+OBSERVED = "submission_to_decoded_output"
 FUTURE = {"K15": "S007", "K16": "S010", "K17": "S011", "K18": "S008", "K20": "S010"}
 WORKLOADS = ("100", "10000", "1000000", "repeat")
 REPLAYS = 10
+# Room left to a clone while its log is read. The faulted script makes about 30 MB of frames, which must go to disk.
+QUOTA_HEADROOM = 1024 * 1024
+# The statement the quota judge fixes, byte for byte.
+QUOTA_SCRIPT = ("UPDATE public.orders SET status = 3 WHERE id IN "
+                "(SELECT id FROM public.orders ORDER BY id LIMIT 1000000);\n")
+CONTROL_WAIT = 60
+# The runner's own copy of the slot, byte for byte as the quota judge fixes it.
+PEEK_COPY = (b"COPY (SELECT data FROM pg_logical_slot_peek_binary_changes('tyn_ev', NULL, NULL,\n"
+             b"      'proto_version', '1', 'publication_names', 'tyn_all', 'messages', 'true')) TO STDOUT (FORMAT binary);\n")
+FILL_CHUNKS = 2048  # 128 MB: far past the headroom, so reaching it means no quota holds
 
 
 def conditions(step):
     requirements = {**COMMON, **(S004 if step == "S004" else S005)}
     return {name: {"status": "pending", "reason": reason} for name, reason in requirements.items()}
+
+
+def not_measured(step):
+    """The timing reruns after an undo, which the founder's decision of 27 December leaves owed."""
+    return [(S004 if step == "S004" else S005)["after_undo_budget_reruns"]]
 
 
 def check_status(cases, checks):
@@ -81,6 +108,18 @@ def check_status(cases, checks):
     if any(check["status"] == "unfinished" for check in checks.values()):
         return "unfinished"
     return step_status(cases, [name for name, entry in checks.items() if entry["status"] != "match"])
+
+
+def two_verdicts(cases, checks, failed, complete):
+    """Correctness from the cases and the correctness conditions; timing from the rest."""
+    from accept import verdicts
+    gap = {"match": "match", "mismatch": "mismatch"}
+    correct = [gap.get(entry["status"], "pending")
+               for entry in [*cases, *(check for name, check in checks.items() if name not in TIMING and name != OBSERVED)]]
+    timed = [check for name, check in checks.items() if name in TIMING]
+    ran = any(check["status"] != "pending" or "absolute_observation" in check for check in timed)
+    return verdicts(correct + ["mismatch"] * failed + ["pending"] * (not complete),
+                    [gap.get(check["status"], "inconclusive") for check in timed] if ran else [])
 
 
 def pending_checks(checks):
@@ -217,6 +256,39 @@ def marker_payload(message):
     return lines
 
 
+def copied_updates(path, attempt):
+    """The updates in the runner's own binary COPY of the slot, read row by row because it is large.
+
+    Raises ValueError unless the copy is whole, starts with this attempt's OPEN, ends with its SEAL and
+    changes rows only by update.
+    """
+    updates, outside, markers = 0, 0, []
+    with open(path, "rb") as copy:
+        header = copy.read(19)
+        if len(header) != 19 or not header.startswith(b"PGCOPY\n\xff\r\n\x00"):
+            raise ValueError("not a binary COPY")
+        copy.read(struct.unpack_from(">I", header, 15)[0])
+        while True:
+            head = copy.read(2)
+            if head == b"\xff\xff" and not copy.read(1):
+                break
+            size = copy.read(4)
+            if head != b"\x00\x01" or len(size) != 4 or (length := struct.unpack(">i", size)[0]) <= 0:
+                raise ValueError("incomplete binary COPY")
+            message = copy.read(length)
+            if len(message) != length or message[:1] in (b"I", b"D", b"T"):
+                raise ValueError("incomplete binary COPY, or a change that is not an update")
+            if message[:1] == b"U":
+                updates += 1
+                outside += len(markers) != 1
+            lines = marker_payload(message) if message[:1] == b"M" else None
+            if lines:
+                markers.append((lines[1], lines[2]))
+    if outside or markers != [(b"OPEN", attempt.encode()), (b"SEAL", attempt.encode())]:
+        raise ValueError("the copy does not hold one OPEN and one SEAL of this attempt with every update between them")
+    return updates
+
+
 def marker_boundaries(rows):
     transactions, current = [], None
     for _, _, message in rows:
@@ -265,6 +337,10 @@ def psql_fault(real, witness, mode, args):
     if sql.count(read) != 1:
         done = subprocess.run([real, *args], input=sql)
         return done.returncode
+    if mode == "quota":
+        return quota_read(real, Path(witness), args, sql)
+    if mode == "measure":
+        return measured_read(real, Path(witness), args, sql)
     if mode == "warning":
         sql = sql.replace(b"COPY (\n", b"DO $$ BEGIN RAISE WARNING 'tyn_s004_acceptance_warning'; END $$;\nCOPY (\n", 1)
     elif mode == "publication":
@@ -315,6 +391,133 @@ def psql_fault(real, witness, mode, args):
     return done.returncode
 
 
+def clone_of(args):
+    """The dataset of the trial this psql talks to. Line 2 of PostgreSQL's socket lock file is the data directory."""
+    port, socket = args[args.index("-p") + 1], args[args.index("-h") + 1]
+    data = (Path(socket) / f".s.PGSQL.{port}.lock").read_text().splitlines()[1]
+    name, used, quota = checked("sudo", "-n", "zfs", "list", "-Hp", "-o", "name,used,quota", data).split()
+    if not re.fullmatch(r"[a-zA-Z0-9_.-]+/workers/[0-9a-f]{32}", name):
+        raise ValueError("not a trial dataset")
+    return name, int(used), "none" if quota == "0" else quota
+
+
+def fill(path):
+    """Write until the quota refuses. Returns the refusal's error name, or None if a write never failed."""
+    try:
+        with path.open("ab", buffering=0) as out:
+            for _ in range(FILL_CHUNKS):
+                out.write(os.urandom(64 * 1024))  # random, so compression frees nothing
+                os.fsync(out.fileno())
+    except OSError as error:
+        if error.errno not in (errno.EDQUOT, errno.ENOSPC):
+            raise
+        return errno.errorcode[error.errno]
+    return None
+
+
+def full_state(dataset, filler):
+    error = fill(filler)
+    available = int(checked("sudo", "-n", "zfs", "list", "-Hp", "-o", "available", dataset).split()[0])
+    return {"write_error": error, "available_bytes": available}
+
+
+def quota_read(real, witness, args, sql):
+    """Shrink this clone's quota, read, then keep the clone full while the runner's control trial runs."""
+    applied, finished = witness.with_name("applied"), witness.with_name("control-done")
+    name, used, before = clone_of(args)
+    evidence = {"mode": "quota", "dataset": name, "quota_bytes": used + QUOTA_HEADROOM}
+    checked("sudo", "-n", "zfs", "set", f"quota={used + QUOTA_HEADROOM}", name)
+    port, socket = args[args.index("-p") + 1], args[args.index("-h") + 1]
+    filler = Path((Path(socket) / f".s.PGSQL.{port}.lock").read_text().splitlines()[1]) / "tyn_quota_fill"
+    try:
+        done = subprocess.run([real, *args], input=sql, capture_output=True, timeout=100)
+        # The server removes its temporary files when the read fails, so the clone is filled again and kept full.
+        evidence["full_before_control"] = full_state(name, filler)
+        applied.touch()
+        deadline = time.monotonic() + CONTROL_WAIT
+        while not finished.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        evidence["held_for_control"] = finished.exists()
+        evidence["full_after_control"] = full_state(name, filler)
+    finally:
+        filler.unlink(missing_ok=True)
+        checked("sudo", "-n", "zfs", "set", f"quota={before}", name)
+    evidence["refused_by_quota"] = done.returncode != 0 and (
+        b"Disk quota exceeded" in done.stderr or b"No space left on device" in done.stderr)
+    # Asked now, while the clone is alive: did the script commit before the read ran out of space?
+    query = witness.with_name("committed.sql")
+    if query.is_file():
+        answer = subprocess.run([real, *args], input=query.read_bytes(), capture_output=True, timeout=60)
+        if answer.returncode == 0:
+            witness.with_name("committed.txt").write_bytes(answer.stdout)
+    witness.write_text(json.dumps(evidence))
+    sys.stdout.buffer.write(done.stdout)
+    sys.stderr.buffer.write(done.stderr)
+    return done.returncode
+
+
+def measured_read(real, witness, args, sql):
+    """The read as it is, with its result size, the temporary bytes it made and the room the clone had."""
+    name, _, _ = clone_of(args)
+    available = int(checked("sudo", "-n", "zfs", "list", "-Hp", "-o", "available", name).split()[0])
+    count = (b"COPY (SELECT coalesce((SELECT temp_bytes FROM pg_stat_database WHERE datname = current_database()), 0) "
+             b"+ coalesce((SELECT spill_bytes FROM pg_stat_replication_slots WHERE slot_name = 'tyn_ev'), 0)) TO STDOUT;\n")
+
+    def temporary():
+        time.sleep(1)  # statistics of an ended session arrive shortly after it
+        return int(subprocess.run([real, *args], input=count, capture_output=True, check=True, timeout=30).stdout)
+
+    # Taken first, so a product that gives up during its own read cannot cut the copy short.
+    if witness.with_name("copy-wanted").exists():
+        partial = witness.with_name("full.copy.partial")
+        try:
+            with partial.open("wb") as out:
+                copied = subprocess.run([real, *args], input=PEEK_COPY, stdout=out, stderr=subprocess.DEVNULL, timeout=80)
+            if copied.returncode == 0:
+                partial.replace(witness.with_name("full.copy"))
+            else:
+                partial.unlink()
+        except subprocess.TimeoutExpired:
+            partial.unlink()  # no copy, so the size entry stays pending; the sizes are still measured
+    before = temporary()
+    done = subprocess.run([real, *args], input=sql, capture_output=True, timeout=100)
+    witness.write_text(json.dumps({"mode": "measure", "result_bytes": len(done.stdout),
+                                   "temp_bytes": temporary() - before, "available_bytes": available}))
+    sys.stderr.buffer.write(done.stderr)
+    sys.stdout.buffer.write(done.stdout)
+    return done.returncode
+
+
+def drop_judged_copy(copy, receipt, source=None):
+    """The judged copy is several GB, so the results keep its size and checksum in its place."""
+    if copy.is_file():
+        with copy.open("rb") as whole:
+            receipt["full_copy"] = {"bytes": copy.stat().st_size,
+                                    "sha256": hashlib.file_digest(whole, "sha256").hexdigest()}
+        copy.unlink()
+        if source is not None:
+            source.unlink(missing_ok=True)  # the same bytes, under the run's own folder
+
+
+def quota_result(receipt, witness, rejected, artifact_absent, error_text, control_complete):
+    faulted = receipt["faulted"]
+    if not witness.get("refused_by_quota"):
+        receipt.update(status="pending", reason="the quota did not stop the read")
+    elif not rejected or not artifact_absent:
+        receipt.update(status="mismatch", reason="a read stopped by its quota supplied a complete capture")
+    elif faulted.get("exit_code") != 4 or "evidence read incomplete" not in error_text:
+        receipt.update(status="unfinished", reason="capture did not refuse the read at the expected phase")
+    elif not witness.get("held_for_control"):
+        receipt.update(status="unfinished", reason="the control trial did not finish while the quota was held")
+    elif not all(witness.get(when, {}).get("write_error") for when in ("full_before_control", "full_after_control")):
+        receipt.update(status="pending", reason="the clone was not shown full before and after the control trial")
+    elif not control_complete:
+        receipt.update(status="mismatch", reason="another trial did not go on beside the full one")
+    else:
+        receipt.update(status="match")
+        receipt.pop("reason", None)
+
+
 def fault_result(receipt, witness, mode, rejected, artifact_absent, error_text):
     intended = (witness.get("complete_copy") is True and witness.get("committed_boundary_messages") is True
                 and witness.get("fault_applied") is True and witness.get("real_psql_exit") == 0)
@@ -331,7 +534,8 @@ def fault_result(receipt, witness, mode, rejected, artifact_absent, error_text):
         receipt.pop("reason", None)
 
 
-def run_read_fault(binary, options, directory, verify, seen, mode, receipt):
+def faulted_options(options, directory, mode):
+    """A pg-bin folder whose psql applies one fault to the evidence read."""
     wrapper = directory / f"psql-{mode}"
     wrapper.mkdir(mode=0o700)
     witness = wrapper / "witness.json"
@@ -342,7 +546,137 @@ def run_read_fault(binary, options, directory, verify, seen, mode, receipt):
     command = shlex.join(map(str, (sys.executable, "-B", Path(__file__).resolve(), "_psql_fault", original / "psql", witness, mode)))
     launcher.write_text(f"#!/bin/sh\nexec {command} \"$@\"\n")
     launcher.chmod(0o700)
-    fault_options = SimpleNamespace(**{**vars(options), "pg_bin": str(wrapper)})
+    return SimpleNamespace(**{**vars(options), "pg_bin": str(wrapper)}), witness
+
+
+def run_wal_bytes(options, directory, receipt):
+    """BM-02.c on a private cluster of the pinned PostgreSQL; only the absolute ceiling exists at first use."""
+    transcript = directory / "wal-bytes"
+    transcript.mkdir(mode=0o700)
+    out = transcript / "report.json"
+    receipt.update(status="unfinished", transcript_directory=str(transcript))
+    env = {**os.environ, "TYN_PG_BIN": options.pg_bin, "TYN_PG_OPTIONS": "-c wal_level=logical"}
+    code, _, _ = run_command([sys.executable, "-B", ROOT / "ci/with_postgres.py", sys.executable, "-B",
+                              ROOT / "ci/wal_bytes.py", out], env, timeout=400, transcript=transcript)
+    if code or not out.is_file():
+        receipt["reason"] = "the log byte count did not finish"
+        return
+    observed = json.loads(out.read_text())
+    receipt.update(status=observed["status"], widths=observed["widths"], compared="absolute ceiling only")
+    if observed["status"] == "match":
+        receipt.pop("reason", None)
+    elif observed["status"] == "pending":
+        receipt["reason"] = "not every width was measured on its page"
+
+
+def run_quota_fault(binary, options, directory, verify, seen, receipt, out, seed, rows, size):
+    """The million-row read three ways: whole and measured, under a full quota, and a control beside that one.
+
+    Writes the quota judge's input below `out` and fills the million-row size entry from the whole read.
+    A field this run did not produce is left out, and the entry then cannot match.
+    """
+    from accept_s004_drills import QUOTA_JUDGE, SIZES, judge, measured_trial, quota_sql, size_result
+    script = directory / "quota.sql"
+    script.write_text(QUOTA_SCRIPT)
+    full, faulted, control, failure = {"status": "unfinished"}, {"status": "unfinished"}, {"status": "unfinished"}, []
+    receipt.update(status="unfinished", full=full, faulted=faulted, control=control)
+    whole, copy = measured_trial(binary, options, directory / "full-read", verify, seen, script, full, copy=True)
+    size_result(size, full, copy, rows >= 1_000_000)
+    fault_options, witness = faulted_options(options, directory, "quota")
+    query = quota_sql(directory)
+    if query is not None:
+        witness.with_name("committed.sql").write_text(query)
+    times = {}
+
+    def timed(name, *args):
+        times[name] = {"started_unix_ns": time.time_ns()}
+        try:
+            capture_case(*args)
+        finally:
+            times[name]["ended_unix_ns"] = time.time_ns()
+
+    def faulted_capture():
+        try:
+            timed("limited", binary, fault_options, script, verify, False, faulted, seen)
+        except BaseException as error:  # carried to the runner's thread
+            failure.append(error)
+
+    thread = threading.Thread(target=faulted_capture)
+    thread.start()
+    control_complete = False
+    try:
+        while thread.is_alive() and not witness.with_name("applied").exists():
+            time.sleep(0.1)
+        if thread.is_alive():
+            timed("control", binary, options, ROOT / "fixtures/kcases/k01.sql", verify, False, control, seen)
+            control_complete = True
+    except ValueError:
+        pass
+    finally:
+        witness.with_name("control-done").touch()
+        thread.join()
+    if failure and not isinstance(failure[0], ValueError):
+        raise failure[0]
+    if any(trial.get("recovery", {}).get("status") != "confirmed_clean" for trial in (faulted, control) if "recovery" in trial):
+        raise Stop("unfinished", "quota trial cleanup incomplete")
+    observation = json.loads(witness.read_text()) if witness.is_file() else {}
+    receipt["fault_witness"] = observation
+    artifact_absent = "attempt" in faulted and not (attempt_path(faulted["attempt"]) / "evidence/capture.json").exists()
+    errors = transcript_text(Path(faulted["transcript_directory"]) / "stderr.log") if "transcript_directory" in faulted else ""
+    quota_result(receipt, observation, bool(failure), artifact_absent, errors, control_complete)
+
+    inputs = out / "quota"
+    inputs.mkdir(mode=0o700, parents=True)
+    (inputs / "quota.sql").write_text(QUOTA_SCRIPT)
+    missing = []
+
+    def keep(entry, field, source, name, label):
+        if source is not None and source.is_file():
+            shutil.copyfile(source, inputs / name)
+            entry[field] = name
+        else:
+            missing.append(f"{label}.{field}")
+
+    def trial(label, record):
+        entry = {name: record[name] for name in ("attempt", "exit_code") if name in record}
+        missing.extend(f"{label}.{name}" for name in ("attempt", "exit_code") if name not in record)
+        written = attempt_path(record["attempt"]) / "evidence/capture.json" if "attempt" in record else None
+        entry["capture"] = None
+        if written is not None and written.is_file():
+            shutil.copyfile(written, inputs / f"{label}.json")
+            entry["capture"] = f"{label}.json"
+        return entry
+
+    document = {"format": "tyn-s004-quota-drill/1", "script": "quota.sql", "seed": seed,
+                "full": trial("full", full), "limited": trial("limited", faulted), "control": trial("control", control)}
+    log = attempt_path(faulted["attempt"]) / "postgresql.worker.log" if "attempt" in faulted else None
+    keep(document["full"], "copy", copy, "full.copy", "full")
+    keep(document["limited"], "output", log, "limited-server.log", "limited")
+    keep(document["limited"], "committed", witness.with_name("committed.txt"), "limited-committed.txt", "limited")
+    for label in ("limited", "control"):
+        document[label].update(times.get(label, {}))
+        missing.extend(f"{label}.{name}" for name in ("started_unix_ns", "ended_unix_ns") if name not in times.get(label, {}))
+    for when in ("full_before_control", "full_after_control"):
+        proof = observation.get(when, {})
+        if proof.get("write_error"):
+            document[when] = {name: proof[name] for name in ("write_error", "available_bytes")}
+        else:
+            missing.append(when)
+    measured = full.get("measurements", {})
+    document["measurements"] = {name: measured[name] for name in SIZES if measured.get(name, 0) > 0}
+    missing.extend(f"measurements.{name}" for name in SIZES if name not in document["measurements"])
+    write(inputs / "quota.json", document)
+    receipt["missing_fields"] = missing
+    receipt["judge"] = judge(out / "judge-quota", QUOTA_JUDGE, inputs)
+    drop_judged_copy(inputs / "full.copy", receipt, copy)
+    states = (receipt["status"], receipt["judge"], "pending" if missing else "match")
+    receipt["status"] = next((s for s in ("mismatch", "unfinished", "pending") if s in states), "match")
+    if receipt["status"] != "match":
+        receipt.setdefault("reason", "the quota judge did not answer match on complete input")
+
+
+def run_read_fault(binary, options, directory, verify, seen, mode, receipt):
+    fault_options, witness = faulted_options(options, directory, mode)
     receipt["status"] = "unfinished"
     rejected = False
     try:
@@ -375,6 +709,8 @@ def run_all_cuts(binary, options, directory, verify, seen, receipt):
         trial = {}
         receipt["trials"].append(trial)
         run_read_fault(binary, options, directory, verify, seen, f"cut-{cut}", trial)
+        if trial.get("status") == "mismatch":
+            receipt["status"] = "mismatch"  # kept if a later cut raises
         if trial.get("fault_witness", {}).get("frames") != frames:
             trial.update(status="pending", reason="the real input frame count changed between cuts")
     states = [trial["status"] for trial in receipt["trials"]]
@@ -586,7 +922,7 @@ def run_components(directory, target, version, checks, bench, head, host, run_id
         entry.update(status="match", samples=len(raw["samples"]))
         entry.pop("reason", None)
         for budget in ("BM-07.a", "BM-07.b"):
-            checks[budget]["reason"] = "ten one-core samples and an absolute observation interval are recorded; the accepted previous-build paired comparison remains unavailable"
+            checks[budget]["reason"] = "ten one-core samples and an absolute observation interval are recorded; the approved previous-build paired comparison remains unavailable"
             checks[budget]["absolute_observation"] = raw["absolute_intervals"][budget]
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         entry["reason"] = f"component replay incomplete ({type(error).__name__})"

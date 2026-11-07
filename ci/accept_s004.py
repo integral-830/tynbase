@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Run S004/S005 K-case capture and reduction checks on the measured host.
 
-The unmeasured correctness checks can run together on H1 or H1-S. Other
-acceptance checks remain pending until their own evidence exists.
+The unmeasured correctness checks can run together on H1 or H1-S. For S004,
+--correctness-only runs them on any ZFS host with the pinned versions, and
+--postgres runs the checks that need only PostgreSQL. Other acceptance checks
+remain pending until their own evidence exists.
 """
 
 import argparse
@@ -21,7 +23,8 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from accept import EXIT, REDUCED_MARK, REHEARSAL_MARK, ROOT, SMALL, Stop, seal, small_host_size
+from accept import (EXIT, REDUCED_MARK, REHEARSAL_MARK, ROOT, SMALL, Stop, seal, small_host_size,
+                    earlier_build_refusal, verify_seed_manifest)
 from accept_s002 import clean_head, measured_versions, release_build, stop_group
 from accept_s003 import TIMINGS, attempt_path, checked, recorded_dataset, seed_path, seed_receipt, write
 from generate import CHECKSUM
@@ -476,25 +479,49 @@ def step_status(cases, pending):
 def main(args):
     parser = argparse.ArgumentParser(prog="ci/run accept", allow_abbrev=False)
     parser.add_argument("step", choices=["S004", "S005"])
-    parser.add_argument("--host", choices=["H1", SMALL], required=True)
-    parser.add_argument("--host-facts", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--host", choices=["H1", SMALL])
+    mode.add_argument("--correctness-only", action="store_true", help="any ZFS host with the pinned versions and dataset settings; no timing")
+    mode.add_argument("--postgres", action="store_true", help="the checks that need only PostgreSQL; no ZFS")
+    parser.add_argument("--host-facts", type=Path)
     parser.add_argument("--pg-bin", default="/usr/lib/postgresql/18/bin")
-    parser.add_argument("--seed", required=True)
+    parser.add_argument("--seed")
     parser.add_argument("--database", default="tyn_orders")
     parser.add_argument("--s003-receipt", type=Path, help="sealed same-revision S003 cases.json containing stock-oracle teardown evidence")
+    parser.add_argument("--previous-sha", help="the build from before this step, for its reruns after undo")
     options = parser.parse_args(args)
+    if options.postgres and options.step != "S004":
+        parser.error("--postgres here is for S004; S005 has ci/accept_s005.py")
+    if not options.postgres and options.seed is None:
+        parser.error("--seed is required")
+    if options.host and options.host_facts is None:
+        parser.error("--host requires --host-facts")
+    if options.previous_sha and not re.fullmatch(r"[0-9a-f]{40}", options.previous_sha):
+        parser.error("--previous-sha must be a full commit ID")
+    refusal = options.previous_sha and earlier_build_refusal(options.previous_sha, options.step)
+    if refusal:
+        parser.error(refusal)
+    if options.postgres:
+        from accept_s004_drills import postgres_run
+        return postgres_run(options)
     if not re.fullmatch(r"[a-zA-Z0-9_]+", options.database):
         parser.error("--database must be a plain database name")
     try:
         if platform.system() != "Linux":
             raise ValueError("requires a measured Linux ZFS host")
-        facts = options.host_facts.read_text()
-        if not facts.strip() or REHEARSAL_MARK in facts or (options.host == "H1" and REDUCED_MARK in facts):
-            raise ValueError("host facts do not describe the selected measurement host")
-        if options.host == SMALL and (REDUCED_MARK not in facts or not small_host_size(facts)):
-            raise ValueError("H1-S requires reduced setup and measured host resources")
+        if options.correctness_only:
+            cpus, memory = os.cpu_count(), os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+            options.host = f"correctness-only-{cpus}vcpu-{memory // 2**30}GiB"
+            facts = f"{options.host}\n"
+        else:
+            facts = options.host_facts.read_text()
+            if not facts.strip() or REHEARSAL_MARK in facts or (options.host == "H1" and REDUCED_MARK in facts):
+                raise ValueError("host facts do not describe the selected measurement host")
+            if options.host == SMALL and (REDUCED_MARK not in facts or not small_host_size(facts)):
+                raise ValueError("H1-S requires reduced setup and measured host resources")
         path = seed_path(options.seed)
         head = clean_head(path)
+        verify_seed_manifest(ROOT / path)
         manifest = json.loads((ROOT / path).read_text())
         orders = [table for table in manifest["tables"] if table["schema"] == "public" and table["name"] == "orders"]
         if manifest["capture"]["kind"] != "log" or len(orders) != 1 or orders[0]["identity"] != "full" or orders[0]["key_columns"] != ["id"]:
@@ -511,19 +538,23 @@ def main(args):
     directory.mkdir(mode=0o700)
     (directory / "host-facts.txt").write_text(facts)
     receipts = [{"case": label, "status": "pending"} for label in CASES]
-    from accept_s004_checks import (FUTURE, check_status, conditions, pending_checks, prior_stock_receipt,
+    from accept_s004_checks import (FUTURE, check_status, conditions, not_measured, pending_checks, prior_stock_receipt, two_verdicts,
                                     run_all_cuts, run_capture_crash, run_components, run_conformance, run_g04,
-                                    run_read_fault, run_reducer_undo)
+                                    run_quota_fault, run_read_fault, run_reducer_undo, run_wal_bytes)
+    from accept_s004_drills import (attempt, run_after_undo, run_capture_off,
+                                    run_trigger_controls, run_wide_row)
     checks = conditions(options.step)
     result = {"step": options.step, "host": options.host, "sha": head, "run_id": run_id,
               "host_facts_sha256": hashlib.sha256(facts.encode()).hexdigest(),
-              "cases": receipts, "conditions": checks, "pending_checks": pending_checks(checks), "status": "unfinished"}
+              "cases": receipts, "conditions": checks, "pending_checks": pending_checks(checks), "status": "unfinished",
+              "not_measured": not_measured(options.step)}
     if options.step == "S005":
         result["future_cases"] = {case: {"status": "pending", "due_step": when} for case, when in FUTURE.items()}
     status = "unfinished"
+    failed = complete = False
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(EXIT["unfinished"]))
     try:
-        result["versions"] = measured_versions(options.pg_bin, options.host)
+        result["versions"] = measured_versions(options.pg_bin, None if options.correctness_only else options.host)
         result["seed"] = seed_receipt(path)
         result["build"] = release_build(directory, head, path)
         binary = directory / "tynbase"
@@ -553,14 +584,19 @@ def main(args):
             baseline_receipt["status"] = "mismatch"
             raise Stop("mismatch", "seed fixture differs from frozen expectation")
         baseline_receipt["status"] = "match"
+        captures = {}
         for receipt in receipts:
             label = receipt["case"]
             receipt["status"] = "unfinished"
             capture, verification, wal = capture_case(binary, options, ROOT / "fixtures/kcases" / f"{label.lower()}.sql",
                                                       verify, label in FAULTS, receipt, seen)
+            captures[label] = capture
             check_case(receipt, capture, verification, wal, oid, traces, reduced, initial, unaffected, manifest)
             write(folder / "cases.json", result)
-        if options.step == "S004":
+        if options.correctness_only:
+            for receipt in receipts:
+                receipt.pop("submission_to_decoded_us", None)
+        elif options.step == "S004":
             times = [receipt.get("submission_to_decoded_us") for receipt in receipts]
             if all(type(value) is int and value > 0 for value in times):
                 checks["submission_to_decoded_output"] = {"status": "match", "cases": len(times),
@@ -588,7 +624,24 @@ def main(args):
                                 ("remove-seal", "live_marker_missing"), ("misorder", "live_marker_order")):
                 run_read_fault(binary, options, directory, verify, seen, mode, checks[label])
                 write(folder / "cases.json", result)
+            drills = folder / "drills"
+            drills.mkdir(mode=0o700)
+            attempt(checks["quota_during_read"], lambda: run_quota_fault(
+                binary, options, directory, verify, seen, checks["quota_during_read"], drills,
+                {name: manifest[name] for name in ("seed_id", "manifest_digest")}, full[0],
+                checks["million_row_resources"]))
+            write(folder / "cases.json", result)
+            run_wide_row(binary, options, directory, seen, checks["wide_row_lose_case"])
+            write(folder / "cases.json", result)
+            run_trigger_controls(binary, options, directory, drills, checks["trigger_controls"])
+            write(folder / "cases.json", result)
+            run_capture_off(binary, options, directory, drills, checks["capture_off_undo"])
+            write(folder / "cases.json", result)
+            run_after_undo(options, directory, drills, head, options.previous_sha, checks["earlier_build_rerun"])
+            write(folder / "cases.json", result)
             run_all_cuts(binary, options, directory, verify, seen, checks["live_message_boundary_cuts"])
+            write(folder / "cases.json", result)
+            run_wal_bytes(options, directory, checks["BM-02.c"])
             write(folder / "cases.json", result)
             run_capture_crash(diagnostic, options, directory, oid, initial, unaffected, manifest, traces["K01"],
                               checks["crash_before_seal"])
@@ -598,22 +651,42 @@ def main(args):
             write(folder / "cases.json", result)
             run_reducer_undo(diagnostic, options, verify, seen, oid, initial, unaffected, manifest, traces, checks["reducer_undo"])
             write(folder / "cases.json", result)
-            bench = ROOT / "bench/results/S005" / run_id
-            run_components(directory, target, version, checks, bench, head, options.host, run_id)
+            drills = folder / "drills"
+            drills.mkdir(mode=0o700)
+            run_after_undo(options, directory, drills, head, options.previous_sha, checks["earlier_build_rerun"])
+            write(folder / "cases.json", result)
+            from accept_s005 import case_script, run_ledger_parity
+            run_ledger_parity(diagnostic, options, directory / "ledger-parity", captures,
+                              lambda: capture_case(diagnostic, options, case_script("G04"), verify, False, {}, seen)[0],
+                              oid, checks["capture_mode_parity"])
+            write(folder / "cases.json", result)
+            if not options.correctness_only:  # the replays yield timings and are judged with them
+                bench = ROOT / "bench/results/S005" / run_id
+                run_components(directory, target, version, checks, bench, head, options.host, run_id)
         if clean_head(path) != head or sha(ROOT / path) != result["seed"]["file_sha256"]:
             raise Stop("mismatch", "revision or seed manifest changed during run")
         status = check_status(receipts, checks)
+        complete = True
     except Stop as error:
         status = error.status
+        failed = status == "mismatch"
         result["reason"] = str(error)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, AssertionError, subprocess.SubprocessError, SystemExit, KeyboardInterrupt) as error:
         result["reason"] = f"incomplete run ({type(error).__name__})"
     finally:
+        # A mismatch once found stays, whatever a later step raised.
+        if any(entry["status"] == "mismatch" for entry in (*receipts, *checks.values())):
+            status, failed = "mismatch", True
         result["status"] = status
         result["pending_checks"] = pending_checks(checks)
+        if options.correctness_only:  # no time of this run can reach a verdict or a baseline
+            for receipt in receipts:
+                receipt.pop("submission_to_decoded_us", None)
+        judged = two_verdicts(receipts, checks, failed, complete)
+        result.update(judged)
         write(folder / "cases.json", result)
         seal(folder)
-    print(json.dumps({"status": status, "host": options.host, "results": str(folder)}))
+    print(json.dumps({"status": status, **judged, "host": options.host, "results": str(folder)}))
     return EXIT[status]
 
 

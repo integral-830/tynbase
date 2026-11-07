@@ -10,9 +10,9 @@ import unittest
 from unittest.mock import patch
 
 from accept import ROOT
-from accept_s004_checks import (FUTURE, check_g04, check_reducer_undo, check_status, compare_recovered_trace, component_sample, conditions, copy_rows,
+from accept_s004_checks import (drop_judged_copy, measured_read, FUTURE, check_g04, check_reducer_undo, check_status, compare_recovered_trace, component_sample, conditions, copy_rows,
                                 fault_result, marker_boundaries, observed_interval, pending_checks, prior_stock_receipt,
-                                psql_fault, test_receipt)
+                                psql_fault, quota_result, test_receipt)
 from test_accept_s004 import CASES, MANIFEST, OID, synthetic
 
 
@@ -87,6 +87,79 @@ class Checks(unittest.TestCase):
                 self.assertEqual(receipt["status"], "match")
                 fault_result(receipt, observation, mode, False, False, "")
                 self.assertEqual(receipt["status"], "mismatch")
+
+    def test_a_quota_read_is_held_for_the_control_and_the_quota_is_restored(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / ".s.PGSQL.50000.lock").write_text(f"7\n{root}\n")
+            witness = root / "witness.json"
+            (root / "control-done").touch()
+            calls = []
+            clone = f"tyn/workers/{'a' * 32}"
+
+            def zfs(*command):
+                calls.append(command)
+                if "available" in command:
+                    return "0\n"
+                return f"{clone}\t5000\t900000\n" if "list" in command else ""
+
+            sql = b"COPY (\n SELECT data FROM pg_catalog.pg_logical_slot_peek_binary_changes(x)) TO STDOUT;"
+            done = SimpleNamespace(returncode=3, stdout=b"", stderr=b"ERROR:  could not write to file: Disk quota exceeded")
+            def fill(path):
+                calls.append(("fill", path, (root / "applied").exists()))
+                path.touch()
+                return "EDQUOT"
+
+            with patch("accept_s004_checks.checked", zfs), patch("accept_s004_checks.fill", fill), patch("subprocess.run", return_value=done), \
+                    patch("sys.stdin", SimpleNamespace(buffer=io.BytesIO(sql))), \
+                    patch("sys.stdout", SimpleNamespace(buffer=io.BytesIO())), \
+                    patch("sys.stderr", SimpleNamespace(buffer=io.BytesIO())):
+                code = psql_fault("psql", str(witness), "quota", ["-p", "50000", "-h", str(root), "-f", "-"])
+            seen = json.loads(witness.read_text())
+            self.assertEqual(code, 3)
+            self.assertTrue(seen["refused_by_quota"] and seen["held_for_control"] and (root / "applied").exists())
+            # Full before the runner is told to start the control, still full after it, then emptied.
+            self.assertEqual([command[2] for command in calls if command[0] == "fill"], [False, True])
+            self.assertEqual(seen["full_before_control"], {"write_error": "EDQUOT", "available_bytes": 0})
+            self.assertFalse((root / "tyn_quota_fill").exists())
+            self.assertEqual([command[-2] for command in calls if "set" in command],
+                             [f"quota={5000 + 1024 * 1024}", "quota=900000"])
+
+    def test_a_failed_peek_leaves_no_partial_copy_and_a_judged_copy_is_not_kept(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            witness = Path(temporary) / "witness.json"
+            witness.with_name("copy-wanted").touch()
+            done = SimpleNamespace(returncode=1, stdout=b"0\n", stderr=b"")
+            with patch("accept_s004_checks.clone_of", return_value=("tyn/c", None, None)), \
+                    patch("accept_s004_checks.checked", return_value="1\n"), patch("time.sleep"), \
+                    patch("subprocess.run", return_value=done), \
+                    patch("sys.stdout", SimpleNamespace(buffer=io.BytesIO())), \
+                    patch("sys.stderr", SimpleNamespace(buffer=io.BytesIO())):
+                measured_read("psql", witness, [], b"")
+            self.assertEqual([path.name for path in Path(temporary).glob("full.copy*")], [])
+            copy, receipt = Path(temporary) / "full.copy", {}
+            copy.write_bytes(b"abc")
+            source = Path(temporary) / "source.copy"
+            source.write_bytes(b"abc")
+            drop_judged_copy(copy, receipt, source)
+            self.assertFalse(copy.exists() or source.exists())
+            self.assertEqual((receipt["full_copy"]["bytes"], receipt["full_copy"]["sha256"][:8]), (3, "ba7816bf"))
+
+    def test_quota_verdict_needs_the_refusal_and_a_control_that_went_on(self):
+        full = {"write_error": "EDQUOT", "available_bytes": 0}
+        witness = {"refused_by_quota": True, "held_for_control": True,
+                   "full_before_control": full, "full_after_control": full}
+        for change, rejected, absent, errors, control, status in (
+                ({}, True, True, "evidence read incomplete", True, "match"),
+                ({"refused_by_quota": False}, False, True, "", True, "pending"),
+                ({}, False, False, "evidence read incomplete", True, "mismatch"),
+                ({}, True, True, "other", True, "unfinished"),
+                ({"held_for_control": False}, True, True, "evidence read incomplete", True, "unfinished"),
+                ({}, True, True, "evidence read incomplete", False, "mismatch"),
+                ({"full_after_control": {"write_error": None}}, True, True, "evidence read incomplete", True, "pending")):
+            receipt = {"faulted": {"exit_code": 4}}
+            quota_result(receipt, {**witness, **change}, rejected, absent, errors, control)
+            self.assertEqual(receipt["status"], status, (change, errors, control))
 
     def test_missing_publication_error_does_not_prove_warning(self):
         receipt = {"exit_code": 4}
