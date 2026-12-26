@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import pathlib
+import platform
 import shutil
 import signal
 import subprocess
@@ -30,6 +31,18 @@ class Failed(Exception):
 
 def git(*args):
     return subprocess.run(["git", *args], cwd=ROOT, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def tools(out):
+    """What the run used. The library list is kept beside the result, where the system can give one."""
+    found = {"python": platform.python_version(), "system": platform.platform()}
+    for name, cmd in (("rustc", ["rustc", "-V"]), ("cargo", ["cargo", "-V"])):
+        found[name] = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True).stdout.strip() or None
+    if shutil.which("dpkg-query"):
+        listed = subprocess.run(["dpkg-query", "-W"], capture_output=True, text=True, check=True).stdout
+        pathlib.Path(out, "packages.txt").write_text(listed)
+        found["packages_sha256"] = digest(pathlib.Path(out, "packages.txt"))
+    return found
 
 
 def digest(path):
@@ -76,17 +89,21 @@ class Suite:
             proc.stdout.close()
         self.steps.append({"command": " ".join(cmd), "exit": code})
         if code:
-            unfinished = code == 4 or code < 0
-            raise Failed("unfinished" if unfinished else "mismatch", 4 if unfinished else 1, f"exit {code}: {' '.join(cmd)}")
+            # cargo ends a failed build or test with 101. Our own tools use the codes in docs/testing.md.
+            known = {1: ("mismatch", 1), 2: ("usage", 2), 3: ("inconclusive", 3)}
+            if cmd[0] == "cargo":
+                known = {1: ("mismatch", 1), 101: ("mismatch", 1)}
+            raise Failed(*known.get(code, ("unfinished", 4)), f"exit {code}: {' '.join(cmd)}")
 
     def tests(self, pattern, wrap=()):
         """Run tracked and new test files. At least one must exist, so an empty suite cannot pass."""
-        names = git("ls-files", "--cached", "--others", "--exclude-standard", "--", "ci", "fixtures", "tools").splitlines()
+        # -z keeps unusual names intact. Without it git quotes them and the file would be missed.
+        names = git("ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "ci", "fixtures", "tools").split("\0")
         found = [n for n in sorted(names) if pathlib.PurePath(n).match(pattern) and (ROOT / n).exists()]
         if not found:
             raise Failed("usage", 2, f"no test file matches {pattern}")
         for name in found:
-            self.run(*wrap, *PY, name)
+            self.run(*wrap, *PY, "ci/unit.py", name)
 
 
 def check(suite, _out):
@@ -148,7 +165,7 @@ def main():
         "run_id": env.get("GITHUB_RUN_ID"), "run_attempt": env.get("GITHUB_RUN_ATTEMPT"),
         "started": started.isoformat(timespec="seconds"),
         "seconds": round((datetime.datetime.now(datetime.timezone.utc) - started).total_seconds(), 1),
-        "steps": steps, "log_sha256": digest(out / "log.txt"),
+        "tools": tools(out), "steps": steps, "log_sha256": digest(out / "log.txt"),
     }
     (out / "result.json").write_text(json.dumps(result, indent=1) + "\n")
     if problem:

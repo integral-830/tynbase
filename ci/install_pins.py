@@ -35,6 +35,8 @@ def main():
     if (release["ID"], release["VERSION_ID"], platform.machine()) != (pins["os"]["name"], pins["os"]["version"], "x86_64"):
         sys.exit("install_pins: this is not the pinned system")
     CACHE.mkdir(parents=True, exist_ok=True)
+    # The published list of the pinned Rust release must still be the one that was reviewed.
+    fetch(pins["rust"]["channel_manifest"], pins["rust"]["sha256"])
     if "--python-only" not in sys.argv:
         pool = pins["postgresql"]["pool"]
         debs = [fetch(pool + urllib.parse.quote(name), sha) for name, sha in pins["postgresql"]["files"].items()]

@@ -8,6 +8,7 @@ A version other than the pinned one is refused unless TYN_PG_ANY_VERSION=1 is se
 import json
 import os
 import pathlib
+import signal
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
 def main():
+    # A time limit sends SIGTERM. Exit normally so the server is still stopped.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(4))
     if len(sys.argv) < 2:
         print(__doc__, file=sys.stderr)
         return 2

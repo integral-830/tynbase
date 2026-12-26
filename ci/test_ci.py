@@ -3,7 +3,9 @@ import importlib.machinery
 import importlib.util
 import io
 import pathlib
+import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import unittest
@@ -42,6 +44,20 @@ class Runner(unittest.TestCase):
     def test_empty_suite_cannot_pass(self):
         with self.assertRaises(ci_run.Failed):
             self.suite().tests("no_such_test_*.py")
+
+    def unit(self, body, name="test_x.py"):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp, name)
+            path.write_text("import unittest\n" + body)
+            return subprocess.run([sys.executable, "-B", CI / "unit.py", path], capture_output=True).returncode
+
+    def test_one_file(self):
+        case = "class T(unittest.TestCase):\n    def test_a(self):\n        "
+        self.assertEqual(self.unit(case + "pass\n"), 0)
+        self.assertEqual(self.unit(case + "self.fail()\n"), 1, "a file without unittest.main() must still fail")
+        self.assertEqual(self.unit(case + "self.skipTest('x')\n"), 2)
+        self.assertEqual(self.unit(""), 2)
+        self.assertEqual(self.unit("import no_such_module\n"), 4)
 
     def test_every_pin_has_a_checksum(self):
         pins = tomllib.loads((CI.parent / "versions.toml").read_text())
