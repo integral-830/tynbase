@@ -30,7 +30,8 @@ def main(path):
 
 if __name__ == "__main__":
     try:
-        sys.exit(main(sys.argv[1]))
-    except Exception:  # an import error is not a finding
+        code = main(sys.argv[1])
+    except BaseException:  # an import error or an early exit is not a finding, and never a pass
         traceback.print_exc()
-        sys.exit(4)
+        code = 4
+    sys.exit(code)

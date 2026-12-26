@@ -58,6 +58,7 @@ class Runner(unittest.TestCase):
         self.assertEqual(self.unit(case + "self.skipTest('x')\n"), 2)
         self.assertEqual(self.unit(""), 2)
         self.assertEqual(self.unit("import no_such_module\n"), 4)
+        self.assertEqual(self.unit("raise SystemExit(0)\n"), 4)
 
     def test_every_pin_has_a_checksum(self):
         pins = tomllib.loads((CI.parent / "versions.toml").read_text())
