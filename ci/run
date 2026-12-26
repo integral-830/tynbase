@@ -73,6 +73,7 @@ class Suite:
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, old)
+            proc.stdout.close()
         self.steps.append({"command": " ".join(cmd), "exit": code})
         if code:
             unfinished = code == 4 or code < 0
