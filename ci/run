@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""One entry for every check, so a job file only prepares the machine.
+
+Usage: ci/run <local|check|prep|clean-build>
+Writes target/ci/<suite>/log.txt and result.json. Exit codes are in docs/testing.md.
+"""
+import datetime
+import hashlib
+import json
+import os
+import pathlib
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+LIMITS = {"local": 180, "check": 180, "prep": 1500, "clean-build": 2400}  # seconds
+NEEDS_HOST = {"merge", "nightly", "accept", "weekly", "release"}
+PY = [sys.executable, "-B"]
+
+
+class Failed(Exception):
+    def __init__(self, status, code, what):
+        super().__init__(what)
+        self.status, self.code = status, code
+
+
+def git(*args):
+    return subprocess.run(["git", *args], cwd=ROOT, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def digest(path):
+    return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+
+
+class Suite:
+    def __init__(self, name, log):
+        self.log, self.deadline, self.steps = log, time.monotonic() + LIMITS[name], []
+
+    def say(self, text):
+        print(text, flush=True)
+        self.log.write(text + "\n")
+
+    def run(self, *cmd, cwd=ROOT):
+        """Run one command, copy its output to the log and stop its whole group at the limit."""
+        cmd = [str(c) for c in cmd]
+        self.say("== " + " ".join(cmd))
+        proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+
+        def stop(*_):
+            raise TimeoutError
+
+        old = signal.signal(signal.SIGALRM, stop)
+        signal.setitimer(signal.ITIMER_REAL, max(self.deadline - time.monotonic(), 0.01))
+        try:
+            for line in proc.stdout:
+                text = line.decode(errors="replace")
+                sys.stdout.write(text)
+                sys.stdout.flush()
+                self.log.write(text)
+            code = proc.wait()
+        except (TimeoutError, KeyboardInterrupt):
+            os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(20)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+            raise Failed("unfinished", 4, "time limit reached or interrupted: " + cmd[0])
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, old)
+        self.steps.append({"command": " ".join(cmd), "exit": code})
+        if code:
+            unfinished = code == 4 or code < 0
+            raise Failed("unfinished" if unfinished else "mismatch", 4 if unfinished else 1, f"exit {code}: {' '.join(cmd)}")
+
+    def tests(self, pattern, wrap=()):
+        """Run tracked and new test files. At least one must exist, so an empty suite cannot pass."""
+        names = git("ls-files", "--cached", "--others", "--exclude-standard", "--", "ci", "fixtures", "tools").splitlines()
+        found = [n for n in sorted(names) if pathlib.PurePath(n).match(pattern) and (ROOT / n).exists()]
+        if not found:
+            raise Failed("usage", 2, f"no test file matches {pattern}")
+        for name in found:
+            self.run(*wrap, *PY, name)
+
+
+def check(suite, _out):
+    suite.run("cargo", "fmt", "--all", "--check")
+    suite.run("cargo", "clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings")
+    suite.run("cargo", "test", "--workspace", "--locked")
+    suite.tests("test_*.py")
+
+
+def prep(suite, _out):
+    """Tests that need the pinned server. Each file gets its own new cluster."""
+    suite.tests("dbtest_*.py", wrap=[*PY, "ci/with_postgres.py"])
+
+
+def clean_build(suite, out):
+    if git("status", "--porcelain"):
+        raise Failed("usage", 2, "clean-build needs a clean tree")
+    with tempfile.TemporaryDirectory(prefix="tyn-build-") as tmp:
+        src = pathlib.Path(tmp, "src")
+        suite.run("git", "clone", "-q", "--no-local", ROOT, src)
+        suite.run("git", "checkout", "-q", git("rev-parse", "HEAD"), cwd=src)
+        suite.run("cargo", "build", "--workspace", "--release", "--locked", "--target-dir", pathlib.Path(tmp, "target"), cwd=src)
+        built = [p for p in pathlib.Path(tmp, "target", "release").iterdir() if p.is_file() and os.access(p, os.X_OK)]
+        if not built:
+            raise Failed("mismatch", 1, "the build made no program")
+        pathlib.Path(out, "binaries.sha256").write_text("".join(f"{digest(p)}  {p.name}\n" for p in sorted(built)))
+
+
+def main():
+    name = sys.argv[1] if len(sys.argv) == 2 else ""
+    if name in NEEDS_HOST:
+        print(f"ci/run: {name} needs a measurement host and is not built yet", file=sys.stderr)
+    if name not in LIMITS:
+        print("usage: ci/run <local|check|prep|clean-build>", file=sys.stderr)
+        print(json.dumps({"tool": "tyn-ci/1", "suite": name, "status": "usage"}))
+        return 2
+    out = ROOT / "target" / "ci" / name
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir(parents=True)
+    started = datetime.datetime.now(datetime.timezone.utc)
+    status, code, problem = "match", 0, None
+    steps = []
+    with open(out / "log.txt", "w", encoding="utf-8") as log:
+        try:
+            suite = Suite(name, log)
+            steps = suite.steps
+            {"local": check, "check": check, "prep": prep, "clean-build": clean_build}[name](suite, out)
+        except Failed as e:
+            status, code, problem = e.status, e.code, str(e)
+        except Exception as e:  # an unexpected error is never a finding
+            status, code, problem = "unfinished", 4, f"{type(e).__name__}: {e}"
+    env = os.environ
+    result = {
+        "tool": "tyn-ci/1", "suite": name, "status": status, "problem": problem,
+        "sha": git("rev-parse", "HEAD"), "head_sha": env.get("TYN_HEAD_SHA") or git("rev-parse", "HEAD"),
+        "clean_tree": not git("status", "--porcelain"),
+        "versions_sha256": digest(ROOT / "versions.toml"), "lock_sha256": digest(ROOT / "Cargo.lock"),
+        "place": "github" if env.get("GITHUB_ACTIONS") == "true" else "other",
+        "run_id": env.get("GITHUB_RUN_ID"), "run_attempt": env.get("GITHUB_RUN_ATTEMPT"),
+        "started": started.isoformat(timespec="seconds"),
+        "seconds": round((datetime.datetime.now(datetime.timezone.utc) - started).total_seconds(), 1),
+        "steps": steps, "log_sha256": digest(out / "log.txt"),
+    }
+    (out / "result.json").write_text(json.dumps(result, indent=1) + "\n")
+    if problem:
+        print("ci/run: " + problem, file=sys.stderr)
+    print(json.dumps({"tool": "tyn-ci/1", "suite": name, "status": status}), flush=True)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

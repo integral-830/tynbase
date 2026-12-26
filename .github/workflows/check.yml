@@ -1,0 +1,66 @@
+name: check
+
+on:
+  pull_request:
+    branches: [main, "integration/**"]
+  push:
+    branches: ["integration/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  TYN_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
+jobs:
+  suite:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { suite: check, pins: --python-only, minutes: 10 }
+          - { suite: prep, pins: "", minutes: 35 }
+          - { suite: clean-build, pins: --python-only, minutes: 45 }
+    name: ${{ matrix.suite }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.minutes }}
+    steps:
+      # The exact head of the pull request is tested, not a temporary merge.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TYN_HEAD_SHA }}
+          persist-credentials: false
+      - name: Install pinned tools
+        run: |
+          set -euo pipefail
+          python3 ci/install_pins.py $PINS | tail -1 >> "$GITHUB_PATH"
+          rustup show active-toolchain || rustup toolchain install
+        env:
+          PINS: ${{ matrix.pins }}
+      - name: Run
+        run: python3 ci/run "$SUITE"
+        env:
+          SUITE: ${{ matrix.suite }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ${{ matrix.suite }}-${{ github.run_attempt }}
+          path: target/ci/${{ matrix.suite }}/
+          if-no-files-found: error
+          retention-days: 14
+
+  # The only required check. It always runs, so a skipped or cancelled job cannot look green.
+  required:
+    if: always()
+    needs: [suite]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - run: test "$RESULT" = success
+        env:
+          RESULT: ${{ needs.suite.result }}
