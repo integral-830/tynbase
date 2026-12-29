@@ -342,11 +342,11 @@ def run_after_undo(options, directory, out, head, previous, entry):
         # A bad verdict is kept in the entry; the drills after this one still run.
         entry["rows"] = rows_status
         entry["status"] = worst([rows_status, entry["BM-01.c"]])
-        if options.step == "S004" and entry["status"] == "match":
-            # The S004 card reruns on a capture-off seed, which the previous build cannot read.
-            entry["status"] = "pending"
-            entry["reason"] = "the previous build ran on a log seed, not on the capture-off seed"
-        elif entry["status"] == "match":
+        if options.step == "S004":
+            # Card line 81 is this build on the capture-off seed (capture_off_undo). Line 83, this rerun, is the
+            # previous build on a seed that it can read (founder's ruling, 29 December 2026).
+            entry["capture_off_seed"] = "no build from before S004 can read or make a capture-off seed"
+        if entry["status"] == "match":
             entry.pop("reason", None)
         elif entry["BM-01.c"] != "match":
             entry["reason"] = "the previous build did not give every case its verdict"

@@ -141,7 +141,7 @@ class Drills(unittest.TestCase):
         self.assertEqual(entry["status"], "mismatch", entry)
         self.assertIn("did not finish a case", entry["reason"])
 
-    def test_s004_rerun_on_a_log_seed_never_matches_and_s005_does(self):
+    def test_the_rerun_on_a_log_seed_matches_and_s004_says_why_that_seed(self):
         def checked(*command):
             return "a" * 40 if "rev-parse" in command else ""
 
@@ -149,7 +149,7 @@ class Drills(unittest.TestCase):
             record["recovery"] = {"status": "confirmed_clean"}
             return folder
 
-        for step, verdict, wanted in (("S004", "match", "pending"), ("S004", "mismatch", "mismatch"),
+        for step, verdict, wanted in (("S004", "match", "match"), ("S004", "mismatch", "mismatch"),
                                       ("S005", "match", "match")):
             with tempfile.TemporaryDirectory() as temporary:
                 directory, out, folder = (Path(temporary) / name for name in ("work", "out", "attempt"))
@@ -166,7 +166,8 @@ class Drills(unittest.TestCase):
                     run_after_undo(options, directory, out, "b" * 40, "a" * 40, entry)
             self.assertEqual((entry["status"], entry["rows"], entry["BM-01.c"], entry["seed_capture"]),
                              (wanted, "match", verdict, "log"), entry)
-            self.assertEqual("capture-off" in entry.get("reason", ""), wanted == "pending", entry)
+            self.assertEqual("capture-off" in entry.get("capture_off_seed", ""), step == "S004", entry)
+            self.assertIn("BM-04.a is not rerun", entry["compared"])
 
     def test_s005_on_a_zfs_host_runs_the_previous_product_after_undo(self):
         branch = inspect.getsource(accept_s004.main).split('run_reducer_undo(diagnostic', 1)[1]
