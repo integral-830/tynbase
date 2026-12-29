@@ -64,6 +64,25 @@ class Drills(unittest.TestCase):
         self.assertEqual(self.controls(lambda c, l, r: r.update(manifest_digest="other")), "pending")
         self.assertEqual(j.judge("controls", j.controls(self.folder({})))["status"], "pending")
 
+    def test_an_applications_own_trigger_is_not_a_capture_trigger(self):
+        # As public.n23_bump: a row trigger whose function is outside the ledger's schema, in no record.
+        bump = {"type": 17, "enabled": "O", "old": None, "new": None, "schema": "public",
+                "version": "trigger:16451", "xmin": "5"}
+
+        def application(catalog, ledger, record):
+            catalog["relations"][0]["triggers"].append(dict(bump))
+
+        self.assertEqual(self.controls(application), "match")
+        for change in (lambda c, r: r["catalog_versions"].pop("trigger:4"),
+                       lambda c, r: r["catalog_versions"].update({"trigger:8": "6"}),
+                       # A covered table with only the application's trigger has no capture.
+                       lambda c, r: c["relations"].append({"name": "public.n23_orders", "triggers": [dict(bump)]})):
+            def both(catalog, ledger, record, change=change):
+                application(catalog, ledger, record)
+                change(catalog, record)
+
+            self.assertEqual(self.controls(both), "mismatch")
+
     def test_key_ledger_needs_the_old_and_the_new_key_of_every_update(self):
         for entries in (["7", "8", "8", "8", "8"], ["7", "7", "8", "8", "8"], ["7", "8", "8"], ["7", "8"]):
             change = lambda c, l, r, e=entries: l.update(after_k02=[[key] for key in e])

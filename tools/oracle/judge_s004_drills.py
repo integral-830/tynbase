@@ -98,9 +98,12 @@ def controls(folder):
             f"{kind}.agent_has_no_schema_usage": lambda c=catalog: c()["agent_uses_schema"] is False,
             f"{kind}.ledger_tables_protected": lambda c=catalog: bool(c()["tables"]) and not any(
                 t["agent_owns"] or t["agent_reaches"] for t in c()["tables"]),
-            f"{kind}.catalog_versions_recorded": lambda c=catalog, s=seed: bool(c()["functions"] and c()["tables"])
+            # Capture triggers only: an application's own trigger is no part of the control.
+            f"{kind}.catalog_versions_recorded": lambda c=catalog, s=seed, l=ledger:
+                bool(c()["functions"] and c()["tables"])
                 and all(s()["catalog_versions"].get(item["version"]) == item["xmin"] for item in
-                        c()["functions"] + c()["tables"] + [t for r in c()["relations"] for t in r["triggers"]]),
+                        c()["functions"] + c()["tables"]
+                        + [t for r in c()["relations"] for t in r["triggers"] if t["schema"] == l()["schema"]]),
             f"{kind}.k02_entries": lambda l=ledger, k=kind: sorted(l()["after_k02"]) == K02[k],
             f"{kind}.rollback_leaves_nothing": lambda l=ledger: l()["entries_after_rollback"] == 0,
         })
