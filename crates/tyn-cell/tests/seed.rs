@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use sha2::{Digest, Sha256};
-use tyn_cell::seed::{Build, Fault, RECORD_SIZE, Result, Storage};
-use tyn_core::manifest::Manifest;
+use tyn_cell::seed::{Build, Fault, Mode, RECORD_SIZE, Result, Storage};
+use tyn_core::manifest::{Capture, Manifest};
 
 // The same definition as CHECKSUM in fixtures/orders/generate.py.
 const CHECKSUM: &str = "SELECT count(*), encode(sha256(coalesce(string_agg(sha256(convert_to(\
@@ -148,6 +148,20 @@ fn a_seed_is_built() {
         let why = build.run(&folder).unwrap_err();
         assert!(why.contains(want), "{why}");
         assert!(!build.manifest.exists() && !folder.published.get());
+    }
+
+    // The catalog rows come from PostgreSQL here, not from a sample.
+    for mode in [Mode::Key, Mode::Append, Mode::Summary] {
+        let dir = root.join(mode.name());
+        std::fs::create_dir_all(&dir).unwrap();
+        let (build, folder) = build(&pg_bin, &dir, None);
+        let manifest = build
+            .run_with_capture(&folder, mode)
+            .unwrap_or_else(|why| panic!("{}: {why}", mode.name()));
+        let Capture::Trigger { rows } = manifest.capture else {
+            panic!("{}: not a trigger seed", mode.name());
+        };
+        assert!(rows.iter().any(|row| row.object.starts_with("trigger:")));
     }
 
     let (build, folder) = build(&pg_bin, &root, None);
