@@ -295,6 +295,7 @@ def run_after_undo(options, directory, out, head, previous, entry):
         if previous == head:
             raise ValueError("the previous build is this revision")
         seed_manifest(options.seed, "log")
+        entry["seed_capture"] = "log"
         rows = judge_sql(directory, "rows")
         inputs = out / "after-undo"
         inputs.mkdir(mode=0o700, parents=True)
@@ -333,8 +334,13 @@ def run_after_undo(options, directory, out, head, previous, entry):
         entry["compared"] = "rows, and BM-01.c by the checker of that build; BM-04.a is not rerun"
         rows_status = judge(out / "judge-after-undo", DRILL_JUDGE, "after-undo-rows", inputs, previous)
         # A bad verdict is kept in the entry; the drills after this one still run.
+        entry["rows"] = rows_status
         entry["status"] = worst([rows_status, entry["BM-01.c"]])
-        if entry["status"] == "match":
+        if options.step == "S004" and entry["status"] == "match":
+            # The S004 card reruns on a capture-off seed, which the previous build cannot read.
+            entry["status"] = "pending"
+            entry["reason"] = "the previous build ran on a log seed, not on the capture-off seed"
+        elif entry["status"] == "match":
             entry.pop("reason", None)
         elif entry["BM-01.c"] != "match":
             entry["reason"] = "the previous build did not give every case its verdict"

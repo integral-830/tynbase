@@ -166,6 +166,14 @@ time.sleep(60)
         with patch.object(accept.subprocess, "run", git(holds=1)):
             self.assertIn("already holds", accept.earlier_build_refusal("a" * 40, "S004"))
 
+        def missing(command, **_):
+            # HEAD holds the revision (exit 0); the step's first commit is missing from the checkout (exit 128).
+            code, output = (0, "false") if command[3] == "rev-parse" else (0 if command[5] == "a" * 40 else 128, "")
+            return SimpleNamespace(returncode=code, stdout=output)
+
+        with patch.object(accept.subprocess, "run", missing):
+            self.assertIn("cannot tell", accept.earlier_build_refusal("a" * 40, "S004"))
+
     def test_s004_and_s005_leave_timing_conditions_out_of_correctness(self):
         for step in ("S004", "S005"):
             checks = conditions(step)

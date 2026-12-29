@@ -637,6 +637,9 @@ def earlier_build_refusal(revision, step, root=ROOT):
              else git("cat-file", "-e", f"{revision}:tests/cases/{step}/expected.json"))
     if begun.returncode == 0:
         return f"{revision} already holds {step}: name a commit from before the step"
+    # merge-base says 1 for "not an ancestor"; anything else, such as a missing commit, proves nothing.
+    if step in FIRST_COMMIT and begun.returncode != 1:
+        return f"git cannot tell whether {revision} is from before {step}: exit {begun.returncode}"
     return None
 
 
