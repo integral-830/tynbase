@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import s006_backend
 import s006_cases as cases
 import s006_fixture
 from accept_s006 import sha
@@ -335,13 +336,67 @@ class CaseRunner(unittest.TestCase):
         self.assertEqual((result["status"], result["verdict"], result["reason"]),
                          ("incomplete", "UNKNOWN", "the reader exited 1 without a report"))
 
-    def test_the_log_kill_case_stays_pending_with_its_reason(self):
-        host = FakeHost(self.folder)
-        with host.patched():
-            row = cases.run_all(host.context, ["log"], ["kill-K01"], [])["log/kill-K01"]
-        self.assertEqual(row["status"], "pending")
-        self.assertIn("cell process", row["reason"])
-        self.assertEqual(host.live, set())
+    def test_the_log_kill_case_holds_the_seal_kills_the_session_and_reaps_its_clone(self):
+        host, sent = FakeHost(self.folder), []
+        start = host.start
+
+        def started(*args):
+            cell, dataset = start(*args)
+            cell.command_response = lambda name, event: sent.append((name, event)) or {"pid": 4242}
+            return cell, dataset
+
+        host.start = started
+
+        def drive(_command, _context, method, scenario, _cell, _pg, output, _words, during):
+            during()
+            self.assertEqual(sent, [])
+            (output / "seal-wanted.json").write_text("{}")
+            during()
+            during()
+            raise cases.Pending("stop here")
+
+        with host.patched(), patch.object(cases, "drive", drive):
+            cases.run_all(host.context, ["log"], ["kill-K01"], [])
+        self.assertEqual(sent, [("seal hold", "held")])
+        self.assertIn("_reap", host.names())
+        self.assertNotIn("clean", host.names())
+
+    def test_the_kill_call_of_the_log_method_kills_the_session_before_it_acknowledges(self):
+        host, ran = FakeHost(self.folder), []
+        ack = self.folder / "ack.json"
+        folder = self.folder / "run/log/kill-K01"
+        folder.mkdir(parents=True)
+        (folder / "held.json").write_text(json.dumps({"work": "/remote/x"}))
+        (folder / "seal-held.json").write_text(json.dumps({"pid": 4242}))
+        host.command = lambda *words: list(words)
+        marker = {"attempt": None, "capture_attempt": "a" * 32, "provision": {"port": 50123}}
+        stop = RuntimeError("the drive killed it")
+
+        def sleep(_):
+            raise stop
+
+        with host.patched(), patch.object(cases, "data", lambda path: marker if "provisions" in str(path)
+                                          else json.loads(path.read_text())), \
+                patch.object(cases.subprocess, "run",
+                             lambda words, **_: ran.append((words, ack.exists()))), \
+                patch.object(cases.time, "sleep", sleep), self.assertRaisesRegex(RuntimeError, "drive killed"):
+            cases.kill(host.context, "log", self.folder / "out.json", ATTEMPT, ack)
+        self.assertEqual(ran, [(["kill", "-KILL", "4242"], False)])
+        self.assertEqual(json.loads(ack.read_text())["commit_lsn"], "0/2A")
+
+    def test_a_killed_log_attempt_is_unknown_only_when_nothing_was_captured(self):
+        work = self.folder / "work"
+        work.mkdir()
+        request = {"attempt": "a" * 32, "port": 50123, "may_be_missing": True}
+        with patch.object(s006_backend, "measured_cell", lambda *_: (work, "tyn/workers/x")), \
+                patch.object(s006_backend, "measured_clock", lambda: {}), \
+                patch.object(s006_backend, "helper_cpu_ns", lambda: 0), \
+                patch.object(s006_backend, "bind_report") as bound:
+            self.assertEqual(s006_backend.publish_log(request)["status"], "unread")
+            (work / "capture.json").write_text("{}")
+            self.assertNotIn("status", s006_backend.publish_log(request))
+        self.assertEqual((work / "report.json").read_text(), "{}")
+        bound.assert_called_once()
 
     def test_the_drive_is_given_the_kill_command(self):
         host = FakeHost(self.folder)

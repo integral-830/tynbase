@@ -434,6 +434,9 @@ def publish_log(request):
     cpu_start = helper_cpu_ns()
     work, _ = measured_cell(request["attempt"], request["port"], "log")
     capture = work / "capture.json"
+    if request.get("may_be_missing") and not capture.exists():
+        return {"status": "unread", "reason": "the session that held the log evidence was killed before its read, "
+                                              "and nothing else can read it"}
     if capture.is_symlink() or not capture.is_file():
         raise ValueError("owned capture file is missing")
     with (work / "report.json").open("xb") as output:

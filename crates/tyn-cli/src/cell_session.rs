@@ -58,6 +58,37 @@ pub fn session(args: &[&str]) -> Result<String, (u8, String)> {
     Ok("{\"event\":\"clean\"}".into())
 }
 
+#[derive(Debug, PartialEq)]
+enum Seal {
+    /// Commit the SEAL marker and read the capture. `timed`: the driver's client gave up.
+    Read { timed: bool },
+    /// Commit the SEAL marker and read nothing, for the commit-before-result case.
+    Hold,
+}
+
+fn seal_command(command: &str) -> Option<Seal> {
+    match command {
+        "seal" | "seal client_timeout" => Some(Seal::Read {
+            timed: command != "seal",
+        }),
+        "seal hold" => Some(Seal::Hold),
+        _ => None,
+    }
+}
+
+/// End the agent's logins and refuse the seal while anything can still commit.
+fn fence(options: &StartOptions) -> Result<(), String> {
+    control(options, "ALTER ROLE tyn_agent NOLOGIN")?;
+    if control(
+        options,
+        "SELECT NOT EXISTS (SELECT FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()) AND NOT EXISTS (SELECT FROM pg_prepared_xacts)",
+    )? != "t"
+    {
+        return Err("writers or prepared transactions remain at seal".into());
+    }
+    Ok(())
+}
+
 fn emit(value: &Value) -> Result<(), String> {
     let mut out = io::stdout().lock();
     writeln!(out, "{value}")
@@ -251,6 +282,7 @@ fn execute(request: Request) -> Result<(), String> {
                             return Err("measurement session expired".into());
                         }
                     };
+                let seal = seal_command(&command).filter(|_| request.mode == Mode::Log);
                 match command.as_str() {
                     "stats" => {
                         let cpu_ns =
@@ -267,20 +299,24 @@ fn execute(request: Request) -> Result<(), String> {
                         control_timeout(&options, "CHECKPOINT", 60_000)?;
                         emit(&json!({"event":"checkpoint"}))?;
                     }
-                    "seal" | "seal client_timeout" if request.mode == Mode::Log => {
+                    // The case runner kills this process once it has the event.
+                    _ if seal == Some(Seal::Hold) => {
+                        fence(&options)?;
+                        capture
+                            .seal(
+                                opened.take().ok_or("this attempt already sealed")?,
+                                Instant::now() + Duration::from_secs(90),
+                            )
+                            .map_err(|_| "evidence SEAL incomplete")?;
+                        emit(&json!({"event":"held","pid":std::process::id()}))?;
+                    }
+                    _ if seal.is_some() => {
                         let start = origin.elapsed().as_nanos();
-                        control(&options, "ALTER ROLE tyn_agent NOLOGIN")?;
-                        if control(
-                            &options,
-                            "SELECT NOT EXISTS (SELECT FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()) AND NOT EXISTS (SELECT FROM pg_prepared_xacts)",
-                        )? != "t"
-                        {
-                            return Err("writers or prepared transactions remain at seal".into());
-                        }
+                        fence(&options)?;
                         // The load ran before SEAL, so decoding is timed from the SEAL request.
                         let mode = CaptureMode {
                             // Only the driver knows that its client gave up.
-                            timed: command == "seal client_timeout",
+                            timed: seal == Some(Seal::Read { timed: true }),
                             reduce: true,
                             submitted: Instant::now(),
                         };
@@ -323,6 +359,18 @@ fn execute(request: Request) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_seal_hold_commits_without_reading() {
+        assert_eq!(seal_command("seal"), Some(Seal::Read { timed: false }));
+        assert_eq!(
+            seal_command("seal client_timeout"),
+            Some(Seal::Read { timed: true })
+        );
+        assert_eq!(seal_command("seal hold"), Some(Seal::Hold));
+        assert_eq!(seal_command("seal hold "), None);
+        assert_eq!(seal_command("stop"), None);
+    }
 
     #[test]
     fn scope_and_attempt_are_exact() -> Result<(), String> {

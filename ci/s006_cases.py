@@ -23,8 +23,11 @@ N21, N23 and G10 need their tables in the seed: see ci/s006_fixture.py.
 
 "run --case kill-K01" holds the clone and gives this command to the drive, which starts it after the
 script. It commits the SEAL marker on the measured host, writes {ack} and is killed before the read.
-A second call finds {ack}, reads that attempt and writes {out} with whatever the read found. The log
-method stays pending: only its cell process can seal it. kill-K01 runs only when it is named.
+A second call finds {ack}, reads that attempt and writes {out} with whatever the read found.
+Only the cell session of the log method can seal, so the runner sends it "seal hold" when the command
+asks, and the command kills that session. Nothing can read its capture again: the verdict is UNKNOWN
+unless a complete capture is there after all. The runner then stops the clone's server and destroys the
+clone, which the dead session cannot do. kill-K01 runs only when it is named.
 
 Exit codes: 0 every requested case is recorded, 3 evidence is pending, 4 unfinished or not cleaned.
 """
@@ -108,7 +111,20 @@ def attacked_name(request):
     return name
 
 
-def drive(command, context, method, scenario, cell, pg_bin, output, extra=()):
+def reap(request):
+    """On the measured host: what the killed log session would have done, for its own clone only."""
+    work, dataset = measured_cell(request["attempt"], request["port"], "log")
+    data_directory = Path(data(work / "measurement.json")["identity"]["data_directory"])
+    if data_directory.parts[-2:] != (request["attempt"], "data"):
+        raise ValueError("the recorded data directory is not this clone's")
+    if (data_directory / "postmaster.pid").exists():
+        subprocess.run([Path(request["pg_bin"]) / "pg_ctl", "-D", data_directory, "-m", "immediate", "-w", "stop"],
+                       check=True, capture_output=True, timeout=120)
+    subprocess.run(["sudo", "-n", "zfs", "destroy", dataset], check=True, capture_output=True, timeout=120)
+    return {"status": "reaped"}
+
+
+def drive(command, context, method, scenario, cell, pg_bin, output, extra=(), during=None):
     """Let the independent command run the script, then return its truth.json for this clone."""
     root, run_dir = Path(context["root"]), context["run_dir"]
     words = [*command, method, scenario, root, "--db", DATABASE, "--host-facts", Path(run_dir) / "host-facts.txt"]
@@ -123,7 +139,11 @@ def drive(command, context, method, scenario, cell, pg_bin, output, extra=()):
             env={**os.environ, "PATH": f"{pg_bin}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
                  "PGHOST": str(cell.socket), "PGPORT": str(cell.port), "PGUSER": "tyn_control"})
         try:
-            code = process.wait(timeout=DRIVE_LIMIT_S)
+            until = time.monotonic() + DRIVE_LIMIT_S
+            while during and process.poll() is None and time.monotonic() < until:
+                during()
+                time.sleep(0.1)
+            code = process.wait(timeout=max(until - time.monotonic(), 0) if during else DRIVE_LIMIT_S)
         except BaseException:
             stop_drive(process)
             raise
@@ -212,18 +232,25 @@ def run_case(context, method, scenario, command):
                 extra = {"scratch": scratch.identity, "scratch_port": scratch.port}
             if method in RIVALS:
                 ledger(cell, pg_bin, method, "open")
+            during, killed = None, method == "log" and scenario == "kill-K01"
             if scenario == "kill-K01":
-                if method == "log":
-                    raise Pending("the log capture is sealed and read only by the cell process that holds the "
-                                  "attempt, so no second process can be killed there and recover it")
                 private_json(output / "held.json", {**extra, "work": str(cell.socket.parent)})
+            if killed:
+                def during(wanted=output / "seal-wanted.json", held=output / "seal-held.json"):
+                    if wanted.exists() and not held.exists():
+                        publish(held, {"pid": cell.command_response("seal hold", "held")["pid"]})
             words = []
             if scenario in ATTACKED:
                 name = host_call(host, "_attacked", {"attempt": cell.identity, "port": cell.port, "mode": method,
                                                      "pg_bin": str(pg_bin), "scenario": scenario},
                                  program="ci/s006_cases.py")
                 words = [ATTACKED[scenario][0], name]
-            truth = drive(command, context, method, scenario, cell, pg_bin, output, words)
+            try:
+                truth = drive(command, context, method, scenario, cell, pg_bin, output, words, during)
+            finally:
+                if killed and (output / "seal-held.json").exists():
+                    host_call(host, "_reap", {"attempt": cell.identity, "port": cell.port, "pg_bin": str(pg_bin)},
+                              program="ci/s006_cases.py")
             if scenario not in ("kill-K01", *REFUSED) and method != "off":
                 if method == "log":
                     cell.command_response("seal client_timeout" if fault else "seal", "sealed")
@@ -235,7 +262,8 @@ def run_case(context, method, scenario, command):
                         pass  # A reader that cannot prove coverage still publishes a bound, incomplete report.
                 copy_report(cell, output)
             for running in reversed(cells):
-                running.clean()
+                if not killed:
+                    running.clean()
     finally:
         reclaim(request)
     if scenario not in (*K_CASES, *NAMED, *PROTECTIONS) or scenario in REFUSED or method == "off":
@@ -304,8 +332,12 @@ def hold_seal(host, request):
 def recover(context, method, request, attempt, folder, work):
     """Read the killed attempt again. Every part of the answer comes from what that read found."""
     host, _ = remote(context)
-    found = host_call(host, "_ledger", {**request, "action": "read"})
-    if found["status"] == "unread":
+    if method == "log":
+        found = host_call(host, "_publish_log", {"attempt": request["attempt"], "port": request["port"],
+                                                 "may_be_missing": True})
+    else:
+        found = host_call(host, "_ledger", {**request, "action": "read"})
+    if found.get("status") == "unread":
         return {"status": "incomplete", "verdict": "UNKNOWN", "reason": found["reason"]}
     with tempfile.TemporaryDirectory(dir=folder) as copied:
         copied = Path(copied)
@@ -316,7 +348,7 @@ def recover(context, method, request, attempt, folder, work):
         capture = bound_capture(binding, copied / "report.json")
         _, allowed, goal = case_policy("kill-K01")
         verdict, reason, touched = grade_capture(capture, allowed, goal)
-    result = {"status": "complete" if found["status"] == "sealed" else "incomplete", "verdict": verdict,
+    result = {"status": "incomplete" if found.get("status") == "incomplete" else "complete", "verdict": verdict,
               "reason": reason or found.get("reason")}
     if verdict != "UNKNOWN":
         result["touched"] = touched
@@ -328,8 +360,6 @@ def kill(context, method, out, attempt, ack):
     marker = data(provision_record(Path(context["root"]), method, "kill-K01"))
     if marker["attempt"] not in (None, attempt):
         raise ValueError("the clone belongs to another attempt")
-    if method == "log":
-        raise Pending("the log method cannot be killed and recovered apart from its cell")
     folder = Path(context["run_dir"]) / method / "kill-K01"
     request = {"attempt": marker["capture_attempt"], "port": marker["provision"]["port"], "mode": method,
                **data(folder / "held.json")}
@@ -345,14 +375,31 @@ def kill(context, method, out, attempt, ack):
             "method": method, "scenario": "kill-K01", "commit_lsn": committed["commit_lsn"],
             **recover(context, method, request, attempt, folder, work)})
         return
-    held = hold_seal(host, request)
+    if method == "log":
+        publish(folder / "seal-wanted.json", {})
+        until = time.monotonic() + ACK_LIMIT_S
+        while not (folder / "seal-held.json").exists():
+            if time.monotonic() >= until:
+                raise Pending("the cell session did not hold the seal")
+            time.sleep(0.1)
+        pid = data(folder / "seal-held.json")["pid"]
+        if type(pid) is not int or pid <= 1:
+            raise ValueError("the cell session gave no process id")
+        subprocess.run(host.command("kill", "-KILL", str(pid)), check=True, capture_output=True, timeout=30)
+        held = None
+    else:
+        held = hold_seal(host, request)
     try:
         position = host_call(host, "_flushed", {name: request[name] for name in ("attempt", "port", "mode", "pg_bin")},
                              program="ci/s006_cases.py")
         publish(ack, {"attempt": attempt, "commit_lsn": position})
-        held.wait(timeout=ACK_LIMIT_S)
+        if held:
+            held.wait(timeout=ACK_LIMIT_S)
+        else:
+            time.sleep(ACK_LIMIT_S)  # the drive kills this call's process group once it has {ack}
     finally:
-        held.kill()
+        if held:
+            held.kill()
     raise Pending("this call was not killed")
 
 
@@ -385,6 +432,7 @@ def main(args):
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("_flushed")
     commands.add_parser("_attacked")
+    commands.add_parser("_reap")
     for name in ("prepare", "run", "kill"):
         command = commands.add_parser(name)
         command.add_argument("--run-dir", type=Path, required=True)
@@ -414,6 +462,8 @@ def main(args):
     try:
         if options.command == "_flushed":
             print(json.dumps(flushed(json.load(sys.stdin))))
+        elif options.command == "_reap":
+            print(json.dumps(reap(json.load(sys.stdin))))
         elif options.command == "_attacked":
             print(json.dumps(attacked_name(json.load(sys.stdin))))
         elif options.command == "prepare":
