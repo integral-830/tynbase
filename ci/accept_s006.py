@@ -41,6 +41,8 @@ LOSERS = {"wide_rows": {"rows": 1_000_000, "row_width_bytes": 2048},
           "unrelated_writes": {"same_unrelated_rate": True}}
 CHECKS = ("G09", "G10", "N17", "N21", "N22", "N23", "ledger_protections", "commit_before_result",
           "R4", "R6", "prior_gates", "undo")
+# Founder's decision: these two may be left out, and the report says so. They never count as a match.
+MAY_NOT_RUN = ("G09", "R6")
 FORMAT = "tyn-s006-measurement/1"
 REPORT_BINDING = "tyn-s006-report-binding/1"
 DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -187,7 +189,8 @@ def verdicts(path, head, host_key):
     statuses = source["checks"]
     failed = [case for case in CHECKS if statuses.get(case) == "mismatch"]
     pending = [case for case in CHECKS if statuses.get(case) not in ("match", "mismatch")
-               and not (case in ("R4", "R6") and statuses.get(case) == "recorded")]
+               and not (case in ("R4", "R6") and statuses.get(case) == "recorded")
+               and not (case in MAY_NOT_RUN and statuses.get(case) == "not run")]
     findings = {}
     for mode in MODES[1:]:
         seen = source["methods"][mode]["k_verdicts"]
@@ -205,6 +208,11 @@ def verdicts(path, head, host_key):
                 continue
             findings[mode] &= all(observed[case] == answer for case, answer in checks.items())
     return findings, pending, failed
+
+
+def left_out(path):
+    statuses = json.loads(path.read_text()).get("checks", {})
+    return [case for case in MAY_NOT_RUN if statuses.get(case) == "not run"]
 
 
 def bind_choice(decision, choice, pending, failed):
@@ -418,7 +426,7 @@ def main(args):
         result = measure(driver, folder, {**common, "target": target}, correct, options.seal_pairs, 18 * 3600, report)
         pending, failed = bind_choice(result.get("provisional_decision"),
                                       json.loads(oracle.read_text()).get("choice"), pending, failed)
-        result.update(pending_checks=pending, failed_checks=failed)
+        result.update(pending_checks=pending, failed_checks=failed, not_run_checks=left_out(oracle))
         if failed and result["status"] in ("match", "inconclusive"):
             result.update(status="mismatch", reason="an independent S006 check failed")
         if pending and result["status"] == "match":

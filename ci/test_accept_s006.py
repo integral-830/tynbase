@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from accept import EXIT
 from accept_s003 import Remote
-from accept_s006 import (latency_held, measured_host, CHECKS, FORMAT, MODES, RIVALS, ROOT, decide, effect, main,
+from accept_s006 import (latency_held, measured_host, CHECKS, FORMAT, MODES, RIVALS, ROOT, decide, effect, left_out, main,
                          measure, schedule, selection, sha, verdicts)
 
 
@@ -289,3 +289,9 @@ class Runner(unittest.TestCase):
             correct, pending, failed = verdicts(path, "a" * 40, "b" * 64)
             self.assertTrue(all(correct.values()))
             self.assertEqual((pending, failed), (["undo"], ["ledger_protections"]))
+            # "not run" closes G09 and R6 only, is listed, and is never a match.
+            checks.update(G09="not run", R6="not run", R4="not run")
+            path.write_text(json.dumps({"sha": "a" * 40, "host_facts_sha256": "b" * 64,
+                                        "artifacts": {raw.name: sha(raw)}, "checks": checks, "methods": methods}))
+            self.assertEqual(verdicts(path, "a" * 40, "b" * 64)[1], ["R4", "undo"])
+            self.assertEqual(left_out(path), ["G09", "R6"])
