@@ -17,7 +17,7 @@ from accept_s004_drills import explain
 import accept_s003
 import accept_s004
 from accept import verdicts
-from accept_s004_checks import check_status, conditions, not_measured, two_verdicts
+from accept_s004_checks import check_status, conditions, not_measured, two_verdicts, pending_checks
 
 
 class Verdicts(unittest.TestCase):
@@ -178,7 +178,7 @@ time.sleep(60)
         for step in ("S004", "S005"):
             checks = conditions(step)
             for name, check in checks.items():
-                if not name.startswith(("BM-02.a", "BM-02.e", "BM-04.a", "BM-07", "five_mode", "after_undo")):
+                if not name.startswith(("BM-02.a", "BM-02.e", "BM-04.a", "BM-07", "component_replay", "five_mode", "after_undo")):
                     check["status"] = "match"
             cases = [{"status": "match"}]
             self.assertEqual(two_verdicts(cases, checks, False, True), {"correctness": "match", "timing": "not measured"})
@@ -186,6 +186,15 @@ time.sleep(60)
             checks["BM-02.a"]["status"] = "mismatch"
             self.assertEqual(two_verdicts(cases, checks, False, True), {"correctness": "match", "timing": "mismatch"})
             self.assertEqual(two_verdicts([{"status": "mismatch"}], checks, False, True)["correctness"], "mismatch")
+
+    def test_the_component_replay_holds_the_timing_verdict_and_not_correctness(self):
+        checks = conditions("S005")
+        for check in checks.values():
+            check["status"] = "match"
+        checks["component_replay"]["status"] = "pending"
+        self.assertEqual(two_verdicts([{"status": "match"}], checks, False, True),
+                         {"correctness": "match", "timing": "inconclusive"})
+        self.assertIn("component_replay", "".join(pending_checks(checks)))
 
     def test_no_reason_text_claims_acceptance(self):
         for step in ("S004", "S005"):

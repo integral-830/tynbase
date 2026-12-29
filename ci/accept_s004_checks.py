@@ -73,7 +73,8 @@ S005 = {
     "reducer_undo": "the test-only capture-only K01/K02 undo demonstration has not run",
 }
 # Conditions that yield only timing or resource timing numbers. Every other condition is a correctness check.
-TIMING = {"BM-02.a", "BM-02.e", "BM-04.a", "BM-07.a", "BM-07.b", "five_mode_components", "after_undo_budget_reruns"}
+TIMING = {"BM-02.a", "BM-02.e", "BM-04.a", "BM-07.a", "BM-07.b", "component_replay", "five_mode_components",
+          "after_undo_budget_reruns"}
 # A time, but no budget of its own: it neither holds correctness open nor decides timing.
 OBSERVED = "submission_to_decoded_output"
 FUTURE = {"K15": "S007", "K16": "S010", "K17": "S011", "K18": "S008", "K20": "S010"}
