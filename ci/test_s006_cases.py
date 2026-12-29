@@ -188,7 +188,7 @@ class CaseRunner(unittest.TestCase):
         host = FakeHost(self.folder)
         host.call = lambda _host, operation, request, program=None: (
             "tyn_capture.r_1" if operation == "_attacked" else {})
-        for scenario in cases.NAMED:
+        for scenario in cases.NAMED[:-1]:
             with host.patched(), patch.object(cases.subprocess, "Popen", wraps=subprocess.Popen) as started:
                 rows = cases.run_all(host.context, ["log", "key"], [scenario], fake_drive(scenario))
             words = [str(word) for word in started.call_args.args[0]]
@@ -198,12 +198,21 @@ class CaseRunner(unittest.TestCase):
             self.assertTrue((self.folder / f"root/key/{scenario}/report.json").is_file())
         self.assertEqual(("log/N22" in rows, "log/N23" in rows), (False, True))
 
+    def test_g10_also_runs_capture_off_which_is_not_sealed_or_graded(self):
+        host = FakeHost(self.folder)
+        with host.patched():
+            rows = cases.run_all(host.context, ["log"], ["G10"], fake_drive("G10"))
+        self.assertEqual({key: row["status"] for key, row in rows.items()},
+                         {"off/G10": "driven", "log/G10": "graded"})
+        self.assertFalse((self.folder / "root/off/G10/report.json").exists())
+        self.assertEqual([name for name in host.names() if name in ("seal", "open")], ["seal"])
+
     def test_the_seed_loader_creates_the_case_tables(self):
         with patch.object(s006_fixture.platform, "system", lambda: "Linux"), \
                 patch.object(s006_fixture.subprocess, "run") as ran:
             s006_fixture.main()
         loaded = [call.args[0][-1] for call in ran.call_args_list[2:]]
-        self.assertEqual([path.parent.name for path in loaded], ["N21", "N23"])
+        self.assertEqual([path.parent.name for path in loaded], ["N21", "N23", "G10"])
         self.assertTrue(all(path.is_file() for path in loaded))
 
     def test_the_witness_is_another_clone_without_a_verdict(self):

@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 # The capture install and the grants of seed creation cover only tables that the seed already holds.
-CASE_SETUPS = ("ncases/N21/setup.sql", "ncases/N23/setup.sql")
+CASE_SETUPS = ("ncases/N21/setup.sql", "ncases/N23/setup.sql", "gcases/G10/setup.sql")
 
 
 def main():

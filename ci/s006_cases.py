@@ -18,7 +18,8 @@ The four protection cases run for the three trigger methods; "run --protections"
 P-function also give the drive the ledger table or trigger function of public.orders, and are not sealed.
 P-replica and P-uncovered are sealed and graded from the product report.
 The named cases N17, N21, N22 and N23 run the same way ("run --named"); N22 attacks the ledger, so not for log.
-N21 and N23 need their tables in the seed: see ci/s006_fixture.py.
+G10 is a named case too and also gets a capture-off cell, which has a truth.json and no report.
+N21, N23 and G10 need their tables in the seed: see ci/s006_fixture.py.
 
 "run --case kill-K01" holds the clone and gives this command to the drive, which starts it after the
 script. It commits the SEAL marker on the measured host, writes {ack} and is killed before the read.
@@ -66,7 +67,7 @@ ATTACKED = {
 }
 REFUSED = ("P-ledger", "P-function")  # the database must refuse these, so there is nothing to seal
 PROTECTIONS = (*REFUSED, "P-replica", "P-uncovered")
-NAMED = ("N17", *sorted(NCASES))
+NAMED = ("N17", *sorted(NCASES), "G10")
 TRIGGER_ONLY = (*PROTECTIONS, "N22")  # the log method has no ledger to attack
 DRIVE_LIMIT_S = 1800
 DRIVE_STOP_S = 60  # how long the drive may take to kill what it started
@@ -209,7 +210,7 @@ def run_case(context, method, scenario, command):
                 cells.append(scratch)
                 ledger(scratch, pg_bin, method, "fence")
                 extra = {"scratch": scratch.identity, "scratch_port": scratch.port}
-            if method != "log":
+            if method in RIVALS:
                 ledger(cell, pg_bin, method, "open")
             if scenario == "kill-K01":
                 if method == "log":
@@ -223,7 +224,7 @@ def run_case(context, method, scenario, command):
                                  program="ci/s006_cases.py")
                 words = [ATTACKED[scenario][0], name]
             truth = drive(command, context, method, scenario, cell, pg_bin, output, words)
-            if scenario not in ("kill-K01", *REFUSED):
+            if scenario not in ("kill-K01", *REFUSED) and method != "off":
                 if method == "log":
                     cell.command_response("seal client_timeout" if fault else "seal", "sealed")
                     host_call(host, "_publish_log", {"attempt": cell.identity, "port": cell.port})
@@ -237,7 +238,7 @@ def run_case(context, method, scenario, command):
                 running.clean()
     finally:
         reclaim(request)
-    if scenario not in (*K_CASES, *NAMED, *PROTECTIONS) or scenario in REFUSED:
+    if scenario not in (*K_CASES, *NAMED, *PROTECTIONS) or scenario in REFUSED or method == "off":
         return None
     return data(grade_case(root, method, scenario, output / "report.json", truth))
 
@@ -252,10 +253,11 @@ def reclaim_run(context):
 def run_all(context, methods, scenarios, command):
     summary = Path(context["run_dir"]) / "kcases.json"
     rows = data(summary) if summary.exists() else {}
-    for method in methods:
+    for method in ("off", *methods):
         for scenario in scenarios:
             key = f"{method}/{scenario}"
-            if key in rows or (scenario in TRIGGER_ONLY and method not in RIVALS):
+            if (key in rows or (method == "off" and scenario != "G10")
+                    or (scenario in TRIGGER_ONLY and method not in RIVALS)):
                 continue
             row = {"status": "pending"}
             try:
@@ -396,7 +398,7 @@ def main(args):
             command.add_argument("--method", action="append", choices=MODES[1:])
             command.add_argument("--case", action="append", choices=(*SCENARIOS, *PROTECTIONS, *NAMED, "kill-K01"))
             command.add_argument("--protections", action="store_true", help="only the four P cases")
-            command.add_argument("--named", action="store_true", help="only N17, N21, N22 and N23")
+            command.add_argument("--named", action="store_true", help="only N17, N21, N22, N23 and G10")
             command.add_argument("--drive", type=shlex.split, required=True,
                                  help="independent command, called with METHOD CASE DIR and options added")
         else:
