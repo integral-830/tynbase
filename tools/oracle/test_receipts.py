@@ -166,6 +166,21 @@ class Receipts(unittest.TestCase):
         self.assertEqual(put("r6", r6, verdict="FAIL"), "recorded")
         self.assertEqual(put("r6", r6, verdict=None, prevention_verdict="allowed"), "pending")
 
+    def test_workers_grade_as_one_process_does(self):
+        for case in receipts.K_CASES:
+            write_k(self.root, "log", case)
+        for case in ("K05", "K11"):
+            write_k(self.root, "log", f"{case}-witness")
+        (self.root / "log/K01/after.export").write_text("not an export")
+        alone = self.grade()
+        with mock.patch.object(receipts, "POOL_BYTES", 0):
+            pooled = self.grade()
+        self.assertEqual(pooled, alone)
+        self.assertEqual(alone["methods"]["log"]["k_verdicts"]["K01"], "pending")
+        self.assertEqual(alone["methods"]["log"]["k_verdicts"]["K05"], check.load("k05")["runs"][0]["verdict"])
+        for name, digest in alone["artifacts"].items():
+            self.assertEqual(digest, receipts.sha(self.root / name), name)
+
     def test_protection_and_kill(self):
         for mode in receipts.RIVALS:
             self.write(mode, "P-ledger", {"error": "42501", "errors": dict.fromkeys(receipts.LEDGER_WRITES, "42501")})

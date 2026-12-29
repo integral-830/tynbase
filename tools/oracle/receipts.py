@@ -64,6 +64,7 @@ prevention_verdict ("allowed" or "blocked": a plain write rule has no verdict), 
 sha and host_facts_sha256. r6 holds verdict in place of prevention_verdict.
 """
 import argparse
+import concurrent.futures
 import contextlib
 import hashlib
 import json
@@ -89,8 +90,11 @@ METHODS = MODES[1:]
 VERDICTS = ("PASS", "FAIL", "UNKNOWN")
 # A plain write rule (r4) has no product verdict: it says whether it let the write through.
 RECORDS = json.loads((ROOT / "tests/cases/S006/expected.json").read_text())["rival_records"]
+# Under this the exports are read in this process: starting workers would cost more than it saves.
+POOL_BYTES = 2**26
 LEDGER_WRITES = ("insert", "update", "delete", "truncate")
 K_CASES = json.loads((ROOT / "tests/cases/S006/expected.json").read_text())["required_k_cases"]
+SCRIPT_WRITES = [check.load(case.lower())["runs"][0]["script_writes"] for case in K_CASES]
 PRIOR = ("G04", "BM-01.c", "BM-02.a", "BM-04.a")
 UNDO = ("rollback", "fixture", "C0", "BM-01.c", "BM-02.a", "BM-04.a")
 NCASES, GCASES = ROOT / "fixtures/ncases", ROOT / "fixtures/gcases"
@@ -443,14 +447,14 @@ class Run:
             return "pending"
         return got
 
-    def states(self, directory, attempt, *names):
-        tables = []
-        for name in names:
-            broken, table = check.read_export((directory / name).read_text(), attempt)
-            if broken:
-                return None
-            tables.append(table)
-        return tables
+    def exports(self, folder, attempt, pair):
+        """"final" (before to after) or "denied" (the refused write changed nothing)."""
+        if folder not in self.read:
+            self.read[folder] = read_folder(folder, attempt)
+        found = self.read[folder][pair]
+        if isinstance(found, Exception):
+            raise found
+        return found
 
     def k_truth(self, method, name, case):
         """Did the database end as the case says? If not, the run shows nothing about a method."""
@@ -459,13 +463,13 @@ class Run:
         run = record["runs"][0]
         if truth is None or truth.get("script_sha256") != sha(check.CASE_DIR / run["script"]):
             return None
-        tables = self.states(self.directory / method / name, truth["attempt"], "before.export", "after.export")
-        if tables is None or check.compare(*tables) != run["changes"]:
+        final = self.exports(self.directory / method / name, truth["attempt"], "final")
+        if final is None or final["changes"] != run["changes"]:
             self.notes.append(f"{method}/{name}: the final state is not the state of {case}")
             return None
         # What the database shows as committed, not what the method says it saw.
         expected = run["script_writes"]
-        transient = set(expected) - {str(key) for table in tables for key in table["rows"]}
+        transient = set(expected) - final["present"]
         if truth.get("audit") is not None:
             witnessed = False  # the audit changes what a method sees and covers
         elif transient:
@@ -488,9 +492,9 @@ class Run:
                 # A restart changes the identity but not the directory: it is still the same clone.
                 other["live_identity"]["data_directory"] == truth["live_identity"]["data_directory"]):
             return False
-        tables = self.states(self.directory / method / name, other["attempt"], "before.export", "after.export")
+        final = self.exports(self.directory / method / name, other["attempt"], "final")
         seen = other.get("audit")
-        return bool(tables and check.compare(*tables) == run["changes"] and seen
+        return bool(final and final["changes"] == run["changes"] and seen
                     and seen["counter"] == len(seen["records"])
                     and {record[0] for record in seen["records"]} == {other.get("writer")}
                     and check.written_keys(seen["records"]) == run["script_writes"])
@@ -593,8 +597,8 @@ class Run:
 
     def denied(self, method, name):
         truth = self.truth(method, name)
-        tables = self.states(self.directory / method / name, truth["attempt"], "after.export", "denied.export")
-        return truth.get("denied_error") == "42501" and tables is not None and tables[0] == tables[1]
+        unchanged = self.exports(self.directory / method / name, truth["attempt"], "denied")
+        return truth.get("denied_error") == "42501" and unchanged is True
 
     def g10(self):
         possible = [{str(k): v for k, v in state.items()} for state in
@@ -718,6 +722,88 @@ class Run:
         return "recorded"
 
 
+def hashed(source, total):
+    for raw in source:
+        total.update(raw)
+        yield raw
+
+
+def read_folder(folder, attempt):
+    """All that grading asks of the exports of one run, each file read once, with its digest.
+
+    A failure is returned in place of the answer, and raised only if grading asks for it."""
+    tables, digests, known = {}, {}, {}
+    for name in ("before.export", "after.export", "denied.export"):
+        path = folder / name
+        if not path.is_file():
+            continue
+        total = hashlib.sha256()
+        with path.open("rb") as source:
+            lines = hashed(source, total)
+            try:
+                tables[name] = broken, table = check.read_lines(lines, attempt, known)
+                if not known and not broken:  # the later exports repeat nearly all of these lines
+                    known = {line: (key, line) for key, line in table["rows"].lines.items()}
+            except (ValueError, KeyError, TypeError, RuntimeError) as error:
+                tables[name] = error
+            for _ in lines:  # the digest covers the whole file, also where reading stopped early
+                pass
+        digests[name] = total.hexdigest()
+
+    def pair(first, second, answer):
+        found = []
+        try:
+            for name in (first, second):
+                if name not in tables:
+                    raise FileNotFoundError(f"no such file: {folder / name}")
+                if isinstance(tables[name], Exception):
+                    raise tables[name]
+                broken, table = tables[name]
+                if broken:
+                    return None
+                found.append(table)
+            return answer(*found)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+            return error
+
+    def final(before, after):
+        wanted = {int(key) for keys in SCRIPT_WRITES for key in keys}
+        return {"changes": check.compare(before, after),
+                "present": {str(key) for table in (before, after) for key in wanted & table["rows"].keys()}}
+
+    return {"final": pair("before.export", "after.export", final),
+            "denied": pair("after.export", "denied.export", lambda a, b: a == b), "digests": digests}
+
+
+def read_ahead(directory):
+    """Read the exports and hash every other file, on one process per case where the files are large."""
+    jobs = []
+    for path in sorted(directory.glob("*/*/truth.json")):
+        truth = load(path)
+        if truth and isinstance(truth.get("attempt"), str):
+            jobs.append((path.parent, truth["attempt"]))
+    files = sorted(path for path in directory.rglob("*") if path.is_file() and path.name != "oracle.json")
+    exports = {folder / name for folder, _ in jobs for name in ("before.export", "after.export", "denied.export")}
+    others = [path for path in files if path not in exports]
+    sizes = [path.stat().st_size for path in files]
+    # A case holds up to three exports as lines: allow four times the largest file for each process.
+    memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    workers = max(1, min(os.cpu_count() or 1, memory * 7 // 10 // (4 * max(sizes, default=0) + 2**27)))
+    if workers == 1 or sum(sizes) < POOL_BYTES:
+        read = {folder: read_folder(folder, attempt) for folder, attempt in jobs}
+        digests = [sha(path) for path in others]
+    else:
+        with concurrent.futures.ProcessPoolExecutor(workers) as pool:
+            futures = {folder: pool.submit(read_folder, folder, attempt) for folder, attempt in jobs}
+            digests = list(pool.map(sha, others))
+            read = {folder: future.result() for folder, future in futures.items()}
+    known = dict(zip(others, digests))
+    known.update({folder / name: digest for folder, found in read.items()
+                  for name, digest in found["digests"].items()})
+    return read, {path.relative_to(directory).as_posix(): known[path] if path in known else sha(path)
+                  for path in files}
+
+
 def final_matches(after, expected):
     for table, keys in expected.items():
         for key, wanted in keys.items():
@@ -740,6 +826,7 @@ def combined(outcomes):
 
 def grade(directory, head, host, references=None):
     run = Run(directory, head, host)
+    run.read, artifacts = read_ahead(directory)
     attempts = [truth["attempt"] for path in directory.glob("*/*/truth.json") if (truth := load(path))]
     if len(attempts) != len(set(attempts)):
         raise ValueError("two runs name the same attempt")
@@ -768,8 +855,6 @@ def grade(directory, head, host, references=None):
         N23=judged("FAIL", log["N23"], key["N23"], fails=[log["N23"]]),
         G09=run.g09(), G10=run.g10(), ledger_protections=run.protections(), commit_before_result=run.kill(),
         R4=run.recorded("r4", ["K01", "K02", "K03", "K04", "K05"]), R6=run.recorded("r6", ["K01", "K02"]))
-    artifacts = {path.relative_to(directory).as_posix(): sha(path)
-                 for path in sorted(directory.rglob("*")) if path.is_file() and path.name != "oracle.json"}
     return {"format": "tyn-s006-oracle/1", "sha": head, "host_facts_sha256": host, "artifacts": artifacts,
             "checks": checks, "methods": methods, "notes": run.notes,
             "choice": (references or {}).get("choice")}

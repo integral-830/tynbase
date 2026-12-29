@@ -5,8 +5,10 @@ check.py <case> [--tamper <file.sql>] | all | audit <case> [--script <path>] | s
 The interface, the verdict order and the exit codes are fixed in docs/testing.md.
 """
 import argparse
+import collections.abc
 import contextlib
 import hashlib
+import io
 import json
 import os
 import pathlib
@@ -102,24 +104,68 @@ def export(db, attempt):
     return psql(EXPORT, db, attempt=attempt)
 
 
+class Rows(collections.abc.Mapping):
+    """The rows of one export, each kept as its line and read only when asked for."""
+
+    def __init__(self, lines):
+        self.lines = lines
+
+    def __getitem__(self, key):
+        return json.loads(self.lines[key])
+
+    def __iter__(self):
+        return iter(self.lines)
+
+    def __len__(self):
+        return len(self.lines)
+
+    def __contains__(self, key):
+        return key in self.lines
+
+    def keys(self):
+        return self.lines.keys()
+
+    def differing(self, other):
+        """Keys of rows that are not the same line on both sides."""
+        theirs = other.lines.get
+        return {key for key, line in self.lines.items() if theirs(key) != line} | (other.lines.keys() - self.lines.keys())
+
+    def __eq__(self, other):
+        if not isinstance(other, Rows):
+            return super().__eq__(other)
+        return self.lines.keys() == other.lines.keys() and all(self[key] == other[key] for key in self.differing(other))
+
+
 def read_export(text, attempt):
     """Return (None, table) for a whole export of this attempt, else (reason, None)."""
-    head, _, body = text.partition("\n")
+    return read_lines(io.BytesIO(text.encode()), attempt)
+
+
+def read_lines(source, attempt, known=None):
+    """read_export over the lines of a binary file, which is read once and never copied whole.
+
+    known maps a line already parsed to (key, line): the same line is not parsed or kept twice."""
     try:
-        declared = json.loads(head)
+        declared = json.loads(next(source, b"").decode())
         owner, kind = declared["attempt"], declared["type"]
         wanted = (declared["rows"], declared["bytes"], declared["sha256"])
     except (ValueError, KeyError, TypeError):
         return "export_incomplete", None
     if owner != attempt:
         return "export_foreign", None
-    lines = body.removesuffix("\n").split("\n") if body else []
-    if (len(lines), len(body.encode()), digest(lines)) != wanted:
+    lines, size, total = [], 0, hashlib.sha256()
+    for raw in source:
+        size += len(raw)
+        line = raw.removesuffix(b"\n")
+        total.update(hashlib.sha256(line).digest())
+        lines.append(line)
+    if (len(lines), size, total.hexdigest()) != wanted:
         return "export_incomplete", None
-    rows = {row["id"]: row for row in map(json.loads, lines)}
+    seen = (known or {}).get
+    rows = dict(seen(line) or (json.loads(line)["id"], line) for line in lines)
     if len(rows) != len(lines):
         raise RuntimeError("two rows have the same key")
-    return None, {"type": kind, "rows": rows}
+    return None, {"type": kind, "rows": Rows(rows)}
 
 
 def value(table, key):
@@ -133,7 +179,12 @@ def compare(before, after):
     """Final changes of status by key, in the encoding of the case records."""
     changes = {}
     gone = {before["rows"][key]["pad"] for key in before["rows"].keys() - after["rows"].keys()}
-    for key in sorted(before["rows"].keys() | after["rows"].keys()):
+    old_rows, new_rows = before["rows"], after["rows"]
+    if before["type"] == after["type"] and isinstance(old_rows, Rows) and isinstance(new_rows, Rows):
+        keys = old_rows.differing(new_rows)  # the same line is the same row: no change to report
+    else:
+        keys = old_rows.keys() | new_rows.keys()
+    for key in sorted(keys):
         old, new = value(before, key), value(after, key)
         first, last = before["rows"].get(key), after["rows"].get(key)
         if first and last and {**first, "status": None} != {**last, "status": None}:
