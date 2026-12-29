@@ -99,7 +99,7 @@ class Server(unittest.TestCase):
                 self.assertEqual(check.read_export(cut, "this-attempt"), ("export_incomplete", None))
             self.assertEqual(check.read_export(whole, "another"), ("export_foreign", None))
             with tempfile.TemporaryDirectory() as folder:
-                streamed = Path(folder) / "before.export"
+                streamed = pathlib.Path(folder) / "before.export"
                 check.export(db, "this-attempt", streamed)
                 self.assertEqual(streamed.read_bytes(), whole.encode())
 
