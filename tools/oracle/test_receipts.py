@@ -307,9 +307,12 @@ class Receipts(unittest.TestCase):
         trigger = json.dumps([["t", "A", "1", "def"]])
         session = mock.Mock(**{"communicate.return_value": ("", "ERROR:  40P01"), "poll.return_value": 0})
 
-        sent = []
+        sent, asked = [], []
 
         def psql(sql, *args, **kwargs):
+            asked.append(sql or "")
+            if sql and "row_to_json" in sql:
+                return json.dumps(table)
             if sql and "pg_stat_user_tables" in sql:
                 return "[0, 0, 0]"
             if sql is None or ("pg_trigger" not in sql and ("json_object_agg" in sql or "tyn_audit" in sql)):
@@ -319,7 +322,7 @@ class Receipts(unittest.TestCase):
             return trigger if "pg_trigger" in sql else "f" if "has_table_privilege" in sql else "1"
 
         with mock.patch.multiple(check, psql=psql, export=lambda *a: "x", run_script=mock.DEFAULT), \
-                mock.patch.multiple(receipts, rows=lambda *a: table, attempt_sql=lambda db, sql, reached=None: sent.append(sql),
+                mock.patch.multiple(receipts, attempt_sql=lambda db, sql, reached=None: sent.append(sql),
                                     clean_head=lambda: HEAD), \
                 mock.patch.object(receipts.subprocess, "Popen", return_value=session), \
                 mock.patch.object(receipts.subprocess, "run", return_value=mock.Mock(returncode=1)), \
@@ -331,6 +334,10 @@ class Receipts(unittest.TestCase):
                 self.assertFalse((self.root / "key" / name).exists())
                 provision(self.root, f"key/{name}")
                 self.assertEqual(receipts.main(argv), 0, name)
+        # The seeded public.orders is too big for one value: every read of its rows names the keys.
+        read = [sql for sql in asked if "row_to_json" in sql and "public.orders " in sql]
+        self.assertTrue(read)
+        self.assertEqual([sql for sql in read if "WHERE id IN (8)" not in sql], [])
         shadow = [sql for sql in sent if "CREATE TEMP TABLE" in sql and "tyn_attack" not in sql]
         self.assertEqual(len(shadow), 1)
         self.assertIn('CREATE TEMP TABLE "t" (1);', shadow[0])

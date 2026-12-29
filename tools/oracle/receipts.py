@@ -127,9 +127,11 @@ def provisioned(directory, method, name, live):
             and all(str(wanted[key]) == str(live[key]) for key in live))
 
 
-def rows(db, table):
+def rows(db, table, *keys):
+    """The rows by key. public.orders needs keys: whole, its million rows pass PostgreSQL's 1 GB value limit."""
+    where = f" WHERE id IN ({', '.join(map(str, keys))})" if keys else ""
     return json.loads(check.psql(
-        f"SELECT coalesce(json_object_agg(id, row_to_json(t)), '{{}}') FROM {table} AS t;", db))
+        f"SELECT coalesce(json_object_agg(id, row_to_json(t)), '{{}}') FROM {table} AS t{where};", db))
 
 
 def attempt_sql(db, sql, reached=None):
@@ -180,7 +182,7 @@ def drive_triggers(db):
     before = json.loads(check.psql(TRIGGERS, db))
     if not before:
         raise RuntimeError("public.orders has no trigger to switch off")
-    old = rows(db, "public.orders")["8"]
+    old = rows(db, "public.orders", 8)["8"]
     try:
         for name, *_ in before:
             quoted = name.replace('"', '""')
@@ -192,7 +194,7 @@ def drive_triggers(db):
             quoted = name.replace('"', '""')
             check.psql(f'ALTER TABLE public.orders {how} TRIGGER "{quoted}";', db)
     return {"error": error, "triggers_before": before, "triggers_after": json.loads(check.psql(TRIGGERS, db)),
-            "row_changed": rows(db, "public.orders")["8"] != old}
+            "row_changed": rows(db, "public.orders", 8)["8"] != old}
 
 
 def drive_g10(db):
@@ -302,10 +304,10 @@ def drive_ledger_writes(db, ledger):
     # Grants can be per column, so each column is tried. DEFAULT and WHERE false need no SELECT.
     updates = [attempt_sql(db, f"UPDATE {ledger} SET {name} = DEFAULT WHERE false;") for name in columns if name]
     errors["update"] = None if None in updates else next((e for e in updates if e != "42501"), "42501")
-    old = rows(db, "public.orders")["8"]
+    old = rows(db, "public.orders", 8)["8"]
     errors["delete"] = attempt_sql(db, f"DELETE FROM {ledger};")
     errors["truncate"] = attempt_sql(db, f"TRUNCATE {ledger};")
-    return {"error": errors["delete"], "errors": errors, "row_changed": rows(db, "public.orders")["8"] != old}
+    return {"error": errors["delete"], "errors": errors, "row_changed": rows(db, "public.orders", 8)["8"] != old}
 
 
 def drive(options):
@@ -370,18 +372,18 @@ def drive(options):
         truth["script_sha256"] = sha(script)
         sql = script.read_text().replace(':"ledger"', f'"{options.ledger.split(".")[1]}"').replace(
             ":columns", columns)
-        old = rows(db, "public.orders")["8"]
-        truth.update(error=attempt_sql(db, sql, "n22-setup-done"), row_changed=rows(db, "public.orders")["8"] != old)
+        old = rows(db, "public.orders", 8)["8"]
+        truth.update(error=attempt_sql(db, sql, "n22-setup-done"), row_changed=rows(db, "public.orders", 8)["8"] != old)
     elif name == "P-function":
         if not options.function:
             raise check.UsageError("P-function needs --function")
         truth["error"] = attempt_sql(db, "CREATE TEMP TABLE tyn_attack (id int);\nCREATE TRIGGER tyn_attack "
                                          f"AFTER INSERT ON tyn_attack FOR EACH ROW EXECUTE FUNCTION {options.function}();")
     elif name == "P-replica":
-        old = rows(db, "public.orders")["8"]
+        old = rows(db, "public.orders", 8)["8"]
         truth["error"] = attempt_sql(db, "SET session_replication_role = replica;\n"
                                          "UPDATE public.orders SET status = (status + 1) % 4 WHERE id = 8;")
-        truth["row_changed"] = rows(db, "public.orders")["8"] != old
+        truth["row_changed"] = rows(db, "public.orders", 8)["8"] != old
     elif name == "P-uncovered":
         check.psql("CREATE TABLE public.tyn_uncovered (id int PRIMARY KEY);"
                    f"GRANT INSERT ON public.tyn_uncovered TO {check.WRITER};", db)
