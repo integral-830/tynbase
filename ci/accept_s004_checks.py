@@ -425,6 +425,13 @@ def full_state(dataset, filler):
 def quota_read(real, witness, args, sql):
     """Shrink this clone's quota, read, then keep the clone full while the runner's control trial runs."""
     applied, finished = witness.with_name("applied"), witness.with_name("control-done")
+    # Did the script commit before the read ran out of space? Asked before the quota: the filled clone stops the
+    # server, and the query itself may write WAL.
+    query = witness.with_name("committed.sql")
+    if query.is_file():
+        answer = subprocess.run([real, *args], input=query.read_bytes(), capture_output=True, timeout=60)
+        if answer.returncode == 0:
+            witness.with_name("committed.txt").write_bytes(answer.stdout)
     # ZFS refuses a quota below what is written but not yet on disk, and the script has just written a million rows.
     subprocess.run([real, *args], input=b"CHECKPOINT;\n", capture_output=True, check=True, timeout=100)
     checked("sudo", "-n", "zpool", "sync", clone_of(args)[0].split("/")[0])
@@ -448,12 +455,6 @@ def quota_read(real, witness, args, sql):
         checked("sudo", "-n", "zfs", "set", f"quota={before}", name)
     evidence["refused_by_quota"] = done.returncode != 0 and (
         b"Disk quota exceeded" in done.stderr or b"No space left on device" in done.stderr)
-    # Asked now, while the clone is alive: did the script commit before the read ran out of space?
-    query = witness.with_name("committed.sql")
-    if query.is_file():
-        answer = subprocess.run([real, *args], input=query.read_bytes(), capture_output=True, timeout=60)
-        if answer.returncode == 0:
-            witness.with_name("committed.txt").write_bytes(answer.stdout)
     witness.write_text(json.dumps(evidence))
     sys.stdout.buffer.write(done.stdout)
     sys.stderr.buffer.write(done.stderr)

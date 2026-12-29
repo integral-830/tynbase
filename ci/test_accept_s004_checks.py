@@ -94,6 +94,7 @@ class Checks(unittest.TestCase):
             (root / ".s.PGSQL.50000.lock").write_text(f"7\n{root}\n")
             witness = root / "witness.json"
             (root / "control-done").touch()
+            (root / "committed.sql").write_bytes(b"SELECT committed;")
             calls = []
             clone = f"tyn/workers/{'a' * 32}"
 
@@ -107,12 +108,18 @@ class Checks(unittest.TestCase):
 
             sql = b"COPY (\n SELECT data FROM pg_catalog.pg_logical_slot_peek_binary_changes(x)) TO STDOUT;"
             done = SimpleNamespace(returncode=3, stdout=b"", stderr=b"ERROR:  could not write to file: Disk quota exceeded")
+            def run(_command, **options):
+                calls.append(("psql", options["input"]))
+                if options["input"] == b"SELECT committed;":
+                    return SimpleNamespace(returncode=0, stdout=b"t\n", stderr=b"")
+                return done
+
             def fill(path):
                 calls.append(("fill", path, (root / "applied").exists()))
                 path.touch()
                 return "EDQUOT"
 
-            with patch("accept_s004_checks.checked", zfs), patch("accept_s004_checks.fill", fill), patch("subprocess.run", return_value=done), \
+            with patch("accept_s004_checks.checked", zfs), patch("accept_s004_checks.fill", fill), patch("subprocess.run", run), \
                     patch("sys.stdin", SimpleNamespace(buffer=io.BytesIO(sql))), \
                     patch("sys.stdout", SimpleNamespace(buffer=io.BytesIO())), \
                     patch("sys.stderr", SimpleNamespace(buffer=io.BytesIO())):
@@ -123,6 +130,12 @@ class Checks(unittest.TestCase):
             # Full before the runner is told to start the control, still full after it, then emptied.
             self.assertEqual([command[2] for command in calls if command[0] == "fill"], [False, True])
             self.assertEqual(seen["full_before_control"], {"write_error": "EDQUOT", "available_bytes": 0})
+            steps = [call[1] if call[0] == "psql" else call[0] if call[0] == "fill" else
+                     "sync" if "sync" in call else "quota" for call in calls
+                     if call[0] in ("psql", "fill") or "sync" in call or "set" in call]
+            self.assertEqual(steps, [b"SELECT committed;", b"CHECKPOINT;\n", "sync", "quota", sql,
+                                     "fill", "fill", "quota"])
+            self.assertEqual((root / "committed.txt").read_bytes(), b"t\n")
             self.assertFalse((root / "tyn_quota_fill").exists())
             self.assertEqual([command[-2] for command in calls if "set" in command],
                              [f"quota={5000 + 1024 * 1024}", "quota=900000"])
