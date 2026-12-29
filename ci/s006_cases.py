@@ -14,6 +14,10 @@ The drive runs on this machine and connects as tyn_control through the cell's so
 machine must be the measured host (use an SSH alias to itself). Keep the receipt root outside the checkout.
 
 kill is the method command of the kill case: kill <method> --run-dir DIR {out} {attempt} {ack}.
+The four protection cases run for the three trigger methods; "run --protections" runs only them. P-ledger and
+P-function also give the drive the ledger table or trigger function of public.orders, and are not sealed.
+P-replica and P-uncovered are sealed and graded from the product report.
+
 "run --case kill-K01" holds the clone and gives this command to the drive, which starts it after the
 script. It commits the SEAL marker on the measured host, writes {ack} and is killed before the read.
 A second call finds {ack}, reads that attempt and writes {out} with whatever the read found. The log
@@ -39,7 +43,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from accept_s002 import clean_head
-from accept_s006 import MODES, sha
+from accept_s006 import MODES, RIVALS, sha
 from s006_backend import (DATABASE, attempt_after, cleanup, controller_sql, host_call, ledger, measured_cell, private_json,
                           remote, start_cell)
 from s006_host import (K_CASES, ROOT, Pending, attempt_id, bind_execution, bound_capture, case_policy, data, grade_capture,
@@ -49,6 +53,15 @@ from s006_host import (K_CASES, ROOT, Pending, attempt_id, bind_execution, bound
 KILLED = "tyn-s006-killed-attempt/1"
 WITNESSES = ("K05-witness", "K11-witness")
 SCENARIOS = (*sorted(K_CASES), *WITNESSES)
+# The drive's extra option for a protection the database must refuse, and how to find its name on the clone.
+ATTACKED = {
+    "P-ledger": ("--ledger", "SELECT ledger_oid::regclass FROM tyn_capture.relations "
+                             "WHERE relation_oid = 'public.orders'::regclass"),
+    "P-function": ("--function", "SELECT tgfoid::regproc FROM pg_trigger "
+                                 "WHERE tgrelid = 'public.orders'::regclass AND tgname = 'tyn_capture_update'"),
+}
+RECORDED = ("P-replica", "P-uncovered")
+PROTECTIONS = (*ATTACKED, *RECORDED)
 DRIVE_LIMIT_S = 1800
 DRIVE_STOP_S = 60  # how long the drive may take to kill what it started
 ACK_LIMIT_S = 600
@@ -62,6 +75,8 @@ class Leftover(Exception):
 
 def case_input(scenario):
     """The declared script's digest and its fault. Nothing else is used from the record."""
+    if scenario in PROTECTIONS:
+        return None, None  # the script is the drive's own
     case = "K01" if scenario == "kill-K01" else scenario.removesuffix("-witness")
     digest = case_policy(case)[0]
     fault = data(ROOT / "fixtures/kcases" / f"{case.lower()}.json")["runs"][0].get("fault")
@@ -77,10 +92,20 @@ def flushed(request):
     return controller_sql(work / "socket", request["port"], Path(request["pg_bin"]), "SELECT pg_current_wal_flush_lsn()")
 
 
-def drive(command, context, method, scenario, cell, pg_bin, output):
+def attacked_name(request):
+    """On the measured host: the name the drive must try to reach."""
+    work, _ = measured_cell(request["attempt"], request["port"], request["mode"])
+    name = controller_sql(work / "socket", request["port"], Path(request["pg_bin"]), ATTACKED[request["scenario"]][1])
+    if not name:
+        raise ValueError("the seed has no such ledger object")
+    return name
+
+
+def drive(command, context, method, scenario, cell, pg_bin, output, extra=()):
     """Let the independent command run the script, then return its truth.json for this clone."""
     root, run_dir = Path(context["root"]), context["run_dir"]
     words = [*command, method, scenario, root, "--db", DATABASE, "--host-facts", Path(run_dir) / "host-facts.txt"]
+    words += extra
     if scenario == "kill-K01":
         words += ["--ack-timeout", str(ACK_LIMIT_S), "--command", shlex.join(
             [sys.executable, "-B", str(Path(__file__).resolve()), "kill", method, "--run-dir", run_dir,
@@ -99,8 +124,9 @@ def drive(command, context, method, scenario, cell, pg_bin, output):
         raise Pending("the independent drive did not finish")
     path = root / method / scenario / "truth.json"
     truth = data(path)
+    digest = case_input(scenario)[0]
     if ((truth["format"], truth["method"], truth["scenario"]) != ("tyn-s006-truth/1", method, scenario)
-            or truth["script_sha256"] != case_input(scenario)[0]
+            or digest and truth["script_sha256"] != digest
             or not same_identity(cell.provision["identity"], truth["live_identity"])):
         raise Pending("truth.json belongs to another case, script or clone")
     return path
@@ -184,8 +210,14 @@ def run_case(context, method, scenario, command):
                     raise Pending("the log capture is sealed and read only by the cell process that holds the "
                                   "attempt, so no second process can be killed there and recover it")
                 private_json(output / "held.json", {**extra, "work": str(cell.socket.parent)})
-            truth = drive(command, context, method, scenario, cell, pg_bin, output)
-            if scenario != "kill-K01":
+            words = []
+            if scenario in ATTACKED:
+                name = host_call(host, "_attacked", {"attempt": cell.identity, "port": cell.port, "mode": method,
+                                                     "pg_bin": str(pg_bin), "scenario": scenario},
+                                 program="ci/s006_cases.py")
+                words = [ATTACKED[scenario][0], name]
+            truth = drive(command, context, method, scenario, cell, pg_bin, output, words)
+            if scenario not in ("kill-K01", *ATTACKED):
                 if method == "log":
                     cell.command_response("seal client_timeout" if fault else "seal", "sealed")
                     host_call(host, "_publish_log", {"attempt": cell.identity, "port": cell.port})
@@ -199,7 +231,7 @@ def run_case(context, method, scenario, command):
                 running.clean()
     finally:
         reclaim(request)
-    if scenario not in K_CASES:
+    if scenario not in (*K_CASES, *RECORDED):
         return None
     return data(grade_case(root, method, scenario, output / "report.json", truth))
 
@@ -217,7 +249,7 @@ def run_all(context, methods, scenarios, command):
     for method in methods:
         for scenario in scenarios:
             key = f"{method}/{scenario}"
-            if key in rows:
+            if key in rows or (scenario in PROTECTIONS and method not in RIVALS):
                 continue
             row = {"status": "pending"}
             try:
@@ -344,6 +376,7 @@ def main(args):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("_flushed")
+    commands.add_parser("_attacked")
     for name in ("prepare", "run", "kill"):
         command = commands.add_parser(name)
         command.add_argument("--run-dir", type=Path, required=True)
@@ -355,7 +388,8 @@ def main(args):
             command.add_argument("--pg-bin", default="/usr/lib/postgresql/18/bin")
         elif name == "run":
             command.add_argument("--method", action="append", choices=MODES[1:])
-            command.add_argument("--case", action="append", choices=(*SCENARIOS, "kill-K01"))
+            command.add_argument("--case", action="append", choices=(*SCENARIOS, *PROTECTIONS, "kill-K01"))
+            command.add_argument("--protections", action="store_true", help="only the four P cases")
             command.add_argument("--drive", type=shlex.split, required=True,
                                  help="independent command, called with METHOD CASE DIR and options added")
         else:
@@ -371,6 +405,8 @@ def main(args):
     try:
         if options.command == "_flushed":
             print(json.dumps(flushed(json.load(sys.stdin))))
+        elif options.command == "_attacked":
+            print(json.dumps(attacked_name(json.load(sys.stdin))))
         elif options.command == "prepare":
             prepare(options)
         else:
@@ -378,7 +414,8 @@ def main(args):
             if options.command == "kill":
                 kill(context, options.method, options.out.absolute(), options.attempt, options.ack.absolute())
             else:
-                rows = run_all(context, options.method or MODES[1:], options.case or SCENARIOS, options.drive)
+                wanted = PROTECTIONS if options.protections else options.case or (*SCENARIOS, *PROTECTIONS)
+                rows = run_all(context, options.method or MODES[1:], wanted, options.drive)
                 return 3 if any(row["status"] == "pending" for row in rows.values()) else 0
         return 0
     except (Pending, Leftover) as error:

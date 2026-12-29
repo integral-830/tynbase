@@ -40,7 +40,7 @@ sys.exit(changes.get("exit", 0))
 
 
 def fake_drive(scenario, **changes):
-    return [sys.executable, "-c", DRIVE, json.dumps(changes), cases.case_input(scenario)[0]]
+    return [sys.executable, "-c", DRIVE, json.dumps(changes), cases.case_input(scenario)[0] or "none"]
 
 
 def encoded(value):
@@ -156,6 +156,32 @@ class CaseRunner(unittest.TestCase):
         with host.patched():
             row = cases.run_all(host.context, ["summary"], ["K01"], fake_drive("K01"))["summary/K01"]
         self.assertEqual((row["status"], row["verdict"]), ("graded", "UNKNOWN"))
+
+    def test_the_protection_cases_name_their_target_and_report_only_the_product_result(self):
+        uncovered = {"capture_status": "incomplete", "reason": "gap"}
+        for scenario, extra, report in (("P-ledger", ["--ledger", "tyn_capture.r_1"], {}),
+                                        ("P-function", ["--function", "tyn_capture.capture_1_update"], {}),
+                                        ("P-replica", [], {}), ("P-uncovered", [], uncovered)):
+            folder = self.folder / scenario
+            folder.mkdir()
+            host = FakeHost(folder, lambda mode, report=report: {**ledger_report(mode, "8"), **report})
+            host.call = lambda _host, operation, request, program=None, extra=extra: (
+                extra[1] if operation == "_attacked" else {})
+            command = fake_drive(scenario)
+            with host.patched(), patch.object(cases.subprocess, "Popen", wraps=subprocess.Popen) as started:
+                rows = cases.run_all(host.context, ["log", "summary"], [scenario], command)
+            words = [str(word) for word in started.call_args.args[0]]
+            self.assertEqual(words[words.index("--host-facts") + 2:], extra)
+            self.assertEqual(list(rows), [f"summary/{scenario}"])
+            path = folder / f"root/summary/{scenario}/report.json"
+            if extra:
+                self.assertEqual((rows[f"summary/{scenario}"]["status"], path.exists()), ("driven", False))
+                self.assertNotIn("seal", host.names())
+                continue
+            saved = json.loads(path.read_text())
+            self.assertEqual((saved["method"], saved["scenario"]), ("summary", scenario))
+            self.assertEqual((saved["verdict"], saved["touched"]),
+                             ("UNKNOWN", None) if report else (None, ["8"]))
 
     def test_the_witness_is_another_clone_without_a_verdict(self):
         host = FakeHost(self.folder)

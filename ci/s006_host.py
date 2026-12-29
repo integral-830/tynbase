@@ -601,6 +601,8 @@ def grade_case(root, method, scenario, capture_path, execution_path):
             report["touched"] = captured_facts(capture)
             if scenario == "G10" and method == "log":
                 report["events"] = g10_events(capture)
+        elif scenario.startswith("P-") and capture.get("capture_status") == "incomplete":
+            report.update(verdict="UNKNOWN", reason=capture.get("reason"), note="capture coverage incomplete")
         elif scenario == "N17" and capture.get("capture_status") == "incomplete":
             # Only an explicit observed coverage reason can be used for an UNKNOWN verdict.
             if capture.get("reason") in ("trigger_gap", "seed capture catalog versions differ"):
