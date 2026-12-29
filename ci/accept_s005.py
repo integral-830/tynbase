@@ -27,7 +27,7 @@ from accept_s002 import ZFS_DUE, clean_head
 from accept_s003 import write
 from accept_s004 import (CASES, FAULTS, check_case, fixture, initial_rows, reduce_matches, sha,
                          verified_rows, verify_sql)
-from accept_s004_checks import (FUTURE, cargo_env, cargo_tool, check_g04, check_reducer_undo, conditions, not_measured,
+from accept_s004_checks import (FUTURE, LATER, cargo_env, cargo_tool, check_g04, check_reducer_undo, conditions, not_measured,
                                 run_conformance)
 
 UNDO = ("K01", "K02")
@@ -419,7 +419,8 @@ def postgres_run(options):
     result = {"step": "S005", "host": "postgres", "scope": "correctness-only", "sha": head,
               "versions": {"postgresql": found}, "checks": checks, "not_measured": not_measured("S005"),
               "zfs_due": [*ZFS_DUE, *(f"card condition: {name}" for name in conditions("S005"))],
-              "future_cases": {case: {"status": "pending", "due_step": when} for case, when in FUTURE.items()}}
+              "future_cases": {case: {"status": "pending", "due_step": when} for case, when in FUTURE.items()},
+              "future_checks": LATER}
     try:
         with tempfile.TemporaryDirectory(prefix="tyn-s005-") as temporary:
             directory = Path(temporary)

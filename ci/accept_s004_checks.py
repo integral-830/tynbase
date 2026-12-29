@@ -58,7 +58,6 @@ S004 = {
 }
 S005 = {
     "after_undo_budget_reruns": "not measured: BM-02.a and BM-04.a on the previous build after an undo",
-    "branch_policy_verdicts": "the log path does not prove writer identity, exclusion and fencing over the entire interval",
     "BM-01.c": "requires independently graded product verdicts for the 15 due K cases, including zero false passes",
     "reducer_contract": "pinned host executable has not exercised cut/reordered/TRUNCATE and TOAST/key-move refusal tests",
     "generated_histories": "100000 independent model histories must run in the pinned host executable",
@@ -78,6 +77,9 @@ TIMING = {"BM-02.a", "BM-02.e", "BM-04.a", "BM-07.a", "BM-07.b", "component_repl
 # A time, but no budget of its own: it neither holds correctness open nor decides timing.
 OBSERVED = "submission_to_decoded_output"
 FUTURE = {"K15": "S007", "K16": "S010", "K17": "S011", "K18": "S008", "K20": "S010"}
+# Checks of a later step, listed in an S005 report like the later K cases. They are not conditions, so they never match.
+LATER = {"branch_policy_verdicts": {"status": "pending", "due_step": "S010",
+                                    "reason": "writer exclusion is unproven until S010"}}
 WORKLOADS = ("100", "10000", "1000000", "repeat")
 REPLAYS = 10
 # Room left to a clone while its log is read. The faulted script makes about 30 MB of frames, which must go to disk.

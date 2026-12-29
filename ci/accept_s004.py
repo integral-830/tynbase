@@ -550,7 +550,7 @@ def main(args):
     if options.correctness_only and options.host_facts is not None:
         (folder / "host-facts.txt").write_bytes(facts.encode())  # sealed with the result
     receipts = [{"case": label, "status": "pending"} for label in CASES]
-    from accept_s004_checks import (FUTURE, check_status, conditions, not_measured, pending_checks, prior_stock_receipt, two_verdicts,
+    from accept_s004_checks import (FUTURE, LATER, check_status, conditions, not_measured, pending_checks, prior_stock_receipt, two_verdicts,
                                     run_all_cuts, run_capture_crash, run_components, run_conformance, run_g04,
                                     run_quota_fault, run_read_fault, run_reducer_undo, run_wal_bytes)
     from accept_s004_drills import (attempt, run_after_undo, run_capture_off,
@@ -562,6 +562,7 @@ def main(args):
               "not_measured": not_measured(options.step)}
     if options.step == "S005":
         result["future_cases"] = {case: {"status": "pending", "due_step": when} for case, when in FUTURE.items()}
+        result["future_checks"] = LATER
     status = "unfinished"
     failed = complete = False
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(EXIT["unfinished"]))

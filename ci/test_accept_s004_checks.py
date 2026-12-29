@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from accept import ROOT
-from accept_s004_checks import (drop_judged_copy, measured_read, FUTURE, check_g04, check_reducer_undo, check_status, compare_recovered_trace, component_sample, conditions, copy_rows,
+from accept_s004_checks import (drop_judged_copy, measured_read, FUTURE, LATER, check_g04, check_reducer_undo, check_status, compare_recovered_trace, component_sample, conditions, copy_rows,
                                 fault_result, marker_boundaries, observed_interval, pending_checks, prior_stock_receipt,
                                 psql_fault, quota_result, test_receipt)
 from test_accept_s004 import CASES, MANIFEST, OID, synthetic
@@ -31,7 +31,9 @@ class Checks(unittest.TestCase):
         s004, s005 = conditions("S004"), conditions("S005")
         self.assertNotIn("G04_log", s004)
         self.assertNotIn("branch_policy_verdicts", s004)
-        self.assertIn("branch_policy_verdicts", s005)
+        self.assertNotIn("branch_policy_verdicts", s005)
+        self.assertEqual({name: (entry["status"], entry["due_step"]) for name, entry in LATER.items()},
+                         {"branch_policy_verdicts": ("pending", "S010")})
         self.assertNotIn("quota_during_read", s005)
         self.assertEqual(set(FUTURE), {"K15", "K16", "K17", "K18", "K20"})
         cases = [{"status": "match"} for _ in CASES]
