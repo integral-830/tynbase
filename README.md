@@ -1,13 +1,26 @@
 # TynBase
 
-TynBase gives an automated change to a PostgreSQL database its own disposable copy, then checks what it really did. The check covers the final rows and every row that a committed transaction touched, also when the change was undone before the end. The answer is PASS, FAIL or UNKNOWN. A gap in the evidence always gives UNKNOWN.
+TynBase gives an automated change to a PostgreSQL database its own disposable copy, then checks what it really did. The check covers the final rows and every row that a committed transaction touched, also when the change was undone before the end. The planned answer is PASS, FAIL or UNKNOWN. A gap in the evidence always gives UNKNOWN.
 
-**Status: early development, not ready for use.** The log capture and the reducer give the right answer in every known case that they can decide so far, on PostgreSQL 18.7. The checks on ZFS and all speed limits are still open. See the [results](docs/results.md).
+**Status: early development, not ready for use.** The log capture and the reducer report the right rows in every known case that they can decide so far, on PostgreSQL 18.7 and ZFS. The tool does not give PASS or FAIL yet. All speed limits are still open. See the [results](docs/results.md).
 
 | Look for | Page |
 |---|---|
 | Test results and what is still open | [docs/results.md](docs/results.md) |
 | Everything else | [docs/README.md](docs/README.md) |
+
+## What works today
+
+| Part | State |
+|---|---|
+| Seed database on ZFS with a signed manifest | Tested |
+| One disposable branch for each trial | Tested |
+| Capture of a trial's changes from the PostgreSQL log | Tested on the known cases |
+| Reduction to the touched rows and their final changes | Tested on the known cases and random histories |
+| PASS, FAIL or UNKNOWN from a rule | Not in the tool yet. In the tests, test code applies the rule |
+| Speed and cost | Not proven |
+| Many trials at once | Not tested |
+| A service, an installer | Not built |
 
 ## Example
 

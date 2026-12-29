@@ -1,8 +1,8 @@
 # Results
 
-What was tested, on which machine, and what came out. Last update: 29 December 2026.
+What was tested, on which machine, and what came out. Last update: 30 December 2026.
 
-**In short:** no wrong result is open in the checks that ran on PostgreSQL 18.7. The ZFS checks of S002 to S005 and all speed limits are still open. The speed measurements are too noisy to prove a limit.
+**In short:** every correctness check of S002 to S006 that is due passes on PostgreSQL 18.7 and ZFS, in one run of one revision. The tool itself does not give PASS or FAIL yet. Two comparisons with other products were not run. All speed limits are still open, and the speed measurements are too noisy to prove one.
 
 ## Progress
 
@@ -10,15 +10,52 @@ What was tested, on which machine, and what came out. Last update: 29 December 2
 |---|---|---|---|
 | S000 | Test data, twenty known cases, independent checker | Accepted | Open: noise above the limit |
 | S001 | Run records and comparison | Passes | Not measured |
-| S002 | Seed database on ZFS, signed manifest | PostgreSQL part passes, ZFS part open | First figures, not a pass |
-| S003 | One branch per trial | PostgreSQL part passes, ZFS part open | First figures, not a pass |
-| S004 | Capture from the log | No mismatch, one trigger check and the ZFS part open | Log size passes, rest not measured |
-| S005 | Reduce the log to net changes | PostgreSQL part passes, ZFS part open | Not measured |
-| S006 | Comparison with trigger ledgers | Built, not run | Not run |
+| S002 | Seed database on ZFS, signed manifest | Passes | First figures, not a pass |
+| S003 | One branch per trial | Passes | First figures, not a pass |
+| S004 | Capture from the log | Passes | Log size passes, rest not measured |
+| S005 | Reduce the log to net changes | Passes | Not measured |
+| S006 | Comparison with trigger ledgers | Passes, two comparisons not run | Not measured, so no method is chosen yet |
 
-*Accepted* means that every correctness check of the step ran and was reviewed. Only S000 has that.
+*Passes* means that no correctness check of the step that is due is wrong or open. *Accepted* means that the step was also reviewed as a whole. Only S000 has that.
 
-## Correctness on PostgreSQL 18.7
+## Correctness on ZFS, S002 to S006
+
+30 December 2026, revision `799f01b`, one virtual machine with 8 vCPU, 16 GB and ZFS 2.4.5. All steps used the same revision and the same host. Values: [2026-12-30-zfs.json](results/2026-12-30-zfs.json).
+
+| Outcome | Checks |
+|---|---:|
+| Match | 97 |
+| Wrong | 0 |
+| Open | 0 |
+| Not measured, because it is about speed | 17 |
+| Not measured: the S006 recheck of earlier steps, and its undo | 2 |
+| Not run | 2 |
+| Not due before S010 | 1 |
+
+| Step | What was checked |
+|---|---|
+| S002 | Seed signatures and their refusals, PostgreSQL's own regression suite, undo to the build before |
+| S003 | 100 branch cycles with an unchanged seed, crash drills, false startup evidence, undo |
+| S004 | Fifteen known cases, disk quota reached during a read, crash before the seal, trigger controls, undo |
+| S005 | Fifteen known cases, random histories, same facts from the log and the ledgers, undo |
+| S006 | Fifteen known cases with four capture methods, foreign keys, triggers, a gap in a ledger, protection of the ledger, a kill after commit |
+
+### The four capture methods
+
+The log is the present method of TynBase. The key, append and summary ledgers use triggers. The tool gives no verdict yet: test code applies the same rule to what each method captured. All four give the planned verdict in 15 of 15 cases:
+
+| Verdict | Cases |
+|---|---|
+| PASS | K01, K06, K07, K08, K09, K14 |
+| FAIL | K02, K03, K04, K05, K10, K11, K12, K13, K19 |
+
+- **A limit of the summary ledger:** a statement that changes one row more than once is refused with error 21000 and rolled back, so the application's statement fails. Seen in case N21, where a delete sets two `ON DELETE SET NULL` keys of one row. The summary method answers FAIL because the change did not happen. The log, key and append methods record the change and answer FAIL because it is not allowed.
+- **A plain trigger that forbids the write (R4)** was tried on K01 to K05. It allows K01 and blocks K02 to K05.
+- **Not run:** pg_rowbranch 0.1.2 (G09), because its source is not verified, and Chronos DB 0.9.5 (R6), because the pinned version could not be verified. Nothing is claimed against either.
+
+An earlier run on the same day, at revision `5295dbf`, had one wrong check in S004: the checker also asked for a record of a trigger that belongs to the application. The checker was corrected and the whole run was repeated. The two comparisons that were not run were still open then. The product code is the same in both runs.
+
+## Correctness on PostgreSQL alone
 
 29 December 2026. The tested code is revision `8690592`, except for one comment line changed after the run. Values: [2026-12-29-postgresql.json](results/2026-12-29-postgresql.json).
 
@@ -77,9 +114,27 @@ Two equal servers are timed against each other. Before a speed claim, the uncert
 
 ## Not shown yet
 
-- S002 to S005 on ZFS with the present code, and the crash cases there.
-- Any limit on speed or CPU, and any comparison with trigger ledgers.
+- PASS or FAIL from the tool itself.
+- Any limit on speed or CPU, and which capture method costs least.
+- Anything against pg_rowbranch or Chronos DB.
 - Loss of a host, many trials at once, or a customer workload.
+
+## Checksums of the tested revision
+
+| What | Value |
+|---|---|
+| Commit | `799f01b5ad925dde690e5bcf6f767a1caced08ce` |
+| Git tree | `45ee9c8550aedc3eb6636105b23edd7329646aaa` |
+| SHA-256 of the source archive | `7e5632996108b03b6b726b56cd385c9cbaef1f3bf35cff3f34b44c232b34d33c` |
+
+Check them in a clone:
+
+```sh
+git rev-parse 799f01b^{tree}
+git archive --format=tar 799f01b | sha256sum
+```
+
+The archive value was made with Git 2.56.1. Another version may write the archive differently; the tree value does not change.
 
 ## Raw logs
 
@@ -87,6 +142,9 @@ The raw logs are kept outside this repository. These SHA-256 values fix their co
 
 | Run | SHA-256 |
 |---|---|
+| ZFS run, 30 December, logs and results | `fe6a40033737ed28c4afa1f039b600cd097aa2b2a3eaa56f62e7c63a2648d901` |
+| ZFS run, 30 December, S006 case files without the table exports | `5fb58cb4c52c747c6a669b68a8f674d548c0adc07eabe0668c98f8c590fac493` |
+| ZFS run, 30 December, checksum list of the 148 table exports | `28c0734dcc228bbe3f20a586284ee523aaa94ef4fb412e657f505ae4f2560d5e` |
 | PostgreSQL run, 29 December, list of all 428 files | `6269ca6bb53db321c30cebc4e8abdc00ad18b2b6db109f56364398fbe66bebf8` |
 | Noise run, ten pairs of 300 s, 28 December | `ddae02ee0252613cd816635d3ae11ae9ad9c83bfa16b14ceea2ea8adfabd5524` |
 | Seed builds, 28 December | `7b53242349397b6d9a41ba049444db4711dd7e5b1f26bb6456226f6bc33157d1` |
