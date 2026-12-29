@@ -287,6 +287,29 @@ def run_capture_off(binary, options, directory, out, entry):
     attempt(entry, action)
 
 
+def build_previous(directory, previous, inputs, pg_bin, entry):
+    """Build `previous` from a worktree of it and run its own stock checker (BM-01.c). Returns its `tynbase`."""
+    tree, target = directory / "previous-tree", directory / "previous-target"
+    checked("git", "-C", str(ROOT), "worktree", "add", "--detach", str(tree), previous)
+    try:
+        if checked("git", "-C", str(tree), "rev-parse", "HEAD").strip() != previous:
+            raise ValueError("the previous build is another revision")
+        version = tomllib.loads((tree / "versions.toml").read_text())["rust"]["version"]
+        transcript = directory / "previous-build"
+        transcript.mkdir(mode=0o700)
+        code, _, _ = run_command([*cargo_tool(version), "build", "--release", "--locked", "--offline", "--bin",
+                                  "tynbase", "--manifest-path", tree / "Cargo.toml", "--target-dir", target],
+                                 cargo_env(), timeout=600, transcript=transcript)
+        if code:
+            raise RuntimeError("the previous build did not finish")
+        entry["BM-01.c"] = stock_case(tree, "all", inputs, pg_bin)
+        if entry["BM-01.c"] == "mismatch":
+            entry["status"] = "mismatch"  # kept whatever a later step raises
+    finally:
+        checked("git", "-C", str(ROOT), "worktree", "remove", "--force", str(tree))
+    return target / "release/tynbase"
+
+
 def run_after_undo(options, directory, out, head, previous, entry):
     """K01, K02 and K15 by `cell run` of the previous build, built from a worktree of it, on the log seed: it may not know others."""
     def action():
@@ -299,29 +322,12 @@ def run_after_undo(options, directory, out, head, previous, entry):
         rows = judge_sql(directory, "rows")
         inputs = out / "after-undo"
         inputs.mkdir(mode=0o700, parents=True)
-        tree, target = directory / "previous-tree", directory / "previous-target"
-        checked("git", "-C", str(ROOT), "worktree", "add", "--detach", str(tree), previous)
-        try:
-            if checked("git", "-C", str(tree), "rev-parse", "HEAD").strip() != previous:
-                raise ValueError("the previous build is another revision")
-            version = tomllib.loads((tree / "versions.toml").read_text())["rust"]["version"]
-            transcript = directory / "previous-build"
-            transcript.mkdir(mode=0o700)
-            code, _, _ = run_command([*cargo_tool(version), "build", "--release", "--locked", "--offline", "--bin",
-                                      "tynbase", "--manifest-path", tree / "Cargo.toml", "--target-dir", target],
-                                     cargo_env(), timeout=600, transcript=transcript)
-            if code:
-                raise RuntimeError("the previous build did not finish")
-            entry["BM-01.c"] = stock_case(tree, "all", inputs, options.pg_bin)
-            if entry["BM-01.c"] == "mismatch":
-                entry["status"] = "mismatch"  # kept whatever a later step raises
-        finally:
-            checked("git", "-C", str(ROOT), "worktree", "remove", "--force", str(tree))
+        binary = build_previous(directory, previous, inputs, options.pg_bin, entry)
         entry["trials"] = {}
         for label in ("k01", "k02", "k15"):
             record = entry["trials"][label] = {}
             code, output, errors = run_command(
-                [target / "release/tynbase", "cell", "run", "--seed", options.seed, "--script",
+                [binary, "cell", "run", "--seed", options.seed, "--script",
                  ROOT / f"fixtures/kcases/{label}.sql", "--verify", rows], cell_env(options))
             folder = recovery_receipt(record, output, errors)
             if folder is None or record["recovery"]["status"] != "confirmed_clean":

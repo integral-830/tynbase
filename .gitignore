@@ -8,6 +8,7 @@ __pycache__/
 /seeds/s006-key.json
 /seeds/s006-append.json
 /seeds/s006-summary.json
+/seeds/s006-undo-key.json
 /seeds/s006-*.json.sig
 # The catalog versions that seed build records for a trigger seed.
 /seeds/s006-*.record.json
