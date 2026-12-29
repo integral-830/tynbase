@@ -476,6 +476,16 @@ def step_status(cases, pending):
     return "match"
 
 
+def correctness_facts(host, path):
+    """The facts a correctness-only run records: its own name, or the given file exactly, marks and all."""
+    if path is None:
+        return f"{host}\n"
+    facts = path.read_bytes().decode()
+    if not facts.strip():
+        raise ValueError("the host facts are empty")
+    return facts
+
+
 def main(args):
     parser = argparse.ArgumentParser(prog="ci/run accept", allow_abbrev=False)
     parser.add_argument("step", choices=["S004", "S005"])
@@ -512,7 +522,7 @@ def main(args):
         if options.correctness_only:
             cpus, memory = os.cpu_count(), os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
             options.host = f"correctness-only-{cpus}vcpu-{memory // 2**30}GiB"
-            facts = f"{options.host}\n"
+            facts = correctness_facts(options.host, options.host_facts)
         else:
             facts = options.host_facts.read_text()
             if not facts.strip() or REHEARSAL_MARK in facts or (options.host == "H1" and REDUCED_MARK in facts):
@@ -537,6 +547,8 @@ def main(args):
     directory = Path("/tmp") / f"tyn-s004-{run_id}"
     directory.mkdir(mode=0o700)
     (directory / "host-facts.txt").write_text(facts)
+    if options.correctness_only and options.host_facts is not None:
+        (folder / "host-facts.txt").write_bytes(facts.encode())  # sealed with the result
     receipts = [{"case": label, "status": "pending"} for label in CASES]
     from accept_s004_checks import (FUTURE, check_status, conditions, not_measured, pending_checks, prior_stock_receipt, two_verdicts,
                                     run_all_cuts, run_capture_crash, run_components, run_conformance, run_g04,

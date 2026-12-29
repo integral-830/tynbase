@@ -1,5 +1,6 @@
 """Pure tests for the S006 undo receipts and references. No SSH, server, build or database is started."""
 
+import hashlib
 import json
 import tempfile
 import unittest
@@ -9,6 +10,7 @@ from unittest.mock import patch
 import s006_cases as cases
 import s006_undo as undo
 from accept import seal
+from accept_s004 import correctness_facts
 from accept_s006 import sha
 from s006_references import make
 from test_s006_cases import FakeHost, fake_drive
@@ -155,6 +157,28 @@ class ReferencesTest(unittest.TestCase):
             facts.write_text("other\n")
             _, gates = make(folder / "root2", result / "cases.json", facts, HEAD, "log", None)
             self.assertIn("other host facts", gates["G04"])
+
+    def test_a_correctness_only_result_made_with_the_facts_file_is_accepted(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary).resolve()
+            result, facts = folder / "s004", folder / "facts.txt"
+            result.mkdir()
+            facts.write_bytes(b"cpus=4\r\nrehearsal\n")
+            name = "correctness-only-4vcpu-30GiB"
+            self.assertEqual(correctness_facts(name, None), f"{name}\n")
+            recorded = correctness_facts(name, facts)
+            self.assertEqual(recorded.encode(), facts.read_bytes())  # the rehearsal line stays
+            (result / "cases.json").write_text(json.dumps(
+                {"step": "S004", "host": name, "sha": HEAD, "run_id": "1" * 32,
+                 "host_facts_sha256": hashlib.sha256(recorded.encode()).hexdigest(),
+                 "conditions": {"G04_log": {"status": "match"}, "BM-01.c": {"status": "match"}}}))
+            seal(result)
+            (folder / "root").mkdir()
+            _, gates = make(folder / "root", result / "cases.json", facts, HEAD, "log", None)
+            self.assertEqual(gates, {"G04": "packed", "BM-01.c": "packed"})
+            facts.write_text(" \n")
+            with self.assertRaises(ValueError):
+                correctness_facts(name, facts)
 
 
 if __name__ == "__main__":

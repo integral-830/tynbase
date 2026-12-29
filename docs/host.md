@@ -235,7 +235,7 @@ The key file never goes into an evidence copy.
 
 ## S004 drills
 
-`ci/run accept S004` takes `--host H1|H1-S --host-facts F`, `--correctness-only` (any ZFS host, no timing) or `--postgres` (only PostgreSQL, no seed). The drills use the signed seeds `s006-key`, `s006-append`, `s006-summary`, `s006-off` and, for the wide-row read, `s004-wide` (1,000,000 rows with 2 KiB of `pad`). `--previous-sha` names the earlier build for the reruns. A part without its seed, build or judge stays pending. The trigger controls also stay pending until seed build writes a seed record.
+`ci/run accept S004` takes `--host H1|H1-S --host-facts F`, `--correctness-only` (any ZFS host, no timing; an optional `--host-facts F` records that file, so that S006 gates can use the result) or `--postgres` (only PostgreSQL, no seed). The drills use the signed seeds `s006-key`, `s006-append`, `s006-summary`, `s006-off` and, for the wide-row read, `s004-wide` (1,000,000 rows with 2 KiB of `pad`). `--previous-sha` names the earlier build for the reruns. A part without its seed, build or judge stays pending. The trigger controls also stay pending until seed build writes a seed record.
 
 ## S003 branch checks and BM-04.a
 

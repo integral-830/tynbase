@@ -5,7 +5,7 @@
         --out references.json [--previous SHA]
 
 DIR is the receipt root of `receipts.py build`. The S004 result must be sealed, of this clean revision, and made
-with the same host facts file; a --correctness-only S004 run records facts of its own and is refused.
+with the same host facts file; a --correctness-only S004 run needs --host-facts for that.
 The references file names every receipt found, as gates/NAME or undo/NAME, by the digest of its receipt.json.
 BM-02.a and BM-04.a are timing: whatever produces them, run this again afterwards.
 """
