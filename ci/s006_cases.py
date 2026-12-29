@@ -7,7 +7,7 @@ the independent drive command as: <drive> METHOD CASE <receipt root> --db DB --h
 drive runs the case script and writes METHOD/CASE/truth.json under that root. This runner never runs
 a case script itself. It then seals, publishes through ci/s006_backend.py and grades with
 ci/s006_host.py. Without a matching truth.json the case is pending. It never repeats a recorded case
-and never reads a case's expected outcome. K05-witness and K11-witness are sealed and get no report.
+(but see --jobs) and no report depends on a case's expected outcome. K05-witness and K11-witness are sealed and get no report.
 rowbranch does not run in a measured cell; see bench/rivals/pg_rowbranch.
 
 The drive runs on this machine and connects as tyn_control through the cell's socket folder, so this
@@ -36,8 +36,8 @@ database named tyn_r4_*, with bench/rivals/r4_prevention. It needs no drive and 
 "run --jobs N" runs up to N cases side by side; kill-K01 and G10 still run alone. The product locks
 tyn/workers without waiting (crates/tyn-cell/src/zfs.rs: clone and server start take it shared, destroy takes
 it exclusive), so the runner opens, cleans, reaps and reclaims clones one at a time. Seal and drive run beside
-each other. Each row then also records start, end, clone and the cases beside it. A case that did not end in
-PASS while others ran is run once more alone, under alone/ in the run folder and ROOT-alone: the row keeps
+each other. Each row then also records start, end, clone and the cases beside it. A case that ran beside others and
+ended pending, or with another verdict than the fixtures plan, is run once more alone, under alone/ in the run folder and ROOT-alone: the row keeps
 both results, and the first one stays the judged one. A session that fails its own seal destroys its clone
 outside the runner's lock, so it can collide with a sibling that is opening.
 
@@ -486,6 +486,17 @@ def alone_context(context):
     return {**context, "run_dir": str(folder), "root": str(root)}
 
 
+def planned_verdict(scenario):
+    """The fixtures' verdict. Read after a row is recorded, only to choose a rerun; it goes into no file."""
+    case, _, part = scenario.partition("-")
+    if scenario in K_CASES:
+        return data(ROOT / "fixtures/kcases" / f"{case.lower()}.json")["runs"][0]["verdict"]
+    if scenario == "N17" or scenario in NCASES:
+        expected = data(ROOT / "fixtures/ncases" / case / "expected.json")
+        return (expected["subcases"][part] if part else expected)["expected"]["verdict"]
+    return "UNKNOWN" if scenario == "P-uncovered" else "PASS"  # no fixture plans the P cases
+
+
 def run_all(context, methods, scenarios, command, jobs=1, memory_floor=0):
     summary = Path(context["run_dir"]) / "kcases.json"
     rows = data(summary) if summary.exists() else {}
@@ -493,10 +504,12 @@ def run_all(context, methods, scenarios, command, jobs=1, memory_floor=0):
     todo = [case for key, case in keys.items() if key not in rows]
 
     def record(key, row):
-        if row.get("beside") and row.get("verdict") != "PASS" and row["status"] in ("pending", "graded"):
-            row["alone"] = {"status": "due"}
         rows[key] = row
         publish(summary, rows, extend=True)
+        if row.get("beside") and (row["status"] == "pending" or row["status"] == "graded"
+                                  and row["verdict"] != planned_verdict(key.partition("/")[2])):
+            row["alone"] = {"status": "due"}
+            publish(summary, rows, extend=True)
         print(f"{key}: {row.get('verdict') or row['status']}", flush=True)
 
     def in_turn(method, scenario):

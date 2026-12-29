@@ -263,7 +263,13 @@ class CaseRunner(unittest.TestCase):
         self.assertGreaterEqual(len(most), 6)
         self.assertEqual(max(most), 1)
 
-    def test_a_case_that_did_not_pass_beside_others_is_run_again_alone_and_both_are_kept(self):
+    def test_the_planned_verdicts_come_from_the_fixtures(self):
+        for scenario, verdict in (("K01", "PASS"), ("K02", "FAIL"), ("N17", "UNKNOWN"), ("N21-cascade", "FAIL"),
+                                  ("N21-double_set_null", "FAIL"), ("N22", "FAIL"), ("N23", "FAIL"),
+                                  ("P-uncovered", "UNKNOWN"), ("P-replica", "PASS")):
+            self.assertEqual(cases.planned_verdict(scenario), verdict, scenario)
+
+    def test_a_case_off_its_planned_verdict_beside_others_is_run_again_alone_and_both_are_kept(self):
         host, ran, together = FakeHost(self.folder), [], threading.Barrier(2, timeout=30)
 
         def run_case(context, method, scenario, _command, leg=None):
@@ -271,14 +277,16 @@ class CaseRunner(unittest.TestCase):
             ran.append((scenario, alone, Path(context["root"]).name))
             if not alone and scenario in ("K01", "K02"):
                 together.wait()
-            return {"verdict": "FAIL" if scenario == "K02" and not alone else "PASS", "reason": None, "note": None}
+            # K02 is planned FAIL: it stays as it is. K01 is planned PASS and fails only beside K02.
+            verdict = "FAIL" if scenario == "K02" or scenario == "K01" and not alone else "PASS"
+            return {"verdict": verdict, "reason": None, "note": None}
 
         rows = self.side_by_side(host, ["K01", "K02", "G10"], run_case, jobs=2)
-        self.assertEqual((rows["log/K02"]["verdict"], rows["log/K02"]["alone"]["verdict"]), ("FAIL", "PASS"))
-        self.assertIn("counts as open", rows["log/K02"]["rerun"])
-        self.assertEqual(rows["log/K01"]["beside"], ["log/K02"])
-        self.assertNotIn("alone", rows["log/K01"])
-        self.assertEqual([entry for entry in ran if entry[1]], [("K02", True, "root-alone")])
+        self.assertEqual((rows["log/K01"]["verdict"], rows["log/K01"]["alone"]["verdict"]), ("FAIL", "PASS"))
+        self.assertIn("counts as open", rows["log/K01"]["rerun"])
+        self.assertEqual(rows["log/K02"]["beside"], ["log/K01"])
+        self.assertNotIn("alone", rows["log/K02"])
+        self.assertEqual([entry for entry in ran if entry[1]], [("K01", True, "root-alone")])
         self.assertEqual([entry[0] for entry in ran[-2:]], ["G10", "G10"])  # off and log, after everything else
         self.assertEqual(rows["log/G10"]["beside"], [])
         self.assertEqual(json.loads((self.folder / "run/kcases.json").read_text()), rows)
@@ -311,7 +319,7 @@ class CaseRunner(unittest.TestCase):
             host.calls.append(("case",))
             return {"verdict": "PASS", "reason": None, "note": None}
 
-        rows = self.side_by_side(host, ["K01", "K02", "K03"], run_case)
+        rows = self.side_by_side(host, ["K01", "K02", "K06"], run_case)  # K01 and K06 are planned PASS
         self.assertEqual(host.names(), ["cleanup", "case", "case"])
         self.assertIn("interrupted", rows["log/K02"]["reason"])
 
