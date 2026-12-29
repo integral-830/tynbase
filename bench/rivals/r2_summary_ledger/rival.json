@@ -16,5 +16,6 @@
   "fillfactor": 50,
   "seal_read": "typed first/last images and presence flags",
   "seed_read": false,
-  "eligible_product_method": false
+  "eligible_product_method": false,
+  "limit": "a statement that changes one row more than once is refused with 21000 and rolled back; seen in N21-double_set_null"
 }

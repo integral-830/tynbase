@@ -11,3 +11,8 @@ catalog, sealed service and output arguments as R2, omitting `--seed-service`.
 The reader preserves the stored images, including any incorrect first/last
 values caused by nested triggers. This mode is a timed rival, not a product
 candidate. See `rival.json` for its tuning record.
+
+Known limit: a statement that changes one row more than once is refused with
+21000 (`ON CONFLICT DO UPDATE` cannot affect a row a second time) and rolled
+back. It was seen in N21-double_set_null, where two `ON DELETE SET NULL` keys
+update the same row in one statement. The log, key and append forms record it.
