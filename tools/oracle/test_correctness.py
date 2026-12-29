@@ -48,7 +48,8 @@ def reports():
                     put(report, given[0], ["K15"])
     verdicts = {f"K{n:02}": json.loads((c.ROOT / f"fixtures/kcases/k{n:02}.json").read_text())["runs"][0]["verdict"]
                 for n in (*range(1, 15), 19)}
-    put(found["s006"], "methods.log.k_verdicts", verdicts)
+    for method in ("log", "key", "append", "summary"):
+        put(found["s006"], f"methods.{method}.k_verdicts", dict(verdicts))
     for name, report in found.items():
         report["sha"] = SHA
         if name not in ("s002", "s003", "s005-postgres"):
@@ -87,12 +88,13 @@ class Correctness(unittest.TestCase):
                   for check in value["checks"]}
         return result, states
 
-    def test_complete_evidence_closes_all_but_the_one_no_report_proves(self):
+    def test_complete_evidence_closes_every_due_check(self):
         result, states = self.run_judge()
-        self.assertEqual([key for key, state in states.items() if state == "pending"],
+        self.assertNotIn("pending", states.values())
+        self.assertEqual([key for key, state in states.items() if state == "not due"],
                          [("S005", "branch_policy_verdicts")])
         self.assertEqual({step: value["status"] for step, value in result["steps"].items()},
-                         {"S002": "match", "S003": "match", "S004": "match", "S005": "pending", "S006": "match"})
+                         dict.fromkeys(("S002", "S003", "S004", "S005", "S006"), "match"))
 
     def test_nothing_given_is_nothing_matched(self):
         states = c.judge({}, SHA, TABLE)
@@ -109,6 +111,22 @@ class Correctness(unittest.TestCase):
         states = self.run_judge(wrong_verdict)[1]
         self.assertEqual((states["S005", "BM-01.c"], states["S006", "K verdicts of the log method"]),
                          ("mismatch", "mismatch"))
+
+    def test_not_due_is_never_a_match_but_a_mismatch_counts(self):
+        key = ("S005", "branch_policy_verdicts")
+        for status, wanted in (("match", "not due"), ("pending", "not due"), ("mismatch", "mismatch")):
+            def condition(found):
+                put(found["s005"], "conditions.branch_policy_verdicts.status", status)
+            self.assertEqual(self.run_judge(condition)[1][key], wanted, status)
+        self.assertEqual(c.judge({}, SHA, TABLE)["steps"]["S005"]["status"], "pending")
+
+    def test_each_method_has_its_own_verdicts(self):
+        def one_wrong(found):
+            found["s006"]["methods"]["append"]["k_verdicts"]["K01"] = "FAIL"
+        states = self.run_judge(one_wrong)[1]
+        self.assertEqual([states["S006", f"K verdicts of the {m} method"] for m in ("log", "key", "append", "summary")],
+                         ["match", "match", "mismatch", "match"])
+        self.assertEqual(states["S005", "BM-01.c"], "match")  # S005 takes the log method only
 
     def test_evidence_that_does_not_count(self):
         for change, key in (

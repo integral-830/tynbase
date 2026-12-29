@@ -96,8 +96,8 @@
       {"check": "case K14", "closes": [["s005", "case", "K14"]], "refutes": [["s005-postgres", "value", "checks.k_cases.status"]]},
       {"check": "case K19", "closes": [["s005", "case", "K19"]], "refutes": [["s005-postgres", "value", "checks.k_cases.status"]]},
       {"check": "stock_oracle_regression", "closes": [["s005", "value", "conditions.stock_oracle_regression.status"]]},
-      {"check": "BM-01.c", "closes": [["s006", "log_k_verdicts"]], "refutes": [["s005", "value", "conditions.BM-01.c.status"]]},
-      {"check": "branch_policy_verdicts", "closes": [], "refutes": [["s005", "value", "conditions.branch_policy_verdicts.status"]], "note": "no receipt closes it: the S006 K verdicts do not show writer identity, exclusion or fencing, and K16 and K20 are due at S010"},
+      {"check": "BM-01.c", "closes": [["s006", "k_verdicts", "log"]], "refutes": [["s005", "value", "conditions.BM-01.c.status"]]},
+      {"check": "branch_policy_verdicts", "not_due": "not due at S005: the S007 card, line 14, says writer exclusion is unproven until S010", "closes": [], "refutes": [["s005", "value", "conditions.branch_policy_verdicts.status"]]},
       {"check": "G04_ledger_negatives", "closes": [["s006", "value", "checks.ledger_protections"]], "refutes": [["s005", "value", "conditions.G04_ledger_negatives.status"]]},
       {"check": "removed_first_image_check", "closes": [["s005-postgres", "value", "checks.removed_first_image_check.status"]], "refutes": [["s005", "value", "conditions.removed_first_image_check.status"]]},
       {"check": "reducer_contract", "closes": [["s005", "value", "conditions.reducer_contract.status"], ["s005-postgres", "value", "checks.reducer_contract.status"]]},
@@ -114,7 +114,10 @@
       {"check": "after_undo_budget_reruns", "timing": true}
     ],
     "S006": [
-      {"check": "K verdicts of the log method", "closes": [["s006", "log_k_verdicts"]]},
+      {"check": "K verdicts of the log method", "closes": [["s006", "k_verdicts", "log"]]},
+      {"check": "K verdicts of the key method", "closes": [["s006", "k_verdicts", "key"]]},
+      {"check": "K verdicts of the append method", "closes": [["s006", "k_verdicts", "append"]]},
+      {"check": "K verdicts of the summary method", "closes": [["s006", "k_verdicts", "summary"]]},
       {"check": "G09", "closes": [["s006", "value", "checks.G09"]]},
       {"check": "G10", "closes": [["s006", "value", "checks.G10"]]},
       {"check": "N17", "closes": [["s006", "value", "checks.N17"]]},

@@ -84,9 +84,9 @@ def field(report, dotted):
 def apply(report, rule, *given):
     """match, mismatch or pending, by one rule of the table."""
     try:
-        if rule == "log_k_verdicts":
+        if rule == "k_verdicts":
             wanted = json.loads((ROOT / "tests/cases/S006/expected.json").read_text())["required_k_cases"]
-            seen = report["methods"]["log"]["k_verdicts"]
+            seen = report["methods"][given[0]]["k_verdicts"]
             states = []
             for case in wanted:
                 record = json.loads((ROOT / "fixtures/kcases" / f"{case.lower()}.json").read_text())
@@ -156,11 +156,15 @@ def judge(folders, revision, table):
                         by = str(folders[source] / REPORTS[source])
                     states.append(state)
             status = "mismatch" if "mismatch" in states else "match" if "match" in states else "pending"
+            if "not_due" in row and status != "mismatch":
+                status = "not due"  # it holds nothing open and is never a match
             found = {"check": row["check"], "status": status}
-            if status != "pending":
+            if status in ("match", "mismatch"):
                 found["receipt"] = by
-            elif "note" in row or why:
-                found["why"] = row.get("note") or "; ".join(why)
+            elif status == "not due":
+                found["why"] = row["not_due"]
+            elif why:
+                found["why"] = "; ".join(why)
             checks.append(found)
         states = [found["status"] for found in checks]
         steps[step] = {"status": next((s for s in ("mismatch", "pending") if s in states), "match"), "checks": checks}
