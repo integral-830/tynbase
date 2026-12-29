@@ -1,9 +1,14 @@
 # Outstanding host checks
 
-S000 has correctness evidence from a reduced host. Full H1 validation is still pending for the measured CPU services, private port 5433, side-by-side runs, noise calibration, and the RB-0 baseline. The noisy-host case and end-to-end timing also remain open.
+What has been run is in [results.md](results.md). This page lists what is still due.
 
-The S002 seed builder still needs a ZFS run with the 1 GiB fixture, a verified block size and read-only snapshot, and the regression suite. S003 still needs host verification of branch startup and cleanup, crash drills, undo, and the seed checksum across 100 branch cycles on ZFS.
+| Step | Due |
+|---|---|
+| S000, S001 | Noise calibration, the injected delay in ten runs, side-by-side timing, the RB-0 baseline and the end-to-end time |
+| S002 | Signature refusals, block size, read-only snapshot, interrupted build and scratch copy on ZFS with the present code |
+| S003 | Branch cases, crash drills and undo on ZFS with the present code |
+| S004 | Recorded catalog versions of a trigger seed, disk quota drill, million-row read and crash drill on ZFS |
+| S005 | The known cases, the ledger comparison and the previous build on ZFS |
+| S006 | The complete comparison |
 
-S003 uses the `zfs` command for branch operations. The cost of those calls remains to be measured on H1 against BM-04.a.
-
-H1 budget evidence for BM-00, BM-01.c, BM-04.a and BM-12.b remains outstanding. Local and hosted software checks cover a narrower scope.
+Budget evidence for BM-00, BM-01.c, BM-02.a, BM-02.e, BM-04.a and BM-12.b is also due. Runs on PostgreSQL alone do not replace any of these.

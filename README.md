@@ -2,7 +2,12 @@
 
 TynBase gives an automated change to a PostgreSQL database its own disposable copy, then checks what it really did. The check covers the final rows and every row that a committed transaction touched, also when the change was undone before the end. The answer is PASS, FAIL or UNKNOWN. A gap in the evidence always gives UNKNOWN.
 
-**Status: early development. Nothing here verifies a database yet.** The current step builds the test data, twenty known cases and an independent checker on unchanged PostgreSQL.
+**Status: early development, not ready for use.** The log capture and the reducer give the right answer in every known case that they can decide so far, on PostgreSQL 18.7. The checks on ZFS and all speed limits are still open. See the [results](docs/results.md).
+
+| Look for | Page |
+|---|---|
+| Test results and what is still open | [docs/results.md](docs/results.md) |
+| Everything else | [docs/README.md](docs/README.md) |
 
 ## Example
 

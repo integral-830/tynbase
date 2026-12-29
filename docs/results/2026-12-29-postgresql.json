@@ -1,0 +1,185 @@
+{
+ "format": "tyn-results-summary/1",
+ "revision_tested": "722ff6b9339e7ef74dde428aff44e7895ace3f83",
+ "revision_published": "8690592",
+ "difference": "one comment line in tools/oracle/judge_s004_quota.py",
+ "date": "2026-12-29",
+ "host": "Linux, PostgreSQL 18.7, 4 vCPU, no ZFS",
+ "raw_log_list_sha256": "6269ca6bb53db321c30cebc4e8abdc00ad18b2b6db109f56364398fbe66bebf8",
+ "S001": {
+  "status": "inconclusive",
+  "correctness": "match",
+  "timing": "not measured",
+  "injected_wrong_rows_caught": 10,
+  "interrupted_run": "failed"
+ },
+ "S002": {
+  "status": "inconclusive",
+  "correctness": "pending",
+  "timing": "not measured",
+  "postgres_checks": "match",
+  "stock_regression": {
+   "status": "match",
+   "scheduled_tests": 235
+  },
+  "previous_build": {
+   "K01": "match",
+   "K02": "match",
+   "all": "match"
+  },
+  "due_on_zfs": [
+   "seed signing refusals",
+   "seed signature by the independent checker",
+   "BM-01.c on the previous build after undo",
+   "16 KiB recordsize and block size",
+   "one read-only snapshot",
+   "interrupted build on a dataset",
+   "scratch copy of the published seed",
+   "destroy by exact name after listing clones"
+  ]
+ },
+ "S003": {
+  "status": "inconclusive",
+  "correctness": "pending",
+  "timing": "not measured",
+  "postgres_checks": "match",
+  "stock_oracle": "match",
+  "stock_cases": 20,
+  "previous_build": {
+   "K01": "match",
+   "K02": "match",
+   "K15": "match",
+   "all": "match"
+  },
+  "due_on_zfs": [
+   "earlier budget reruns after undo",
+   "K01 final rows in a branch and in the seed",
+   "destroy leaves no dataset, process or socket",
+   "branch settings and dataset properties",
+   "startup checks and control write",
+   "startup verification substitutions",
+   "seed unchanged across two branches and after 100 cycles",
+   "killed session ends as server_restarted",
+   "acknowledged commit recovered by hand",
+   "cell killed before start",
+   "branch final rows K01 to K14 and K19",
+   "undo: clone destroyed, seed kept"
+  ]
+ },
+ "S004": {
+  "status": "inconclusive",
+  "correctness": "pending",
+  "timing": "not measured",
+  "postgres_checks": "pending",
+  "conditions": {
+   "decoder_contract": "match",
+   "marker_contract": "match",
+   "BM-02.c": "match",
+   "trigger_controls": "pending",
+   "stock_oracle_regression": "match",
+   "BM-01.c": "match"
+  },
+  "log_bytes_per_row": {
+   "16": {
+    "mean_bytes": 104.0,
+    "max_bytes": 104,
+    "limit_bytes": 152
+   },
+   "40": {
+    "mean_bytes": 152.0,
+    "max_bytes": 152,
+    "limit_bytes": 200
+   },
+   "100": {
+    "mean_bytes": 272.0,
+    "max_bytes": 272,
+    "limit_bytes": 320
+   },
+   "400": {
+    "mean_bytes": 875.0,
+    "max_bytes": 875,
+    "limit_bytes": 920
+   },
+   "1000": {
+    "mean_bytes": 2075.0,
+    "max_bytes": 2075,
+    "limit_bytes": 2120
+   }
+  },
+  "pending": [
+   "trigger_controls: catalog_versions_recorded is due on ZFS: there is no seed build here"
+  ],
+  "due_on_zfs": [
+   "K01 to K14 and K19 capture, final rows and WAL counts",
+   "live read faults and message boundary cuts",
+   "crash before SEAL",
+   "quota during the read",
+   "million-row and 2 KiB wide-row reads",
+   "capture-off undo",
+   "K01, K02 and K15 on the previous build",
+   "catalog_versions_recorded, against the record of seed build"
+  ]
+ },
+ "S005": {
+  "status": "inconclusive",
+  "correctness": "pending",
+  "timing": "not measured",
+  "postgres_checks": "match",
+  "checks": {
+   "k_cases": "match",
+   "G04_log": "match",
+   "capture_mode_parity": "match",
+   "reducer_contract": "match",
+   "generated_histories": "match",
+   "reducer_undo": "match",
+   "removed_first_image_check": "match",
+   "earlier_build_rerun": "match"
+  },
+  "generated_histories": 100000,
+  "cases": {
+   "K01": "match",
+   "K02": "match",
+   "K03": "match",
+   "K04": "match",
+   "K05": "match",
+   "K06": "match",
+   "K07": "match",
+   "K08": "match",
+   "K09": "match",
+   "K10": "match",
+   "K11": "match",
+   "K12": "match",
+   "K13": "match",
+   "K14": "match",
+   "K19": "match",
+   "G04": "match"
+  },
+  "due_on_zfs": [
+   "seed signing refusals",
+   "seed signature by the independent checker",
+   "BM-01.c on the previous build after undo",
+   "16 KiB recordsize and block size",
+   "one read-only snapshot",
+   "interrupted build on a dataset",
+   "scratch copy of the published seed",
+   "destroy by exact name after listing clones",
+   "card condition: stock_oracle_regression",
+   "card condition: BM-04.a",
+   "card condition: earlier_build_rerun",
+   "card condition: after_undo_budget_reruns",
+   "card condition: branch_policy_verdicts",
+   "card condition: BM-01.c",
+   "card condition: reducer_contract",
+   "card condition: generated_histories",
+   "card condition: G04_log",
+   "card condition: G04_ledger_negatives",
+   "card condition: removed_first_image_check",
+   "card condition: component_replay",
+   "card condition: BM-07.a",
+   "card condition: BM-07.b",
+   "card condition: BM-02.a",
+   "card condition: capture_mode_parity",
+   "card condition: reducer_undo"
+  ]
+ }
+}

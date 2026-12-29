@@ -31,6 +31,7 @@ The only login in the seed is `tyn_control`, over the local socket with peer aut
 
 ## Not yet shown
 
-The stock regression suite, BM-12.b and BM-01.c still need host acceptance runs.
-`--sudo` assumes passwordless `sudo` for `zfs` and `chown`. The manifest has a digest and no
-signature, while the step card says signed.
+The signature refusals, BM-12.b and BM-01.c still need acceptance runs on ZFS. The stock regression
+suite passes, see [results.md](results.md).
+`--sudo` assumes passwordless `sudo` for `zfs` and `chown`. The manifest is
+signed. [host.md](host.md#seed-signing-keys) says how to make the keys.
