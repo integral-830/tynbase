@@ -73,6 +73,7 @@
       "id": "quota_during_read",
       "from": "Instruction 6 and Correctness failure to inject",
       "inject": "On an approved host, capture one transaction of 1000000 rows with sufficient space, then repeat on a disposable branch whose quota runs out during the read. Run an unrelated control trial concurrently.",
+      "read_failure_proof": "Added after the first real run, whose log holds no STATEMENT line. The first no-space line of the limited clone's server log is an ERROR with PostgreSQL 18's spill message of logical decoding, could not write to data file for XID (reorderbuffer.c, ReorderBufferSerializeChange, reachable only while decoding). Before it, logical decoding started for slot tyn_ev, and no decoding started for any other slot anywhere earlier in that log. Or, as before, a STATEMENT line after the first no-space line reads pg_logical_slot_peek_binary_changes. A first no-space error from the script, WAL, a data file or the filler proves nothing.",
       "expected": "The first read preserves every committed row record. The quota-limited read is incomplete and has no complete result, even if it returned a prefix. The other trial continues and its independent expected result still matches. Record temporary bytes, result bytes, available space, capture memory and reducer memory when a reducer is available."
     },
     {

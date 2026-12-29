@@ -8,6 +8,7 @@ returned a prefix; a trial running beside it still matches K01. A missing or unr
 import hashlib
 import json
 import pathlib
+import re
 import sys
 
 ROWS = 1_000_000
@@ -16,6 +17,9 @@ SCRIPT = ("UPDATE public.orders SET status = 3 WHERE id IN "
           f"(SELECT id FROM public.orders ORDER BY id LIMIT {ROWS});")
 NO_SPACE = ("Disk quota exceeded", "No space left on device")
 REFUSED = ("EDQUOT", "ENOSPC")
+# Server log lines behind an epoch time stamp. Only logical decoding writes this spill message.
+SPILL = re.compile(rf"[\d.]+ ERROR:  could not write to data file for XID \d+: (?:{'|'.join(NO_SPACE)})")
+DECODING = re.compile(r'[\d.]+ LOG:  starting logical decoding for slot "([^"]*)"')
 FULL = ("full_before_control", "full_after_control")
 # The script committed: the statement's rows hold its value. Run on the limited clone after the failure.
 COMMITTED_SQL = f"SELECT count(*) FROM (SELECT status FROM public.orders ORDER BY id LIMIT {ROWS}) t WHERE status = 3;"
@@ -157,6 +161,10 @@ def limited(folder, run):
         return "pending"
     lines = (folder / run["output"]).read_text(errors="replace").splitlines()
     failed = next((i for i, line in enumerate(lines) if any(text in line for text in NO_SPACE)), None)
+    if failed is not None and SPILL.fullmatch(lines[failed]):
+        # A spill of another slot's decoding would read the same, so tyn_ev must be the only one.
+        if {found[1] for line in lines[:failed] if (found := DECODING.fullmatch(line))} == {"tyn_ev"}:
+            return "match"
     for i in range(failed + 1 if failed is not None else len(lines), len(lines)):
         if "STATEMENT:" in lines[i]:
             statement = [lines[i]]

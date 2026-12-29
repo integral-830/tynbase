@@ -23,6 +23,17 @@ ATTEMPT = "a" * 32
 SEED = {"seed_id": "s", "manifest_digest": "m"}
 LOG = ("ERROR:  could not write to file: Disk quota exceeded\nSTATEMENT:  COPY (SELECT data\n"
        "\tFROM pg_logical_slot_peek_binary_changes('tyn_ev')) TO STDOUT\n")
+# The limited clone of the first real run, each line behind its epoch time stamp.
+STARTED = '1767000000.001 LOG:  starting logical decoding for slot "tyn_ev"\n'
+SPILLED = "1767000000.004 ERROR:  could not write to data file for XID 812: Disk quota exceeded\n"
+FILLER = ('1767000000.005 PANIC:  could not write to log file "000000010000000000000094" at offset 7151616, '
+          "length 8192: Disk quota exceeded\n")
+REAL = ("1767000000.000 LOG:  connection authorized: user=tyn_control database=tyn_orders application_name=psql\n"
+        + STARTED
+        + "1767000000.002 DETAIL:  Streaming transactions committing after 0/94B9F290, reading WAL from 0/94B9F258.\n"
+        "1767000000.002 LOG:  logical decoding found consistent point at 0/94B9F258\n"
+        "1767000000.003 DETAIL:  There are no running transactions.\n" + SPILLED + FILLER)
+OTHER = STARTED.replace("tyn_ev", "other")
 
 
 def tuple_of(values):
@@ -74,6 +85,26 @@ class Quota(unittest.TestCase):
     def test_the_plan_outcome_matches_also_with_a_prefix(self):
         self.assertEqual(self.run_judge(), "match")
         self.assertEqual(self.run_judge(limited=capture([1], end="0/99")), "match")
+
+    def test_the_spill_of_the_only_decoding_proves_the_read_failed(self):
+        self.assertEqual(self.run_judge(log=REAL), "match")
+        self.assertEqual(self.run_judge(log=REAL.replace("Disk quota exceeded", "No space left on device")), "match")
+        elsewhere = {
+            "the filler first": REAL.replace(SPILLED, "") + SPILLED,
+            "the script": REAL.replace(SPILLED, '1767000000.004 ERROR:  could not extend file "base/5/16384": '
+                                                "Disk quota exceeded\n" + SPILLED),
+            "WAL first": REAL.replace(SPILLED, FILLER + SPILLED),
+            "not an ERROR": REAL.replace("ERROR:  could", "LOG:  could"),
+            "quoted by a statement": REAL.replace(SPILLED, "\t" + SPILLED),
+            "no decoding": REAL.replace(STARTED, ""),
+            "decoding only afterwards": REAL.replace(STARTED, "") + STARTED,
+            "another slot's decoding": REAL.replace(STARTED, OTHER),
+            "another slot in between": REAL.replace(SPILLED, OTHER + SPILLED),
+            "another slot before": OTHER + REAL,
+            "no space error": REAL.replace("Disk quota exceeded", "Input/output error"),
+        }
+        for name, log in elsewhere.items():
+            self.assertEqual(self.run_judge(log=log), "pending", name)
 
     def test_wrong_outcomes(self):
         for changes in ({"full": stream([1, 2])}, {"full": stream([1, 2, 2])}, {"full": stream([1, 2, 3], "1")},
