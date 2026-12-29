@@ -494,7 +494,7 @@ def planned_verdict(scenario):
     if scenario == "N17" or scenario in NCASES:
         expected = data(ROOT / "fixtures/ncases" / case / "expected.json")
         return (expected["subcases"][part] if part else expected)["expected"]["verdict"]
-    return "UNKNOWN" if scenario == "P-uncovered" else "PASS"  # no fixture plans the P cases
+    return "UNKNOWN" if scenario == "P-uncovered" else None  # P-replica: no product rule, only a pending row is rerun
 
 
 def run_all(context, methods, scenarios, command, jobs=1, memory_floor=0):
@@ -507,7 +507,7 @@ def run_all(context, methods, scenarios, command, jobs=1, memory_floor=0):
         rows[key] = row
         publish(summary, rows, extend=True)
         if row.get("beside") and (row["status"] == "pending" or row["status"] == "graded"
-                                  and row["verdict"] != planned_verdict(key.partition("/")[2])):
+                                  and planned_verdict(key.partition("/")[2]) not in (None, row["verdict"])):
             row["alone"] = {"status": "due"}
             publish(summary, rows, extend=True)
         print(f"{key}: {row.get('verdict') or row['status']}", flush=True)

@@ -266,7 +266,7 @@ class CaseRunner(unittest.TestCase):
     def test_the_planned_verdicts_come_from_the_fixtures(self):
         for scenario, verdict in (("K01", "PASS"), ("K02", "FAIL"), ("N17", "UNKNOWN"), ("N21-cascade", "FAIL"),
                                   ("N21-double_set_null", "FAIL"), ("N22", "FAIL"), ("N23", "FAIL"),
-                                  ("P-uncovered", "UNKNOWN"), ("P-replica", "PASS")):
+                                  ("P-uncovered", "UNKNOWN"), ("P-replica", None)):
             self.assertEqual(cases.planned_verdict(scenario), verdict, scenario)
 
     def test_a_case_off_its_planned_verdict_beside_others_is_run_again_alone_and_both_are_kept(self):
