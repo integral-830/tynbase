@@ -150,13 +150,21 @@ class Receipts(unittest.TestCase):
 
     def test_protection_and_kill(self):
         for mode in receipts.RIVALS:
-            for name in ("P-ledger", "P-function"):
-                self.write(mode, name, {"error": "42501"})
+            self.write(mode, "P-ledger", {"error": "42501", "errors": dict.fromkeys(receipts.LEDGER_WRITES, "42501")})
+            self.write(mode, "P-function", {"error": "42501"})
             self.write(mode, "P-replica", {"error": "42501", "row_changed": False})
             self.write(mode, "P-uncovered", {"error": None}, {"verdict": "UNKNOWN"})
         self.assertEqual(self.grade()["checks"]["ledger_protections"], "match")
-        (self.root / "key/P-ledger/truth.json").write_text(
-            (self.root / "key/P-ledger/truth.json").read_text().replace('"42501"', "null"))
+        path = self.root / "key/P-ledger/truth.json"
+        refused = json.loads(path.read_text())
+        for statement in receipts.LEDGER_WRITES:
+            # Every other statement is refused, DELETE included: one success is still a mismatch.
+            for error, wanted in ((None, "mismatch"), ("23502", "pending")):
+                path.write_text(json.dumps({**refused, "errors": {**refused["errors"], statement: error}}))
+                self.assertEqual(self.grade()["checks"]["ledger_protections"], wanted, statement)
+        path.write_text(json.dumps({k: v for k, v in refused.items() if k != "errors"}))
+        self.assertEqual(self.grade()["checks"]["ledger_protections"], "pending")
+        path.write_text(json.dumps({**refused, "errors": {**refused["errors"], "insert": None}}))
         self.assertEqual(self.grade()["checks"]["ledger_protections"], "mismatch")
         done = {"scenario": "kill-K01", "killed_before_result": True, "commit_checkpoint": "0/2",
                 "recovery_exit": 0, "teardown": {"processes_gone": True, "sessions": 0, "prepared": 0}}

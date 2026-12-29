@@ -25,6 +25,7 @@
     "replica_mode": "Application changes still produce capture evidence. Capture cannot be disabled by an application session.",
     "missing_relation_coverage": "An uncovered persistent relation prevents a complete result.",
     "private_ledger": "The application role cannot mutate protected capture storage.",
+    "private_ledger_writes": {"statements": ["insert", "update", "delete", "truncate"], "each_refused_with": "42501", "any_that_succeeds": "mismatch", "any_other_error": "pending"},
     "capture_function": "The application role cannot invoke the protected capture function directly or through an application-owned trigger."
   },
   "eligible_methods": ["log", "R2"],

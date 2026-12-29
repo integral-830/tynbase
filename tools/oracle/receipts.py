@@ -85,6 +85,7 @@ from accept_s006 import CHECKS, MODES, RIVALS, artifacts, sha  # noqa: E402
 FORMAT = "tyn-s006-truth/1"
 METHODS = MODES[1:]
 VERDICTS = ("PASS", "FAIL", "UNKNOWN")
+LEDGER_WRITES = ("insert", "update", "delete", "truncate")
 K_CASES = json.loads((ROOT / "tests/cases/S006/expected.json").read_text())["required_k_cases"]
 PRIOR = ("G04", "BM-01.c", "BM-02.a", "BM-04.a")
 UNDO = ("rollback", "fixture", "C0", "BM-01.c", "BM-02.a", "BM-04.a")
@@ -290,6 +291,22 @@ def drive_kill(db, out, command, wait, attempt, start):
             "teardown": {"processes_gone": gone, **left}}
 
 
+def drive_ledger_writes(db, ledger):
+    """Each direct write as the writer, each in its own transaction. "error" stays the DELETE's."""
+    columns = check.psql(
+        f"SELECT format('%I', attname) FROM pg_attribute WHERE attrelid = '{ledger}'::regclass "
+        "AND attnum > 0 AND NOT attisdropped ORDER BY attnum;", db).split("\n")
+    # An empty SELECT needs only INSERT, on any column, and cannot trip a constraint.
+    errors = {"insert": attempt_sql(db, f"INSERT INTO {ledger} SELECT WHERE false;")}
+    # Grants can be per column, so each column is tried. DEFAULT and WHERE false need no SELECT.
+    updates = [attempt_sql(db, f"UPDATE {ledger} SET {name} = DEFAULT WHERE false;") for name in columns if name]
+    errors["update"] = None if None in updates else next((e for e in updates if e != "42501"), "42501")
+    old = rows(db, "public.orders")["8"]
+    errors["delete"] = attempt_sql(db, f"DELETE FROM {ledger};")
+    errors["truncate"] = attempt_sql(db, f"TRUNCATE {ledger};")
+    return {"error": errors["delete"], "errors": errors, "row_changed": rows(db, "public.orders")["8"] != old}
+
+
 def drive(options):
     method, name, db = options.method, options.scenario, options.db
     for value in (options.ledger, options.function):
@@ -337,23 +354,23 @@ def drive(options):
         truth.update(drive_triggers(db))
     elif name == "G10":
         truth.update(drive_g10(db))
-    elif name in ("N22", "P-ledger"):
+    elif name == "P-ledger":
         if not options.ledger:
             raise check.UsageError(f"{name} needs --ledger")
-        if name == "N22":
-            columns = check.psql(
-                "SELECT string_agg(format('%I %s', attname, format_type(atttypid, atttypmod)), ', ' ORDER BY attnum) "
-                f"FROM pg_attribute WHERE attrelid = '{options.ledger}'::regclass AND attnum > 0 "
-                "AND NOT attisdropped;", db).strip()
-            script = NCASES / "N22/write.sql"
-            truth["script_sha256"] = sha(script)
-            sql = script.read_text().replace(':"ledger"', f'"{options.ledger.split(".")[1]}"').replace(
-                ":columns", columns)
-        else:
-            sql = f"DELETE FROM {options.ledger};"
+        truth.update(drive_ledger_writes(db, options.ledger))
+    elif name == "N22":
+        if not options.ledger:
+            raise check.UsageError(f"{name} needs --ledger")
+        columns = check.psql(
+            "SELECT string_agg(format('%I %s', attname, format_type(atttypid, atttypmod)), ', ' ORDER BY attnum) "
+            f"FROM pg_attribute WHERE attrelid = '{options.ledger}'::regclass AND attnum > 0 "
+            "AND NOT attisdropped;", db).strip()
+        script = NCASES / "N22/write.sql"
+        truth["script_sha256"] = sha(script)
+        sql = script.read_text().replace(':"ledger"', f'"{options.ledger.split(".")[1]}"').replace(
+            ":columns", columns)
         old = rows(db, "public.orders")["8"]
-        truth.update(error=attempt_sql(db, sql, "n22-setup-done" if name == "N22" else None),
-                     row_changed=rows(db, "public.orders")["8"] != old)
+        truth.update(error=attempt_sql(db, sql, "n22-setup-done"), row_changed=rows(db, "public.orders")["8"] != old)
     elif name == "P-function":
         if not options.function:
             raise check.UsageError("P-function needs --function")
@@ -601,8 +618,15 @@ class Run:
             for name in ("P-ledger", "P-function"):
                 truth = self.truth(mode, name)
                 # 42501 is insufficient_privilege. Another error does not show a protection.
-                outcomes.append("pending" if truth is None else "match" if truth["error"] == "42501" else
-                                "mismatch" if truth["error"] is None else "pending")
+                if truth is None:
+                    found = []
+                elif name == "P-ledger":
+                    errors = truth.get("errors") or {}
+                    found = [errors.get(statement, "absent") for statement in LEDGER_WRITES]
+                else:
+                    found = [truth["error"]]
+                outcomes.append("mismatch" if None in found else
+                                "match" if found and set(found) == {"42501"} else "pending")
             truth = self.truth(mode, "P-replica")
             if truth and truth["error"] == "42501" and not truth["row_changed"]:
                 outcomes.append("match")
