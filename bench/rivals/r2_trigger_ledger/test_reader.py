@@ -9,7 +9,7 @@ import sys
 import unittest
 from unittest import mock
 
-from reader import (Incomplete, Session, append_facts, batch_sql, encoded_key, key_facts, main, publish,
+from reader import (METADATA, Incomplete, Session, append_facts, batch_sql, encoded_key, key_facts, main, publish,
                     state, summary_facts)
 
 
@@ -72,6 +72,11 @@ class RivalRead(unittest.TestCase):
         self.assertEqual([f["first"] != f["last"] for f in facts], [True, False, False])
         self.assertIsNone(facts[2]["first"])
         self.assertEqual(facts[1]["last"], ["2", None])
+
+    def test_metadata_asks_for_oids_as_numbers(self):
+        # PostgreSQL writes an oid in JSON as text, and encoded_key packs a number.
+        self.assertIn("'oid', c.oid::int8,", METADATA)
+        self.assertIn("'type_oid', a.atttypid::int8,", METADATA)
 
     def test_absence_and_null_are_distinct_and_key_bytes_are_typed(self):
         fact = state(relation(), ["7"], None, ["7", None])

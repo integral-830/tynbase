@@ -46,11 +46,11 @@ HOST = """SELECT jsonb_build_object(
     'mode', (SELECT mode FROM tyn_capture.installation),
     'gaps', (SELECT count(*) FROM tyn_capture.gaps) + (SELECT count(*) FROM tyn_capture.coverage_gaps));"""
 METADATA = """SELECT jsonb_build_object(
-    'oid', c.oid, 'schema', n.nspname, 'name', c.relname,
+    'oid', c.oid::int8, 'schema', n.nspname, 'name', c.relname,
     'ledger_schema', ln.nspname, 'ledger_name', lc.relname,
     'usable_key', r.usable_key, 'key_attnums', r.key_attnums,
     'columns', coalesce((SELECT jsonb_agg(jsonb_build_object(
-        'attnum', a.attnum, 'name', a.attname, 'type_oid', a.atttypid,
+        'attnum', a.attnum, 'name', a.attname, 'type_oid', a.atttypid::int8,
         'type_sql', format_type(a.atttypid, a.atttypmod),
         'collation', CASE WHEN col.oid IS NULL THEN NULL
             ELSE format('%I.%I', cn.nspname, col.collname) END)
