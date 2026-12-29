@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import s006_cases as cases
+import s006_fixture
 from accept_s006 import sha
 from s006_host import Pending
 
@@ -182,6 +183,28 @@ class CaseRunner(unittest.TestCase):
             self.assertEqual((saved["method"], saved["scenario"]), ("summary", scenario))
             self.assertEqual((saved["verdict"], saved["touched"]),
                              ("UNKNOWN", None) if report else (None, ["8"]))
+
+    def test_the_named_cases_are_sealed_and_graded_and_n22_gets_the_ledger(self):
+        host = FakeHost(self.folder)
+        host.call = lambda _host, operation, request, program=None: (
+            "tyn_capture.r_1" if operation == "_attacked" else {})
+        for scenario in cases.NAMED:
+            with host.patched(), patch.object(cases.subprocess, "Popen", wraps=subprocess.Popen) as started:
+                rows = cases.run_all(host.context, ["log", "key"], [scenario], fake_drive(scenario))
+            words = [str(word) for word in started.call_args.args[0]]
+            extra = ["--ledger", "tyn_capture.r_1"] if scenario == "N22" else []
+            self.assertEqual(words[words.index("--host-facts") + 2:], extra)
+            self.assertEqual(rows[f"key/{scenario}"]["status"], "graded")
+            self.assertTrue((self.folder / f"root/key/{scenario}/report.json").is_file())
+        self.assertEqual(("log/N22" in rows, "log/N23" in rows), (False, True))
+
+    def test_the_seed_loader_creates_the_case_tables(self):
+        with patch.object(s006_fixture.platform, "system", lambda: "Linux"), \
+                patch.object(s006_fixture.subprocess, "run") as ran:
+            s006_fixture.main()
+        loaded = [call.args[0][-1] for call in ran.call_args_list[2:]]
+        self.assertEqual([path.parent.name for path in loaded], ["N21", "N23"])
+        self.assertTrue(all(path.is_file() for path in loaded))
 
     def test_the_witness_is_another_clone_without_a_verdict(self):
         host = FakeHost(self.folder)
