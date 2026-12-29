@@ -288,13 +288,13 @@ def run_capture_off(binary, options, directory, out, entry):
 
 
 def run_after_undo(options, directory, out, head, previous, entry):
-    """K01, K02 and K15 by `cell run` of the previous build, built from a worktree of it, on the capture-off seed."""
+    """K01, K02 and K15 by `cell run` of the previous build, built from a worktree of it, on the log seed: it may not know others."""
     def action():
         if previous is None:
             raise Missing("--previous-sha did not name the earlier build")
         if previous == head:
             raise ValueError("the previous build is this revision")
-        seed_manifest(OFF_SEED, "off")
+        seed_manifest(options.seed, "log")
         rows = judge_sql(directory, "rows")
         inputs = out / "after-undo"
         inputs.mkdir(mode=0o700, parents=True)
@@ -320,7 +320,7 @@ def run_after_undo(options, directory, out, head, previous, entry):
         for label in ("k01", "k02", "k15"):
             record = entry["trials"][label] = {}
             code, output, errors = run_command(
-                [target / "release/tynbase", "cell", "run", "--seed", OFF_SEED, "--script",
+                [target / "release/tynbase", "cell", "run", "--seed", options.seed, "--script",
                  ROOT / f"fixtures/kcases/{label}.sql", "--verify", rows], cell_env(options))
             folder = recovery_receipt(record, output, errors)
             if folder is None or record["recovery"]["status"] != "confirmed_clean":

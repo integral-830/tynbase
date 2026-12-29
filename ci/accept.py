@@ -619,6 +619,9 @@ def previous_build(folder, pg_bin, root=ROOT, previous=PREVIOUS, due=("K01", "K0
             "status": "match" if found == {"match"} else "mismatch" if "mismatch" in found else "unfinished"}
 
 
+FIRST_COMMIT = {"S004": "1d7d023bcbbaf84495c0cc91be24115928e320ec"}
+
+
 def earlier_build_refusal(revision, step, root=ROOT):
     """Why `revision` cannot be the build from before `step`, or None when it can."""
     def git(*command):
@@ -629,7 +632,10 @@ def earlier_build_refusal(revision, step, root=ROOT):
         return "this checkout has no full history, so no earlier build can be rerun: leave the option out"
     if git("merge-base", "--is-ancestor", revision, "HEAD").returncode:
         return f"{revision} is not an ancestor of HEAD"
-    if git("cat-file", "-e", f"{revision}:tests/cases/{step}/expected.json").returncode == 0:
+    # S004 wrote its expected results before S003 was built, so there its first product commit decides.
+    begun = (git("merge-base", "--is-ancestor", FIRST_COMMIT[step], revision) if step in FIRST_COMMIT
+             else git("cat-file", "-e", f"{revision}:tests/cases/{step}/expected.json"))
+    if begun.returncode == 0:
         return f"{revision} already holds {step}: name a commit from before the step"
     return None
 

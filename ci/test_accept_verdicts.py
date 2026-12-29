@@ -162,6 +162,9 @@ time.sleep(60)
             with patch.object(accept.subprocess, "run", fake):
                 found = accept.earlier_build_refusal("a" * 40, "S005")
             self.assertTrue(found is None if expected is None else expected in found, found)
+        # S004 had its expected results before S003 was built: only its first product commit counts.
+        with patch.object(accept.subprocess, "run", git(holds=1)):
+            self.assertIn("already holds", accept.earlier_build_refusal("a" * 40, "S004"))
 
     def test_s004_and_s005_leave_timing_conditions_out_of_correctness(self):
         for step in ("S004", "S005"):

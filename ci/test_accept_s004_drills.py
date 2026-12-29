@@ -116,7 +116,7 @@ class Drills(unittest.TestCase):
             for path in (directory / "previous-tree", out, folder):
                 path.mkdir(parents=True)
             (directory / "previous-tree/versions.toml").write_text('[rust]\nversion = "1"\n')
-            options = type("Options", (), {"pg_bin": "bin", "database": "d"})
+            options = type("Options", (), {"pg_bin": "bin", "database": "d", "seed": "s003"})
             with patch.multiple("accept_s004_drills", checked=checked, run_command=run_command,
                                 recovery_receipt=recovery, seed_manifest=lambda *_: {},
                                 judge_sql=lambda *_: directory, stock_case=lambda *_: "mismatch",
