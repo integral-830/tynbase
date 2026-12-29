@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import uuid
 from contextlib import ExitStack
@@ -225,6 +226,108 @@ class CaseRunner(unittest.TestCase):
         self.assertEqual([rows[f"off/{name}"]["status"] for name in names], ["driven", "driven"])
         self.assertFalse((self.folder / "root/off/N21-cascade/report.json").exists())
         self.assertFalse((self.folder / "root/log/N21-cascade").exists())  # the recorded row was left alone
+
+    def side_by_side(self, host, scenarios, run_case, jobs=3):
+        with host.patched(), patch.object(cases, "run_case", run_case):
+            return cases.run_all(host.context, ["log"], scenarios, [], jobs=jobs)
+
+    def test_clones_are_opened_and_destroyed_one_at_a_time_while_drives_run_beside_each_other(self):
+        host, busy, most, driving = FakeHost(self.folder), [], [], threading.Barrier(2, timeout=30)
+
+        def exclusive(step):
+            def held(*args, **kwargs):
+                busy.append(step)
+                most.append(len(busy))
+                threading.Event().wait(0.02)
+                busy.pop()
+                return step(*args, **kwargs)
+            return held
+
+        start = host.start
+
+        def opened(*args):
+            cell, dataset = start(*args)
+            cell.clean = exclusive(lambda: None)
+            return cell, dataset
+
+        def drive(_command, context, *_):
+            if Path(context["run_dir"]).name != "alone":
+                driving.wait()  # breaks, and fails both, unless two drives are inside at once
+            raise Pending("no truth")
+
+        host.start = exclusive(opened)
+        with host.patched(), patch.object(cases, "drive", drive), patch.object(cases, "provision_trial"), \
+                patch.object(cases, "reclaim", exclusive(lambda _: None)):
+            rows = cases.run_all(host.context, ["log"], ["K01", "K02"], [], jobs=2)
+        self.assertEqual({row["reason"] for row in rows.values()}, {"no truth"})
+        self.assertGreaterEqual(len(most), 6)
+        self.assertEqual(max(most), 1)
+
+    def test_a_case_that_did_not_pass_beside_others_is_run_again_alone_and_both_are_kept(self):
+        host, ran, together = FakeHost(self.folder), [], threading.Barrier(2, timeout=30)
+
+        def run_case(context, method, scenario, _command, leg=None):
+            alone = Path(context["run_dir"]).name == "alone"
+            ran.append((scenario, alone, Path(context["root"]).name))
+            if not alone and scenario in ("K01", "K02"):
+                together.wait()
+            return {"verdict": "FAIL" if scenario == "K02" and not alone else "PASS", "reason": None, "note": None}
+
+        rows = self.side_by_side(host, ["K01", "K02", "G10"], run_case, jobs=2)
+        self.assertEqual((rows["log/K02"]["verdict"], rows["log/K02"]["alone"]["verdict"]), ("FAIL", "PASS"))
+        self.assertIn("counts as open", rows["log/K02"]["rerun"])
+        self.assertEqual(rows["log/K01"]["beside"], ["log/K02"])
+        self.assertNotIn("alone", rows["log/K01"])
+        self.assertEqual([entry for entry in ran if entry[1]], [("K02", True, "root-alone")])
+        self.assertEqual([entry[0] for entry in ran[-2:]], ["G10", "G10"])  # off and log, after everything else
+        self.assertEqual(rows["log/G10"]["beside"], [])
+        self.assertEqual(json.loads((self.folder / "run/kcases.json").read_text()), rows)
+
+    def test_a_leftover_lets_the_running_case_end_and_starts_no_further_one(self):
+        host, ran, together, left = FakeHost(self.folder), [], threading.Barrier(2, timeout=30), threading.Event()
+
+        def run_case(_context, _method, scenario, _command, leg=None):
+            ran.append(scenario)
+            together.wait()
+            if scenario == "K01":
+                left.set()
+                raise cases.Leftover("a clone remains")
+            left.wait(30)
+            threading.Event().wait(0.2)
+            return {"verdict": "PASS", "reason": None, "note": None}
+
+        with self.assertRaises(cases.Leftover):
+            self.side_by_side(host, ["K01", "K02", "K03"], run_case, jobs=2)
+        rows = json.loads((self.folder / "run/kcases.json").read_text())
+        self.assertEqual(sorted(ran), ["K01", "K02"])
+        self.assertEqual((rows["log/K01"]["status"], rows["log/K02"]["verdict"]), ("pending", "PASS"))
+        self.assertNotIn("log/K03", rows)
+
+    def test_an_interrupted_case_is_reclaimed_before_any_case_runs_beside(self):
+        host = FakeHost(self.folder)
+        (self.folder / "run/log/K02").mkdir(parents=True)
+
+        def run_case(*_):
+            host.calls.append(("case",))
+            return {"verdict": "PASS", "reason": None, "note": None}
+
+        rows = self.side_by_side(host, ["K01", "K02", "K03"], run_case)
+        self.assertEqual(host.names(), ["cleanup", "case", "case"])
+        self.assertIn("interrupted", rows["log/K02"]["reason"])
+
+    def test_no_second_case_starts_below_the_memory_floor(self):
+        host, at_once, now = FakeHost(self.folder), [], []
+
+        def run_case(*_):
+            now.append(1)
+            at_once.append(len(now))
+            threading.Event().wait(0.02)
+            now.pop()
+            return {"verdict": "PASS", "reason": None, "note": None}
+
+        with host.patched(), patch.object(cases, "run_case", run_case), patch.object(cases, "free_mib", lambda: 10):
+            rows = cases.run_all(host.context, ["log"], ["K01", "K02", "K03"], [], jobs=3, memory_floor=11)
+        self.assertEqual((len(rows), max(at_once)), (3, 1))
 
     def test_r4_is_recorded_for_five_cases_on_a_copy_of_a_capture_off_clone(self):
         host, ran = FakeHost(self.folder), []

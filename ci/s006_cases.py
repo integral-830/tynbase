@@ -33,10 +33,19 @@ clone, which the dead session cannot do. kill-K01 runs only when it is named.
 "run --r4" records the plain write rule instead, for K01 to K05: each on a capture-off clone, in a copy of its
 database named tyn_r4_*, with bench/rivals/r4_prevention. It needs no drive and gives no product verdict.
 
+"run --jobs N" runs up to N cases side by side; kill-K01 and G10 still run alone. The product locks
+tyn/workers without waiting (crates/tyn-cell/src/zfs.rs: clone and server start take it shared, destroy takes
+it exclusive), so the runner opens, cleans, reaps and reclaims clones one at a time. Seal and drive run beside
+each other. Each row then also records start, end, clone and the cases beside it. A case that did not end in
+PASS while others ran is run once more alone, under alone/ in the run folder and ROOT-alone: the row keeps
+both results, and the first one stays the judged one. A session that fails its own seal destroys its clone
+outside the runner's lock, so it can collide with a sibling that is opening.
+
 Exit codes: 0 every requested case is recorded, 3 evidence is pending, 4 unfinished or not cleaned.
 """
 
 import argparse
+import datetime
 import json
 import os
 import platform
@@ -46,9 +55,11 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
-from contextlib import ExitStack
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -87,6 +98,27 @@ ERRORS = (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.Sub
 
 class Leftover(Exception):
     pass
+
+
+ALONE_ONLY = ("kill-K01", "G10")
+WORKERS = threading.Lock()  # whatever takes the product's non-blocking lock on tyn/workers
+STOP = threading.Event()  # the run was interrupted: side-by-side cases start no drive
+DRIVES = set()  # the drive processes running now
+
+
+@contextmanager
+def cells_of_one_case():
+    """An ExitStack whose cells are closed, and so destroyed, under WORKERS."""
+    stack = ExitStack()
+    try:
+        yield stack
+    except BaseException:
+        with WORKERS:
+            if not stack.__exit__(*sys.exc_info()):
+                raise
+    else:
+        with WORKERS:
+            stack.__exit__(None, None, None)
 
 
 def case_input(scenario):
@@ -144,7 +176,10 @@ def drive(command, context, method, scenario, cell, pg_bin, output, extra=(), du
             words, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             env={**os.environ, "PATH": f"{pg_bin}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
                  "PGHOST": str(cell.socket), "PGPORT": str(cell.port), "PGUSER": "tyn_control"})
+        DRIVES.add(process)
         try:
+            if STOP.is_set():
+                raise Pending("the run was interrupted")
             until = time.monotonic() + DRIVE_LIMIT_S
             while during and process.poll() is None and time.monotonic() < until:
                 during()
@@ -153,6 +188,8 @@ def drive(command, context, method, scenario, cell, pg_bin, output, extra=(), du
         except BaseException:
             stop_drive(process)
             raise
+        finally:
+            DRIVES.discard(process)
     if code:
         raise Pending("the independent drive did not finish")
     path = root / method / scenario / "truth.json"
@@ -216,23 +253,25 @@ def request_for(context, method, scenario, leg):
     return {**context, "attempt": leg, "artifact_dir": str(Path(context["run_dir"]) / method / scenario)}
 
 
-def run_case(context, method, scenario, command):
+def run_case(context, method, scenario, command, leg=None):
     """One case on its own cell, from clone to confirmed teardown. Returns the report, if the case has one."""
-    leg = uuid.uuid4().hex
+    leg = leg or uuid.uuid4().hex
     request = request_for(context, method, scenario, leg)
     host, pg_bin = remote(request)
     fault = case_input(scenario)[1]
     root, output = Path(context["root"]), Path(request["artifact_dir"])
     output.mkdir(mode=0o700, parents=True)
     try:
-        with ExitStack() as stack:
-            cell, _ = start_cell(stack, request, host, pg_bin, method, attempt_after(leg, 0), output, "cell")
+        with cells_of_one_case() as stack:
+            with WORKERS:
+                cell, _ = start_cell(stack, request, host, pg_bin, method, attempt_after(leg, 0), output, "cell")
             # The drive chooses the case attempt. grade binds it from truth.json.
             provision_trial(root, method, scenario, None, output / "cell.json")
             cells, extra = [cell], {}
             if method == "key":
-                scratch, _ = start_cell(stack, request, host, pg_bin, method, attempt_after(leg, "seed-0"), output,
-                                        "scratch")
+                with WORKERS:
+                    scratch, _ = start_cell(stack, request, host, pg_bin, method, attempt_after(leg, "seed-0"), output,
+                                            "scratch")
                 cells.append(scratch)
                 ledger(scratch, pg_bin, method, "fence")
                 extra = {"scratch": scratch.identity, "scratch_port": scratch.port}
@@ -255,8 +294,9 @@ def run_case(context, method, scenario, command):
                 truth = drive(command, context, method, scenario, cell, pg_bin, output, words, during)
             finally:
                 if killed and (output / "seal-held.json").exists():
-                    host_call(host, "_reap", {"attempt": cell.identity, "port": cell.port, "pg_bin": str(pg_bin)},
-                              program="ci/s006_cases.py")
+                    with WORKERS:
+                        host_call(host, "_reap", {"attempt": cell.identity, "port": cell.port, "pg_bin": str(pg_bin)},
+                                  program="ci/s006_cases.py")
             if scenario not in ("kill-K01", *REFUSED) and method != "off":
                 if method == "log":
                     cell.command_response("seal client_timeout" if fault else "seal", "sealed")
@@ -269,9 +309,11 @@ def run_case(context, method, scenario, command):
                 copy_report(cell, output)
             for running in reversed(cells):
                 if not killed:
-                    running.clean()
+                    with WORKERS:
+                        running.clean()
     finally:
-        reclaim(request)
+        with WORKERS:
+            reclaim(request)
     if scenario not in (*K_CASES, *NAMED, *PROTECTIONS) or scenario in REFUSED or method == "off":
         return None
     return data(grade_case(root, method, scenario, output / "report.json", truth))
@@ -352,37 +394,153 @@ def planned(methods, scenarios):
             if (scenario in OFF if method == "off" else scenario not in TRIGGER_ONLY or method in RIVALS)]
 
 
-def run_all(context, methods, scenarios, command):
+def run_one(context, method, scenario, command, row, leg=None):
+    """One case, with how it ended written into `row`. Only a leftover or an interrupt is raised."""
+    try:
+        if (Path(context["run_dir"]) / method / scenario).exists():
+            with WORKERS:
+                reclaim_run(context)
+            raise Pending("an earlier run of this case was interrupted")
+        report = run_case(context, method, scenario, command, leg)
+        if report is None:
+            row["status"] = "witnessed" if scenario in WITNESSES else "driven"
+        else:
+            row.update(status="graded", **{name: report[name] for name in ("verdict", "reason", "note")})
+    except (Leftover, Pending) as error:
+        row["reason"] = str(error)
+        if isinstance(error, Leftover):
+            raise
+    except ERRORS as error:
+        row["reason"] = f"the case did not finish ({type(error).__name__})"
+    except BaseException as error:
+        row["reason"] = f"interrupted ({type(error).__name__})"
+        raise
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+def free_mib():
+    """Memory this host can still give out."""
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemAvailable:"):
+            return int(line.split()[1]) // 1024
+    raise OSError("no MemAvailable in /proc/meminfo")
+
+
+def timed(context, method, scenario, command, row, leg):
+    try:
+        run_one(context, method, scenario, command, row, leg)
+    finally:
+        row["end"] = now()
+
+
+def side_by_side(context, todo, command, record, jobs, memory_floor):
+    """Run `todo` at most `jobs` at once. After a leftover or an interrupt no further case starts."""
+    STOP.clear()
+    running, left = {}, None
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        try:
+            while running or todo and not left:
+                # shortcut: a case takes most of its memory well after it starts, so the floor cannot see the
+                # ones just started; size --jobs for the host.
+                while todo and not left and len(running) < jobs and (
+                        not running or not memory_floor or free_mib() >= memory_floor):
+                    method, scenario = todo.pop(0)
+                    key, leg = f"{method}/{scenario}", uuid.uuid4().hex
+                    row = {"status": "pending", "start": now(), "clone": attempt_after(leg, 0), "beside": []}
+                    for other, held in running.values():
+                        held["beside"].append(key)
+                        row["beside"].append(other)
+                    running[pool.submit(timed, context, method, scenario, command, row, leg)] = (key, row)
+                for future in wait(running, timeout=5, return_when=FIRST_COMPLETED).done:
+                    key, row = running.pop(future)
+                    try:
+                        future.result()
+                    except Leftover as error:
+                        left = left or error
+                    finally:
+                        record(key, row)
+        except BaseException:
+            STOP.set()
+            for process in list(DRIVES):
+                process.terminate()
+            for future, (key, row) in running.items():
+                future.exception()  # waits for the case to clean up
+                record(key, row)
+            raise
+    if left:
+        raise left
+
+
+def alone_context(context):
+    """The second run of a case needs its own folders: a receipt root holds one trial per case."""
+    folder, root = Path(context["run_dir"]) / "alone", Path(context["root"])
+    root = root.with_name(f"{root.name}-alone")
+    for made in (folder, root):
+        made.mkdir(mode=0o700, exist_ok=True)
+    facts = Path(context["run_dir"]) / "host-facts.txt"
+    if facts.exists():
+        (folder / facts.name).write_bytes(facts.read_bytes())
+    return {**context, "run_dir": str(folder), "root": str(root)}
+
+
+def run_all(context, methods, scenarios, command, jobs=1, memory_floor=0):
     summary = Path(context["run_dir"]) / "kcases.json"
     rows = data(summary) if summary.exists() else {}
-    for method, scenario in planned(methods, scenarios):
-        key = f"{method}/{scenario}"
-        if key in rows:
-            continue
+    keys = {f"{method}/{scenario}": (method, scenario) for method, scenario in planned(methods, scenarios)}
+    todo = [case for key, case in keys.items() if key not in rows]
+
+    def record(key, row):
+        if row.get("beside") and row.get("verdict") != "PASS" and row["status"] in ("pending", "graded"):
+            row["alone"] = {"status": "due"}
+        rows[key] = row
+        publish(summary, rows, extend=True)
+        print(f"{key}: {row.get('verdict') or row['status']}", flush=True)
+
+    def in_turn(method, scenario):
         row = {"status": "pending"}
+        if jobs > 1:
+            row.update(start=now(), beside=[])
         try:
-            if (Path(context["run_dir"]) / method / scenario).exists():
-                reclaim_run(context)
-                raise Pending("an earlier run of this case was interrupted")
-            report = run_case(context, method, scenario, command)
-            if report is None:
-                row["status"] = "witnessed" if scenario in WITNESSES else "driven"
-            else:
-                row.update(status="graded", **{name: report[name] for name in ("verdict", "reason", "note")})
-        except (Leftover, Pending) as error:
-            row["reason"] = str(error)
-            if isinstance(error, Leftover):
-                raise
-        except ERRORS as error:
-            row["reason"] = f"the case did not finish ({type(error).__name__})"
-        except BaseException as error:
-            row["reason"] = f"interrupted ({type(error).__name__})"
-            raise
+            run_one(context, method, scenario, command, row)
         finally:
-            rows[key] = row
-            publish(summary, rows, extend=True)
-            print(f"{key}: {row.get('verdict') or row['status']}", flush=True)
+            if jobs > 1:
+                row["end"] = now()
+            record(f"{method}/{scenario}", row)
+
+    if jobs > 1:
+        # An interrupted case is reclaimed by looking at everything the run reserved: before anything runs.
+        for case in [case for case in todo if (Path(context["run_dir"]) / case[0] / case[1]).exists()]:
+            todo.remove(case)
+            in_turn(*case)
+        side_by_side(context, [case for case in todo if case[1] not in ALONE_ONLY], command, record, jobs,
+                     memory_floor)
+        for key in keys:
+            if rows.get(key, {}).get("alone") == {"status": "due"}:
+                run_again(alone_context(context), *keys[key], command, key, rows, summary)
+        todo = [case for case in todo if case[1] in ALONE_ONLY]
+    for case in todo:
+        in_turn(*case)
     return rows
+
+
+def run_again(context, method, scenario, command, key, rows, summary):
+    """Run a case that did not pass beside others once more, alone. The first result stays as it was."""
+    leg = uuid.uuid4().hex
+    again = {"status": "pending", "start": now(), "clone": attempt_after(leg, 0), "folder": context["run_dir"],
+             "root": context["root"]}
+    try:
+        run_one(context, method, scenario, command, again, leg)
+    finally:
+        again["end"] = now()
+        first = (rows[key]["status"], rows[key].get("verdict"))
+        rows[key]["alone"] = again
+        rows[key]["rerun"] = ("the same alone" if (again["status"], again.get("verdict")) == first
+                              else "differs alone; the first result stands and counts as open")
+        publish(summary, rows, extend=True)
+        print(f"{key} alone: {again.get('verdict') or again['status']}", flush=True)
 
 
 def hold_seal(host, request):
@@ -520,6 +678,9 @@ def main(args):
             command.add_argument("--protections", action="store_true", help="only the four P cases")
             command.add_argument("--named", action="store_true", help="only N17, N21, N22, N23 and G10")
             command.add_argument("--r4", action="store_true", help="only the plain write rule, K01 to K05")
+            command.add_argument("--jobs", type=int, default=1, help="cases side by side; kill-K01 and G10 stay alone")
+            command.add_argument("--memory-floor-mib", type=int, default=0,
+                                 help="with --jobs: start no further case while less memory than this is available")
             command.add_argument("--drive", type=shlex.split,
                                  help="independent command, called with METHOD CASE DIR and options added")
         else:
@@ -530,6 +691,8 @@ def main(args):
     options = parser.parse_args(args)
     if options.command == "run" and not (options.r4 or options.drive):
         parser.error("--drive is needed for every case except --r4")
+    if options.command == "run" and options.jobs < 1:
+        parser.error("--jobs is at least 1")
     if platform.system() != "Linux":
         print("S006 cases need a supplied Linux host", file=sys.stderr)
         return 2
@@ -551,7 +714,8 @@ def main(args):
                 wanted = ((*PROTECTIONS,) if options.protections else ()) + (NAMED if options.named else ())
                 wanted = wanted or options.case or (*SCENARIOS, *PROTECTIONS, *NAMED)
                 rows = run_r4(context) if options.r4 else run_all(context, options.method or MODES[1:], wanted,
-                                                                  options.drive)
+                                                                  options.drive, options.jobs,
+                                                                  options.memory_floor_mib)
                 return 3 if any(row["status"] == "pending" for row in rows.values()) else 0
         return 0
     except (Pending, Leftover) as error:
