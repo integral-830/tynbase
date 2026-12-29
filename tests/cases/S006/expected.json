@@ -28,6 +28,10 @@
     "private_ledger_writes": {"statements": ["insert", "update", "delete", "truncate"], "each_refused_with": "42501", "any_that_succeeds": "mismatch", "any_other_error": "pending"},
     "capture_function": "The application role cannot invoke the protected capture function directly or through an application-owned trigger."
   },
+  "rival_records": {
+    "r4": {"field": "prevention_verdict", "accepted": ["allowed", "blocked"]},
+    "r6": {"field": "verdict", "accepted": ["PASS", "FAIL", "UNKNOWN"]}
+  },
   "eligible_methods": ["log", "R2"],
   "timed_only_methods": ["R2a", "R2s"],
   "synthetic_effect_cases": [

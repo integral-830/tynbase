@@ -59,8 +59,9 @@ that finds it must not pause again. A recovery run still alive after 600 s is ki
 
 Scenarios: K01..K14, K19, N17, N21-cascade, N21-double_set_null, N22, N23,
 G09-large_key, G09-role_parity, G10, P-replica, P-uncovered, P-ledger, P-function,
-kill-K01. Rivals r4 and r6 are record only: DIR/r4/K01/report.json holds verdict,
-setup_seconds, sha and host_facts_sha256.
+kill-K01. Rivals r4 and r6 are record only: DIR/r4/K01/report.json holds
+prevention_verdict ("allowed" or "blocked": a plain write rule has no verdict), setup_seconds,
+sha and host_facts_sha256. r6 holds verdict in place of prevention_verdict.
 """
 import argparse
 import contextlib
@@ -86,6 +87,8 @@ from accept_s006 import CHECKS, MODES, RIVALS, artifacts, sha  # noqa: E402
 FORMAT = "tyn-s006-truth/1"
 METHODS = MODES[1:]
 VERDICTS = ("PASS", "FAIL", "UNKNOWN")
+# A plain write rule (r4) has no product verdict: it says whether it let the write through.
+RECORDS = json.loads((ROOT / "tests/cases/S006/expected.json").read_text())["rival_records"]
 LEDGER_WRITES = ("insert", "update", "delete", "truncate")
 K_CASES = json.loads((ROOT / "tests/cases/S006/expected.json").read_text())["required_k_cases"]
 PRIOR = ("G04", "BM-01.c", "BM-02.a", "BM-04.a")
@@ -709,7 +712,7 @@ class Run:
         for case in cases:
             report = load(self.directory / rival / case / "report.json")
             if not (report and (report.get("sha"), report.get("host_facts_sha256")) == (self.head, self.host)
-                    and report.get("verdict") in VERDICTS
+                    and report.get(RECORDS[rival]["field"]) in RECORDS[rival]["accepted"]
                     and type(report.get("setup_seconds")) in (int, float) and report["setup_seconds"] >= 0):
                 return "pending"
         return "recorded"

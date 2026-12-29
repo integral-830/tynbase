@@ -148,6 +148,24 @@ class Receipts(unittest.TestCase):
         self.assertEqual(result["methods"]["log"]["negative_verdicts"], {"N21": "UNKNOWN", "N23": "PASS"})
         self.assertEqual((result["checks"]["N17"], result["checks"]["N23"]), ("match", "mismatch"))
 
+    def test_rivals_are_recorded_in_their_own_words(self):
+        def put(rival, cases, **report):
+            for case in cases:
+                out = self.root / rival / case
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "report.json").write_text(json.dumps(
+                    {"sha": HEAD, "host_facts_sha256": HOST, "setup_seconds": 1, **report}))
+            checks = self.grade()["checks"]
+            return checks[rival.upper()]
+
+        r4, r6 = ["K01", "K02", "K03", "K04", "K05"], ["K01", "K02"]
+        for word in ("allowed", "blocked"):
+            self.assertEqual(put("r4", r4, verdict=None, prevention_verdict=word), "recorded")
+        for wrong in ({"prevention_verdict": "incomplete"}, {"verdict": "PASS"}):
+            self.assertEqual(put("r4", r4, **wrong), "pending")
+        self.assertEqual(put("r6", r6, verdict="FAIL"), "recorded")
+        self.assertEqual(put("r6", r6, verdict=None, prevention_verdict="allowed"), "pending")
+
     def test_protection_and_kill(self):
         for mode in receipts.RIVALS:
             self.write(mode, "P-ledger", {"error": "42501", "errors": dict.fromkeys(receipts.LEDGER_WRITES, "42501")})
