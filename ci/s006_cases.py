@@ -17,7 +17,8 @@ kill is the method command of the kill case: kill <method> --run-dir DIR {out} {
 The four protection cases run for the three trigger methods; "run --protections" runs only them. P-ledger and
 P-function also give the drive the ledger table or trigger function of public.orders, and are not sealed.
 P-replica and P-uncovered are sealed and graded from the product report.
-The named cases N17, N21, N22 and N23 run the same way ("run --named"); N22 attacks the ledger, so not for log.
+The named cases N17, N21, N22 and N23 run the same way ("run --named"). N17 switches triggers off and N22
+attacks the ledger, so neither runs for log.
 G10 is a named case too and also gets a capture-off cell, which has a truth.json and no report.
 N21, N23 and G10 need their tables in the seed: see ci/s006_fixture.py.
 
@@ -74,7 +75,7 @@ ATTACKED = {
 REFUSED = ("P-ledger", "P-function")  # the database must refuse these, so there is nothing to seal
 PROTECTIONS = (*REFUSED, "P-replica", "P-uncovered")
 NAMED = ("N17", *sorted(NCASES), "G10")
-TRIGGER_ONLY = (*PROTECTIONS, "N22")  # the log method has no ledger to attack
+TRIGGER_ONLY = (*PROTECTIONS, "N17", "N22")  # the log method has no capture triggers and no ledger
 R4_CASES = tuple(f"K{number:02}" for number in range(1, 6))
 DRIVE_LIMIT_S = 1800
 DRIVE_STOP_S = 60  # how long the drive may take to kill what it started

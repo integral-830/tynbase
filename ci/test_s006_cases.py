@@ -197,7 +197,7 @@ class CaseRunner(unittest.TestCase):
             self.assertEqual(words[words.index("--host-facts") + 2:], extra)
             self.assertEqual(rows[f"key/{scenario}"]["status"], "graded")
             self.assertTrue((self.folder / f"root/key/{scenario}/report.json").is_file())
-        self.assertEqual(("log/N22" in rows, "log/N23" in rows), (False, True))
+        self.assertEqual(tuple(f"log/{name}" in rows for name in ("N17", "N22", "N23")), (False, False, True))
 
     def test_g10_also_runs_capture_off_which_is_not_sealed_or_graded(self):
         host = FakeHost(self.folder)
