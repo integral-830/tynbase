@@ -28,6 +28,7 @@
     "private_ledger_writes": {"statements": ["insert", "update", "delete", "truncate"], "each_refused_with": "42501", "any_that_succeeds": "mismatch", "any_other_error": "pending"},
     "capture_function": "The application role cannot invoke the protected capture function directly or through an application-owned trigger."
   },
+  "g10_log_report": "G10 has no product rule, so its report needs no verdict: verdict is null, PASS or FAIL. Attempt, method and scenario fit the run. UNKNOWN, or touched other than 7 and 8, or no events, stays pending. An event with a value that is not the final row is an aborted row event: mismatch. A match needs an event for both rows.",
   "rival_records": {
     "r4": {"field": "prevention_verdict", "accepted": ["allowed", "blocked"]},
     "r6": {"field": "verdict", "accepted": ["PASS", "FAIL", "UNKNOWN"]}

@@ -256,6 +256,21 @@ class Receipts(unittest.TestCase):
         (self.root / "append/G10/truth.json").unlink()
         self.assertEqual(self.grade()["checks"]["G10"], "pending")
 
+    def test_g10_report_needs_no_verdict(self):
+        # The report and truths of a real run.
+        seen = {"errors": ["40P01"], "final": {"8": 2, "7": 2}, "spill_bytes": 0}
+        report = {"verdict": None, "reason": None, "note": "unverified case or coverage",
+                  "touched": ["7", "8"], "events": [["8", 2], ["7", 2]]}
+        for mode in receipts.MODES:
+            self.write(mode, "G10", seen, report if mode == "log" else None)
+        self.assertEqual(self.grade()["checks"]["G10"], "match")
+        for changes, status in (({"verdict": "UNKNOWN"}, "pending"), ({"touched": None}, "pending"),
+                                ({"events": None}, "pending"), ({"attempt": "other"}, "pending"),
+                                ({"events": [["8", 2], ["7", 1]]}, "mismatch")):
+            self.edit("log/G10/report.json", **{**report, **changes})
+            self.assertEqual(self.grade()["checks"]["G10"], status, changes)
+            self.edit("log/G10/report.json", attempt=hashlib.sha256(b"logG10").hexdigest())
+
     def test_prior_gates_and_undo(self):
         previous, digest = "c" * 40, hashlib.sha256(b"ref").hexdigest()
 

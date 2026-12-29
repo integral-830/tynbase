@@ -612,12 +612,12 @@ class Run:
         if not all(truth and set(truth["errors"]) <= {"40P01"} and type(truth.get("spill_bytes")) is int
                    for truth in truths.values()):
             return "pending"
-        truth, report = self.pair("log", "G10")
+        report = self.report("log", "G10", log)  # not pair(): the runner gives G10 no verdict
         events = report and report.get("events")
-        if not events or report["verdict"] == "UNKNOWN" or report.get("touched") != ["7", "8"]:
+        if not events or report.get("verdict") not in (None, "PASS", "FAIL") or report.get("touched") != ["7", "8"]:
             return "pending"
         # The aborted writer set another value, so any such image is an aborted row event.
-        if any(value != truth["final"].get(key) for key, value in events):
+        if any(value != log["final"].get(key) for key, value in events):
             return "mismatch"
         return "match" if {key for key, _ in events} == {"7", "8"} else "pending"
 
