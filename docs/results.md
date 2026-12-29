@@ -2,7 +2,7 @@
 
 What was tested, on which machine, and what came out. Last update: 30 December 2026.
 
-**In short:** every correctness check of S002 to S006 that is due passes on PostgreSQL 18.7 and ZFS, in one run of one revision. The tool itself does not give PASS or FAIL yet. Two comparisons with other products were not run. All speed limits are still open, and the speed measurements are too noisy to prove one.
+**In short:** every correctness check of S002 to S006 that is due, and can be judged without a speed result, passes on PostgreSQL 18.7 and ZFS, in one run of one revision. The tool itself does not give PASS or FAIL yet. Two comparisons with other products were not run. All speed limits are still open, and the speed measurements are too noisy to prove one.
 
 ## Progress
 
@@ -14,7 +14,7 @@ What was tested, on which machine, and what came out. Last update: 30 December 2
 | S003 | One branch per trial | Passes | First figures, not a pass |
 | S004 | Capture from the log | Passes | Log size passes, rest not measured |
 | S005 | Reduce the log to net changes | Passes | Not measured |
-| S006 | Comparison with trigger ledgers | Passes, two comparisons not run | Not measured, so no method is chosen yet |
+| S006 | Comparison with trigger ledgers | Passes; recheck of earlier steps and undo not judged; two comparisons not run | Not measured, so no method is chosen yet |
 
 *Passes* means that no correctness check of the step that is due is wrong or open. *Accepted* means that the step was also reviewed as a whole. Only S000 has that.
 
@@ -31,6 +31,8 @@ What was tested, on which machine, and what came out. Last update: 30 December 2
 | Not measured: the S006 recheck of earlier steps, and its undo | 2 |
 | Not run | 2 |
 | Not due before S010 | 1 |
+
+The S006 recheck of earlier steps and its undo need timing results that do not exist yet. The undo run itself was made and its rollback matched, but it is not counted.
 
 | Step | What was checked |
 |---|---|
