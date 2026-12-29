@@ -135,6 +135,12 @@ class Correctness(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cannot be declared not run"):
             c.judge({}, SHA, table)
 
+    def test_the_drives_notes_are_carried_and_change_nothing(self):
+        def noted(found):
+            found["s006"]["notes"] = ["summary N21: differs"]
+        result = self.run_judge(noted)[0]
+        self.assertEqual((result["notes"], result["status"]), (["summary N21: differs"], "match"))
+
     def test_each_method_has_its_own_verdicts(self):
         def one_wrong(found):
             found["s006"]["methods"]["append"]["k_verdicts"]["K01"] = "FAIL"

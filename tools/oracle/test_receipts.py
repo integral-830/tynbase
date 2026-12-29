@@ -285,6 +285,26 @@ class Receipts(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "only G09 and R6"):
                 self.grade()
 
+    def test_a_differing_rival_is_named_and_changes_no_check(self):
+        name = "N21-double_set_null"
+        rows = {"n21.customers": {"9": {"id": 9}}}
+        wanted = {"verdict": "FAIL", "reason": "key_not_allowed", "touched": {"customers": ["9"]}}
+        self.write("key", name, {"error": None, "before": rows, "after": {}}, wanted)
+        self.write("append", name, {"error": None, "before": rows, "after": {}}, wanted)
+        before = self.grade()
+        self.assertEqual([note for note in before["notes"] if note.startswith(("append", "summary"))], [])
+        self.write("summary", name, {"error": "21000", "before": rows, "after": rows},
+                   {"verdict": "FAIL", "reason": "goal_not_met", "touched": {}})
+        self.write("summary", "K03", {"error": "23505"})
+        (self.root / "summary/K04").mkdir()
+        after = self.grade()
+        self.assertEqual((after["checks"], after["methods"]["key"]), (before["checks"], before["methods"]["key"]))
+        self.assertEqual([note for note in after["notes"] if note.startswith(("append", "summary"))], [
+            f'summary {name}: statement refused with 21000, FAIL goal_not_met touched {{}}; '
+            'key: FAIL key_not_allowed touched {"customers": ["9"]}',
+            "summary K03: SQL error 23505 that the plan does not have",
+            "summary K04: the drive did not finish, there is no truth.json"])
+
     def test_prior_gates_and_undo(self):
         previous, digest = "c" * 40, hashlib.sha256(b"ref").hexdigest()
 

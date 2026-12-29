@@ -180,8 +180,10 @@ def judge(folders, revision, table):
     states = [step["status"] for step in steps.values()]
     status = next((s for s in ("mismatch", "pending") if s in states), "match")
     not_run = [found["check"] for step in steps.values() for found in step["checks"] if found["status"] == "not run"]
+    # The drive's notes, as it wrote them. They change no check.
+    notes = (reports.get("s006", (None,))[0] or {}).get("notes") or []
     return {"tool": "tyn-oracle/1", "judge": "correctness", "sha": revision, "status": status, "not_run": not_run,
-            "steps": steps}
+            "steps": steps, "notes": notes}
 
 
 def main(argv):
@@ -198,6 +200,8 @@ def main(argv):
         for check in found["checks"]:
             note = check.get("receipt") or check.get("why") or ""
             print(f"  {check['status']:<12} {check['check']}" + (f"  [{note}]" if note else ""))
+    for note in result["notes"]:
+        print(f"S006 note: {note}")
     print(json.dumps({key: result[key] for key in ("tool", "judge", "sha", "status", "not_run")}))
     return EXIT[result["status"]]
 

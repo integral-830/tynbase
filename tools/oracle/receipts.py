@@ -826,6 +826,59 @@ def combined(outcomes):
     return "mismatch" if "mismatch" in outcomes else "match" if set(outcomes) == {"match"} else "pending"
 
 
+# SQLSTATEs the plan has; every other scenario has none.
+PLANNED_ERRORS = {"G10": {"40P01"}, "P-ledger": {"42501"}, "P-function": {"42501"}, "P-replica": {"42501"}}
+COMPARED = ("N17", "N21-cascade", "N21-double_set_null", "N22", "N23")  # append and summary against key
+
+
+def sqlstates(truth):
+    errors = truth.get("errors") or []
+    found = [truth.get("error"), *(errors.values() if isinstance(errors, dict) else errors)]
+    return {state for state in found if state}
+
+
+def remarks(directory):
+    """What no check decides but a reader must see. Lines for the notes only: no check reads them."""
+    notes, compared = [], set()
+    for name in COMPARED:
+        key = observed(directory / "key" / name)
+        for method in ("append", "summary"):
+            seen = observed(directory / method / name)
+            if seen is None or key is None or seen == key:
+                continue
+            (error, *grade_), (_, *wanted) = seen, key
+            said = lambda g, other: " ".join(str(part) for part in g[:2] if part) + (
+                f" touched {json.dumps(g[2])}" if g[2] != other[2] else "")
+            refused = f"statement refused with {error}, " if error else ""
+            key_refused = f"statement refused with {key[0]}, " if key[0] else ""
+            notes.append(f"{method} {name}: {refused}{said(grade_, wanted)}; key: {key_refused}{said(wanted, grade_)}")
+            compared.add((method, name))
+    for folder in sorted(path for mode in MODES for path in directory.glob(f"{mode}/*") if path.is_dir()):
+        method, name = folder.parent.name, folder.name
+        if not (folder / "truth.json").is_file():
+            notes.append(f"{method} {name}: the drive did not finish, there is no truth.json")
+        found = set()
+        for file in ("truth.json", "raw-execution.json"):
+            value = load(folder / file)
+            if isinstance(value, dict):
+                found |= sqlstates(value)
+        unplanned = sorted(map(str, found - PLANNED_ERRORS.get(name, set())))
+        if unplanned and (method, name) not in compared:
+            notes.append(f"{method} {name}: SQL error {', '.join(unplanned)} that the plan does not have")
+    return notes
+
+
+def observed(folder):
+    """(SQLSTATE, verdict, reason, touched) of one run, or None when it was not driven."""
+    truth = load(folder / "truth.json")
+    if not isinstance(truth, dict):
+        return None
+    report = load(folder / "report.json")
+    if not isinstance(report, dict) or report.get("attempt") != truth.get("attempt"):
+        report = {"verdict": "no report"}
+    return (truth.get("error"), report.get("verdict"), report.get("reason"), report.get("touched"))
+
+
 def grade(directory, head, host, references=None):
     run = Run(directory, head, host)
     run.read, artifacts = read_ahead(directory)
@@ -864,6 +917,7 @@ def grade(directory, head, host, references=None):
         if not any(path.is_file() for path in (directory / NOT_RUN_FOLDERS[name]).rglob("*")):
             checks[name] = "not run"
             run.notes.append(f"{name}: {declared['reason']} ({declared['date']})")
+    run.notes += remarks(directory)
     return {"format": "tyn-s006-oracle/1", "sha": head, "host_facts_sha256": host, "artifacts": artifacts,
             "checks": checks, "methods": methods, "notes": run.notes,
             "choice": (references or {}).get("choice")}
