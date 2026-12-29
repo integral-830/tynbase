@@ -120,6 +120,21 @@ class Correctness(unittest.TestCase):
             self.assertEqual(self.run_judge(condition)[1][key], wanted, status)
         self.assertEqual(c.judge({}, SHA, TABLE)["steps"]["S005"]["status"], "pending")
 
+    def test_not_run_is_named_and_holds_nothing_open(self):
+        def skipped(found):
+            found["s006"]["checks"].update(G09="not run", R6="not run")
+        result, states = self.run_judge(skipped)
+        self.assertEqual([states["S006", "G09"], states["S006", "R6"]], ["not run", "not run"])
+        self.assertEqual((result["status"], result["not_run"]), ("match", ["G09", "R6"]))
+        for value, wanted in (("mismatch", "mismatch"), ("pending", "pending"), ("match", "match")):
+            def judged(found):
+                found["s006"]["checks"]["G09"] = value
+            self.assertEqual(self.run_judge(judged)[1]["S006", "G09"], wanted)
+        table = json.loads(json.dumps(TABLE))
+        table["steps"]["S006"].append({"check": "N17", "not_run": "r", "closes": []})
+        with self.assertRaisesRegex(ValueError, "cannot be declared not run"):
+            c.judge({}, SHA, table)
+
     def test_each_method_has_its_own_verdicts(self):
         def one_wrong(found):
             found["s006"]["methods"]["append"]["k_verdicts"]["K01"] = "FAIL"

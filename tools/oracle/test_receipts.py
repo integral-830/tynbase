@@ -88,7 +88,8 @@ class Receipts(unittest.TestCase):
     def test_nothing_observed_is_never_a_pass(self):
         (self.root / "empty.txt").write_text("")
         result = self.grade()
-        self.assertEqual(set(result["checks"].values()), {"pending"})
+        self.assertEqual({name for name, value in result["checks"].items() if value == "not run"}, {"G09", "R6"})
+        self.assertEqual(set(result["checks"].values()), {"pending", "not run"})
         with self.assertRaisesRegex(Exception, "incomplete"):
             self.read_by_accept(result)
 
@@ -270,6 +271,19 @@ class Receipts(unittest.TestCase):
             self.edit("log/G10/report.json", **{**report, **changes})
             self.assertEqual(self.grade()["checks"]["G10"], status, changes)
             self.edit("log/G10/report.json", attempt=hashlib.sha256(b"logG10").hexdigest())
+
+    def test_not_run_only_while_there_is_no_evidence(self):
+        result = self.grade()
+        self.assertEqual((result["checks"]["G09"], result["checks"]["R6"]), ("not run", "not run"))
+        self.assertIn("R6: not run: the pinned Chronos DB 0.9.5 could not be verified (2026-12-30)", result["notes"])
+        # A wrong rowbranch verdict is evidence, and it still shows.
+        write_k(self.root, "rowbranch", "K10", verdict="PASS", reason=None)
+        self.write("r6", "K01", {}, {"verdict": "PASS"})
+        checks = self.grade()["checks"]
+        self.assertEqual((checks["G09"], checks["R6"]), ("mismatch", "pending"))
+        with mock.patch.dict(receipts.NOT_RUN, {"N17": {"reason": "r", "date": "d"}}):
+            with self.assertRaisesRegex(ValueError, "only G09 and R6"):
+                self.grade()
 
     def test_prior_gates_and_undo(self):
         previous, digest = "c" * 40, hashlib.sha256(b"ref").hexdigest()

@@ -8,7 +8,8 @@ DIR is the folder a run saved: bench/results/S002/<id> (run.json), tests/results
 (cases.json), for --s003-bench bench/results/S003/<id> (its host facts), and for --s006 the drive
 folder with oracle.json. tests/cases/correctness.json names which report may close each check.
 A folder that was not given, is of another revision, is not sealed or lacks a field leaves its
-checks pending. Exit 0 match, 1 mismatch, 2 usage, 4 pending.
+checks pending. "not due" and "not run" hold nothing open and are never a match. Exit 0 match, 1 mismatch,
+2 usage, 4 pending.
 """
 import argparse
 import hashlib
@@ -22,6 +23,7 @@ EXIT = {"match": 0, "mismatch": 1, "usage": 2, "pending": 4}
 REPORTS = {"s002": "run.json", "s003": "cases.json", "s003-bench": "host-facts.txt", "s004": "cases.json",
            "s005": "cases.json", "s005-postgres": "cases.json", "s006": "oracle.json"}
 # What tells the wanted report from another run of the same step.
+NOT_RUN = (("S006", "G09"), ("S006", "R6"))  # no other check can be declared not run
 KINDS = {"s002": lambda r: r["benchmark"] == "BM-12.b", "s003": lambda r: "branch_verdicts_pending" in r,
          "s004": lambda r: r["step"] == "S004" and "conditions" in r and r["host"] != "postgres",
          "s005": lambda r: r["step"] == "S005" and "conditions" in r and r["host"] != "postgres",
@@ -158,11 +160,18 @@ def judge(folders, revision, table):
             status = "mismatch" if "mismatch" in states else "match" if "match" in states else "pending"
             if "not_due" in row and status != "mismatch":
                 status = "not due"  # it holds nothing open and is never a match
+            if "not_run" in row:
+                if (step, row["check"]) not in NOT_RUN:
+                    raise ValueError(f"{step} {row['check']} cannot be declared not run")
+                # A report that judged evidence of it (match, pending, mismatch) is taken as it says.
+                report = reports.get("s006", (None,))[0] or {}
+                if report.get("checks", {}).get(row["check"]) in (None, "not run"):
+                    status = "not run"
             found = {"check": row["check"], "status": status}
             if status in ("match", "mismatch"):
                 found["receipt"] = by
-            elif status == "not due":
-                found["why"] = row["not_due"]
+            elif status in ("not due", "not run"):
+                found["why"] = row[status.replace(" ", "_")]
             elif why:
                 found["why"] = "; ".join(why)
             checks.append(found)
@@ -170,7 +179,9 @@ def judge(folders, revision, table):
         steps[step] = {"status": next((s for s in ("mismatch", "pending") if s in states), "match"), "checks": checks}
     states = [step["status"] for step in steps.values()]
     status = next((s for s in ("mismatch", "pending") if s in states), "match")
-    return {"tool": "tyn-oracle/1", "judge": "correctness", "sha": revision, "status": status, "steps": steps}
+    not_run = [found["check"] for step in steps.values() for found in step["checks"] if found["status"] == "not run"]
+    return {"tool": "tyn-oracle/1", "judge": "correctness", "sha": revision, "status": status, "not_run": not_run,
+            "steps": steps}
 
 
 def main(argv):
@@ -187,7 +198,7 @@ def main(argv):
         for check in found["checks"]:
             note = check.get("receipt") or check.get("why") or ""
             print(f"  {check['status']:<12} {check['check']}" + (f"  [{note}]" if note else ""))
-    print(json.dumps({"tool": result["tool"], "judge": result["judge"], "sha": result["sha"], "status": result["status"]}))
+    print(json.dumps({key: result[key] for key in ("tool", "judge", "sha", "status", "not_run")}))
     return EXIT[result["status"]]
 
 

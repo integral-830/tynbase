@@ -16,6 +16,13 @@ class Expected(unittest.TestCase):
     def setUp(self):
         self.suite = load(HERE / "expected.json")
 
+    def test_only_g09_and_r6_are_declared_not_run(self):
+        declared = json.loads((ROOT / "tests/cases/S006/expected.json").read_text())["not_run"]
+        rows = json.loads((ROOT / "tests/cases/correctness.json").read_text())["steps"]
+        self.assertEqual(sorted(declared), ["G09", "R6"])
+        self.assertEqual({row["check"]: row["not_run"] for step in rows.values() for row in step if "not_run" in row},
+                         {name: f"{entry['reason']} ({entry['date']})" for name, entry in declared.items()})
+
     def test_due_cases_have_stock_records_and_pending_cases_are_disjoint(self):
         due = self.suite["required_k_cases"]
         self.assertEqual(set(due), {f"K{i:02}" for i in (*range(1, 15), 19)})

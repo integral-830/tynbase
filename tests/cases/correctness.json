@@ -118,7 +118,7 @@
       {"check": "K verdicts of the key method", "closes": [["s006", "k_verdicts", "key"]]},
       {"check": "K verdicts of the append method", "closes": [["s006", "k_verdicts", "append"]]},
       {"check": "K verdicts of the summary method", "closes": [["s006", "k_verdicts", "summary"]]},
-      {"check": "G09", "closes": [["s006", "value", "checks.G09"]]},
+      {"check": "G09", "not_run": "not run: the source of pg_rowbranch 0.1.2 is not verified (2026-12-30)", "closes": [["s006", "value", "checks.G09"]]},
       {"check": "G10", "closes": [["s006", "value", "checks.G10"]]},
       {"check": "N17", "closes": [["s006", "value", "checks.N17"]]},
       {"check": "N21", "closes": [["s006", "value", "checks.N21"]]},
@@ -127,7 +127,7 @@
       {"check": "ledger_protections", "closes": [["s006", "value", "checks.ledger_protections"]]},
       {"check": "commit_before_result", "closes": [["s006", "value", "checks.commit_before_result"]]},
       {"check": "R4", "closes": [["s006", "recorded", "checks.R4"]]},
-      {"check": "R6", "closes": [["s006", "recorded", "checks.R6"]]},
+      {"check": "R6", "not_run": "not run: the pinned Chronos DB 0.9.5 could not be verified (2026-12-30)", "closes": [["s006", "recorded", "checks.R6"]]},
       {"check": "prior_gates", "timing": true},
       {"check": "undo", "timing": true},
       {"check": "seal times, ledger effect and the choice of method", "timing": true}

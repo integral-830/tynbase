@@ -95,6 +95,9 @@ POOL_BYTES = 2**26
 LEDGER_WRITES = ("insert", "update", "delete", "truncate")
 K_CASES = json.loads((ROOT / "tests/cases/S006/expected.json").read_text())["required_k_cases"]
 SCRIPT_WRITES = [check.load(case.lower())["runs"][0]["script_writes"] for case in K_CASES]
+# The declared checks that no step runs. Only these two may be declared, each with its evidence folder.
+NOT_RUN = json.loads((ROOT / "tests/cases/S006/expected.json").read_text())["not_run"]
+NOT_RUN_FOLDERS = {"G09": "rowbranch", "R6": "r6"}
 PRIOR = ("G04", "BM-01.c", "BM-02.a", "BM-04.a")
 UNDO = ("rollback", "fixture", "C0", "BM-01.c", "BM-02.a", "BM-04.a")
 NCASES, GCASES = ROOT / "fixtures/ncases", ROOT / "fixtures/gcases"
@@ -854,6 +857,13 @@ def grade(directory, head, host, references=None):
         N23=judged("FAIL", log["N23"], key["N23"], fails=[log["N23"]]),
         G09=run.g09(), G10=run.g10(), ledger_protections=run.protections(), commit_before_result=run.kill(),
         R4=run.recorded("r4", ["K01", "K02", "K03", "K04", "K05"]), R6=run.recorded("r6", ["K01", "K02"]))
+    if set(NOT_RUN) - set(NOT_RUN_FOLDERS):
+        raise ValueError("only G09 and R6 can be declared not run")
+    for name, declared in NOT_RUN.items():
+        # With any file of its own in the root, the check is judged as any other.
+        if not any(path.is_file() for path in (directory / NOT_RUN_FOLDERS[name]).rglob("*")):
+            checks[name] = "not run"
+            run.notes.append(f"{name}: {declared['reason']} ({declared['date']})")
     return {"format": "tyn-s006-oracle/1", "sha": head, "host_facts_sha256": host, "artifacts": artifacts,
             "checks": checks, "methods": methods, "notes": run.notes,
             "choice": (references or {}).get("choice")}
