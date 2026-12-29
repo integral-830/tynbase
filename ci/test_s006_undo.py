@@ -115,6 +115,19 @@ class UndoTest(unittest.TestCase):
         self.assertEqual({done["receipts"][name]["status"] for name in ("fixture", "C0")}, {"pending"})
         self.assertIsNone(self.receipt("fixture"))
 
+    def test_nothing_opened_means_nothing_was_rolled_back(self):
+        def refuse(*_):
+            raise RuntimeError("cell exited early")
+
+        done = run(self.host(), start=refuse)
+        self.assertEqual(done["receipts"]["rollback"]["status"], "pending")
+        self.assertIn("nothing was rolled back", done["receipts"]["rollback"]["reason"])
+        self.assertIsNone(self.receipt("rollback"))
+
+    def test_leftovers_are_a_mismatch_even_when_nothing_opened(self):
+        done = run(self.host(remaining=["tyn/workers/x"], broken={"_previous"}))
+        self.assertEqual(done["receipts"]["rollback"]["status"], "mismatch")
+
     def test_a_failed_build_gives_no_previous_build_evidence(self):
         done = run(self.host(broken={"_previous"}))
         self.assertEqual(done["receipts"]["BM-01.c"]["status"], "pending")
@@ -135,13 +148,12 @@ class ReferencesTest(unittest.TestCase):
                 {"step": "S004", "sha": HEAD, "run_id": "1" * 32, "host_facts_sha256": sha(facts),
                  "conditions": {"G04_log": {"status": "match"}, "BM-01.c": {"status": "match"}}}))
             seal(result)
-            references, gates, notes = make(root, result / "cases.json", facts, HEAD, "log", PREVIOUS)
+            references, gates = make(root, result / "cases.json", facts, HEAD, "log", PREVIOUS)
             self.assertEqual(gates, {"G04": "packed", "BM-01.c": "packed"})
             self.assertEqual(references, {"choice": "log", "previous_sha": PREVIOUS, "receipts": {
-                name: sha(root / "gates" / name / "receipt.json") for name in ("BM-01.c", "G04")}})
-            self.assertEqual(notes, [])
+                f"gates/{name}": sha(root / "gates" / name / "receipt.json") for name in ("BM-01.c", "G04")}})
             facts.write_text("other\n")
-            _, gates, _ = make(folder / "root2", result / "cases.json", facts, HEAD, "log", None)
+            _, gates = make(folder / "root2", result / "cases.json", facts, HEAD, "log", None)
             self.assertIn("other host facts", gates["G04"])
 
 

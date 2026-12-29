@@ -6,7 +6,7 @@
 
 DIR is the receipt root of `receipts.py build`. The S004 result must be sealed, of this clean revision, and made
 with the same host facts file; a --correctness-only S004 run records facts of its own and is refused.
-The references file names every receipt found under DIR/gates and DIR/undo by the digest of its receipt.json.
+The references file names every receipt found, as gates/NAME or undo/NAME, by the digest of its receipt.json.
 BM-02.a and BM-04.a are timing: whatever produces them, run this again afterwards.
 """
 import argparse
@@ -23,25 +23,20 @@ FROM_S004 = ("G04", "BM-01.c")
 
 
 def make(root, s004, host_facts, head, choice, previous):
-    gates, notes = {}, []
+    gates = {}
     for name in FROM_S004:
         try:
             pack_run(root, "gates", name, s004, host_facts, head)
             gates[name] = "packed"
         except (Pending, OSError, ValueError, KeyError, TypeError) as error:
             gates[name] = f"not packed: {type(error).__name__}: {error}"
-    receipts = {}
-    for name in sorted(GATES | UNDO):
-        found = [path for area in ("gates", "undo") if (path := root / area / name / "receipt.json").is_file()]
-        if found:
-            receipts[name] = sha(found[0])
-        if len(found) > 1:
-            # receipts.py looks both up under the one name, so only one of them can be designated.
-            notes.append(f"{name}: the gate receipt is named; the undo receipt of the same name stays pending")
+    receipts = {f"{area}/{name}": sha(path)
+                for area, names in (("gates", GATES), ("undo", UNDO)) for name in sorted(names)
+                if (path := root / area / name / "receipt.json").is_file()}
     references = {"choice": choice, "receipts": receipts}
     if previous:
         references["previous_sha"] = previous
-    return references, gates, notes
+    return references, gates
 
 
 def main(args):
@@ -58,14 +53,14 @@ def main(args):
         out = options.out.resolve()
         if out.is_relative_to(root):
             raise ValueError("the references file belongs outside the receipt root")
-        references, gates, notes = make(root, options.s004.resolve(strict=True), options.host_facts, clean_head(),
+        references, gates = make(root, options.s004.resolve(strict=True), options.host_facts, clean_head(),
                                         options.choice, options.previous)
         publish(out, references, extend=True)  # a later run names more receipts
     except (OSError, RuntimeError, ValueError) as error:
         print(f"S006 references unfinished ({type(error).__name__}: {error})", file=sys.stderr)
         return EXIT["unfinished"]
-    print(json.dumps({"references": str(out), "gates": gates, "named": sorted(references["receipts"]),
-                      "notes": notes}, indent=1))
+    print(json.dumps({"references": str(out), "gates": gates, "named": sorted(references["receipts"])},
+                     indent=1))
     return 0 if set(gates.values()) == {"packed"} else EXIT["inconclusive"]
 
 

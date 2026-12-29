@@ -98,14 +98,18 @@ def pending(reason):
     return {"status": "pending", "reason": reason}
 
 
-def previous_case(context, scenario, previous, binary, command, checks):
-    """One K case on a branch held by the previous build. `checks` gets fixture and C0 before the script runs."""
+def previous_case(context, scenario, previous, binary, command, checks, cleaned):
+    """One K case on a branch held by the previous build. `checks` gets fixture and C0 before the script runs.
+
+    `cleaned` gets the scenario once its branch was opened and its resources are confirmed gone.
+    """
     leg = uuid.uuid4().hex
     request = request_for(context, "undo", scenario, leg)
     host, pg_bin = remote(request)
     root, output = Path(context["root"]), Path(request["artifact_dir"])
     output.mkdir(mode=0o700, parents=True)
     held = {**request, "build": {**context["build"], "binary": binary}}
+    opened = False
     try:
         with ExitStack() as stack:
             try:
@@ -113,6 +117,7 @@ def previous_case(context, scenario, previous, binary, command, checks):
             except (OSError, RuntimeError, ValueError, KeyError) as error:
                 raise Pending(f"the previous build could not open the {SEED} seed ({type(error).__name__}: "
                               f"{error}); see {output / 'cell.stderr'}") from error
+            opened = True
             clone = {"attempt": cell.identity, "port": cell.port, "mode": "log", "pg_bin": str(pg_bin)}
             if "fixture" not in checks:
                 checks.update(clone_checks(host, clone))
@@ -124,6 +129,8 @@ def previous_case(context, scenario, previous, binary, command, checks):
             cell.clean()
     finally:
         reclaim(request)
+        if opened:
+            cleaned.append(scenario)
     report = data(grade_case(root, "undo", scenario, output / "report.json", truth))
     return {"status": "graded", "verdict": report["verdict"], "attempt": report["attempt"]}
 
@@ -166,7 +173,7 @@ def write_receipt(context, name, sha_of_build, choice, run_id, outcome):
 
 def run(context, previous, choice, command):
     host, pg_bin = remote(context)
-    outcomes, checks, cases, leftover = {}, {}, {}, None
+    outcomes, checks, cases, cleaned, leftover = {}, {}, {}, [], None
     try:
         built = on_host(host, "_previous", {"run_id": context["run_id"], "previous": previous,
                                             "pg_bin": str(pg_bin)}, BUILD_LIMIT_S)
@@ -182,7 +189,7 @@ def run(context, previous, choice, command):
                                      "status": "pending"})
         for case in CASES:
             try:
-                cases[case] = previous_case(context, case, previous, built["binary"], command, checks)
+                cases[case] = previous_case(context, case, previous, built["binary"], command, checks, cleaned)
             except Leftover as error:
                 leftover = str(error)
                 cases[case] = pending(leftover)
@@ -193,7 +200,9 @@ def run(context, previous, choice, command):
         outcomes[name] = checks.get(name, pending("no branch of the previous build was opened"))
     try:
         found = on_host(host, "_leftovers", {})
-        outcomes["rollback"] = {"status": "mismatch" if found["remaining"] else "match", **found}
+        outcomes["rollback"] = {"status": "mismatch" if found["remaining"] else "match", "cleaned": cleaned, **found}
+        if not found["remaining"] and not cleaned:
+            outcomes["rollback"].update(pending("no branch of the previous build was opened, so nothing was rolled back"))
     except ERRORS as error:
         outcomes["rollback"] = pending(f"the host could not be probed ({type(error).__name__}: {error})")
     if choice == "key":
