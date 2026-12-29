@@ -2,7 +2,9 @@
 
 import io
 import json
+import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,6 +22,11 @@ from test_accept_s004 import synthetic
 
 
 class RunnerGaps(unittest.TestCase):
+    def test_a_correctness_receipt_names_the_measured_host_as_s004_does(self):
+        remote = SimpleNamespace(command=lambda python, *rest: [sys.executable, *rest])
+        memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+        self.assertEqual(accept_s003.correctness_host(remote), f"correctness-only-{os.cpu_count()}vcpu-{memory // 2**30}GiB")
+
     def test_a_seed_receipt_stays_equal_when_the_parent_of_the_clones_grows(self):
         manifest = {"seed_id": "s", "dataset": "tyn/seeds/s", "snapshot": "tyn/seeds/s@seed", "manifest_digest": "d",
                     "system_identifier": 1, "start_position": "0/1", "pg_version": "18.7"}

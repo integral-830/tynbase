@@ -424,6 +424,9 @@ def full_state(dataset, filler):
 def quota_read(real, witness, args, sql):
     """Shrink this clone's quota, read, then keep the clone full while the runner's control trial runs."""
     applied, finished = witness.with_name("applied"), witness.with_name("control-done")
+    # ZFS refuses a quota below what is written but not yet on disk, and the script has just written a million rows.
+    subprocess.run([real, *args], input=b"CHECKPOINT;\n", capture_output=True, check=True, timeout=100)
+    checked("sudo", "-n", "zpool", "sync", clone_of(args)[0].split("/")[0])
     name, used, before = clone_of(args)
     evidence = {"mode": "quota", "dataset": name, "quota_bytes": used + QUOTA_HEADROOM}
     checked("sudo", "-n", "zfs", "set", f"quota={used + QUOTA_HEADROOM}", name)

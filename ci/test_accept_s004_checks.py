@@ -101,7 +101,9 @@ class Checks(unittest.TestCase):
                 calls.append(command)
                 if "available" in command:
                     return "0\n"
-                return f"{clone}\t5000\t900000\n" if "list" in command else ""
+                # Before the sync ZFS does not count the unwritten rows yet.
+                used = 5000 if ("sudo", "-n", "zpool", "sync", "tyn") in calls else 10
+                return f"{clone}\t{used}\t900000\n" if "list" in command else ""
 
             sql = b"COPY (\n SELECT data FROM pg_catalog.pg_logical_slot_peek_binary_changes(x)) TO STDOUT;"
             done = SimpleNamespace(returncode=3, stdout=b"", stderr=b"ERROR:  could not write to file: Disk quota exceeded")

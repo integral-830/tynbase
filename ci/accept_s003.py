@@ -465,6 +465,12 @@ def postgres_run(options):
     return EXIT[result["status"]]
 
 
+def correctness_host(remote):
+    """The measured host's name in a correctness-only receipt: the form S004 and S005 compare it with."""
+    return checked(*remote.command("target/pins/python/bin/python3", "-c", "import os; print(f\"correctness-only-{os.cpu_count()}vcpu-"
+                                   "{os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE') // 2**30}GiB\")")).strip()
+
+
 def preflight(options, remote):
     """Check the load and measured hosts before timing; return the host facts and the clean revision."""
     facts = options.host_facts.read_text()
@@ -747,6 +753,8 @@ def main(args):
         parser.error("--remote-root must be an absolute path on the measured host")
     remote = Remote(options)
     try:
+        if options.correctness_only:
+            options.host = correctness_host(remote)
         facts, sha = preflight(options, remote)
     except (OSError, RuntimeError, ValueError, IndexError, subprocess.SubprocessError) as error:
         print(f"accept S003: {error}", file=sys.stderr)
