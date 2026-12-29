@@ -351,8 +351,10 @@ def seed_receipt(path):
     if not re.fullmatch(r"tyn/seeds/[a-zA-Z0-9_.-]+", dataset) or manifest["snapshot"] != f"{dataset}@seed":
         raise ValueError("the manifest must refer to a measured seed snapshot")
     keys = ("seed_id", "dataset", "snapshot", "manifest_digest", "system_identifier", "start_position", "pg_version")
+    workers = dataset_properties("tyn/workers")
+    del workers["referenced"]  # grows with every clone made under it, so it says nothing about the settings
     return {**{k: manifest[k] for k in keys}, "file_sha256": hashlib.sha256(data).hexdigest(),
-            "properties": dataset_properties(dataset), "workers": dataset_properties("tyn/workers")}
+            "properties": dataset_properties(dataset), "workers": workers}
 
 
 def prepare(directory, pg_bin, host, seed, sha):

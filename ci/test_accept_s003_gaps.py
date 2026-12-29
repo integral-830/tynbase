@@ -20,6 +20,22 @@ from test_accept_s004 import synthetic
 
 
 class RunnerGaps(unittest.TestCase):
+    def test_a_seed_receipt_stays_equal_when_the_parent_of_the_clones_grows(self):
+        manifest = {"seed_id": "s", "dataset": "tyn/seeds/s", "snapshot": "tyn/seeds/s@seed", "manifest_digest": "d",
+                    "system_identifier": 1, "start_position": "0/1", "pg_version": "18.7"}
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "s.json").write_text(json.dumps(manifest))
+            receipts = []
+            for size, sync in (("24576", "disabled"), ("30720", "disabled"), ("30720", "standard")):
+                live = lambda name: {"sync": sync if name == "tyn/workers" else "standard", "referenced": size
+                                     if name == "tyn/workers" else "9"}
+                with (patch.object(accept_s003, "ROOT", Path(folder)), patch.object(accept_s003, "verify_seed_manifest"),
+                      patch.object(accept_s003, "dataset_properties", live)):
+                    receipts.append(accept_s003.seed_receipt("s.json"))
+        self.assertEqual(receipts[0], receipts[1])
+        self.assertNotEqual(receipts[1], receipts[2])
+        self.assertEqual(receipts[0]["properties"]["referenced"], "9")
+
     def test_a_refusal_counts_only_when_the_expected_startup_check_made_it(self):
         attempt = "a" * 32
         refused = f"attempt {attempt} dataset tyn/workers/{attempt} (x)\nready: seed_mismatch: the worker failed seed or role verification; diagnostics in /tmp/x"
