@@ -208,6 +208,31 @@ class CaseRunner(unittest.TestCase):
         self.assertFalse((self.folder / "root/off/G10/report.json").exists())
         self.assertEqual([name for name in host.names() if name in ("seal", "open")], ["seal"])
 
+    def test_r4_is_recorded_for_five_cases_on_a_copy_of_a_capture_off_clone(self):
+        host, ran = FakeHost(self.folder), []
+        (self.folder / "run/host-facts.txt").write_text("host\n")
+
+        def run(words, **options):
+            ran.append([str(word) for word in words])
+            if "--output" in words:
+                case = words[words.index("--output") - 5].upper()
+                status = "incomplete" if case == "K05" else "observed"
+                Path(words[-1]).write_text(json.dumps({
+                    "format": "tyn-local-control/1", "rival": "R4", "case": case, "status": status,
+                    "product_verdict": None, "prevention_verdict": "blocked", "setup_ns": 2_000_000_000,
+                    "sha": "c" * 40, "host_facts_sha256": "d" * 64}))
+                self.assertIn("dbname=tyn_r4_", Path(options["env"]["PGSERVICEFILE"]).read_text())
+            return SimpleNamespace(returncode=0)
+
+        with host.patched(), patch.object(cases.subprocess, "run", run):
+            rows = cases.run_r4(host.context)
+        self.assertEqual([row["status"] for row in rows.values()], ["recorded"] * 4 + ["pending"])
+        report = json.loads((self.folder / "root/r4/K01/report.json").read_text())
+        self.assertEqual((report["sha"], report["host_facts_sha256"], report["setup_seconds"]),
+                         ("c" * 40, "d" * 64, 2.0))
+        self.assertTrue(ran[0][-1].startswith('CREATE DATABASE "tyn_r4_'))
+        self.assertEqual(host.live, set())
+
     def test_the_seed_loader_creates_the_case_tables(self):
         with patch.object(s006_fixture.platform, "system", lambda: "Linux"), \
                 patch.object(s006_fixture.subprocess, "run") as ran:

@@ -1,5 +1,6 @@
 """Run one trusted K fixture against a pre-provisioned disposable local control."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -134,11 +135,18 @@ def run(kind, args, setup_file):
     return report
 
 
+def source(host_facts):
+    """The revision and host of this observation, for a report that a receipt is made from."""
+    head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, check=True)
+    return {"sha": head.stdout.strip(), "host_facts_sha256": hashlib.sha256(host_facts.read_bytes()).hexdigest()}
+
+
 def main(kind, setup_file):
     parser = argparse.ArgumentParser(description=f"{kind} verdict/control observation only")
     parser.add_argument("case", choices=[f"k{i:02}" for i in range(1, 6)])
     parser.add_argument("--service", required=True, help="configured local disposable controller service")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--host-facts", type=Path, help="adds sha and host_facts_sha256 to the report")
     if kind == "R5":
         parser.add_argument("--package-sha256", required=True, help="verified pg_rowbranch 0.1.2 artifact digest")
     args = parser.parse_args()
@@ -156,8 +164,10 @@ def main(kind, setup_file):
                   "reason": str(error) if type(error) is ValueError else "control could not complete"}
         # A JSON parse failure or a subprocess error is not a verdict.
     try:
+        if args.host_facts:
+            report.update(source(args.host_facts))
         publish(args.output, report)
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         print(json.dumps({"status": "unfinished", "reason": "cannot save observation"}))
         return 4
     status, exit_code = {"observed": ("match", 0), "wrong_isolation": ("mismatch", 1)}.get(

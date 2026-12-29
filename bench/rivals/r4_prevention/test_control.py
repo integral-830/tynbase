@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from control import classify_prevention, publish
+from control import classify_prevention, publish, source
 
 
 class ControlTest(unittest.TestCase):
@@ -14,6 +14,13 @@ class ControlTest(unittest.TestCase):
         self.assertEqual(classify_prevention(3, "ERROR:  42501: unrelated privilege failure"), "incomplete")
         self.assertEqual(classify_prevention(2, "connection refused"), "incomplete")
         self.assertEqual(classify_prevention(0, "WARNING: extra diagnostic"), "incomplete")
+
+    def test_a_report_can_name_its_revision_and_host(self):
+        with tempfile.TemporaryDirectory() as folder:
+            facts = Path(folder) / "facts.txt"
+            facts.write_bytes(b"abc")
+            found = source(facts)
+            self.assertEqual((len(found["sha"]), found["host_facts_sha256"][:8]), (40, "ba7816bf"))
 
     def test_report_is_private_and_not_replaced(self):
         with tempfile.TemporaryDirectory() as folder:

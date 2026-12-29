@@ -29,6 +29,9 @@ asks, and the command kills that session. Nothing can read its capture again: th
 unless a complete capture is there after all. The runner then stops the clone's server and destroys the
 clone, which the dead session cannot do. kill-K01 runs only when it is named.
 
+"run --r4" records the plain write rule instead, for K01 to K05: each on a capture-off clone, in a copy of its
+database named tyn_r4_*, with bench/rivals/r4_prevention. It needs no drive and gives no product verdict.
+
 Exit codes: 0 every requested case is recorded, 3 evidence is pending, 4 unfinished or not cleaned.
 """
 
@@ -54,7 +57,7 @@ from s006_backend import (DATABASE, attempt_after, cleanup, controller_sql, host
                           remote, start_cell)
 from s006_host import (K_CASES, NCASES, ROOT, Pending, attempt_id, bind_execution, bound_capture, case_policy, data, grade_capture,
                        grade_case, provision_record,
-                       provision_trial, publish, same_identity)
+                       provision_trial, publish, report_case, same_identity)
 
 KILLED = "tyn-s006-killed-attempt/1"
 WITNESSES = ("K05-witness", "K11-witness")
@@ -72,6 +75,7 @@ REFUSED = ("P-ledger", "P-function")  # the database must refuse these, so there
 PROTECTIONS = (*REFUSED, "P-replica", "P-uncovered")
 NAMED = ("N17", *sorted(NCASES), "G10")
 TRIGGER_ONLY = (*PROTECTIONS, "N22")  # the log method has no ledger to attack
+R4_CASES = tuple(f"K{number:02}" for number in range(1, 6))
 DRIVE_LIMIT_S = 1800
 DRIVE_STOP_S = 60  # how long the drive may take to kill what it started
 ACK_LIMIT_S = 600
@@ -271,6 +275,68 @@ def run_case(context, method, scenario, command):
     return data(grade_case(root, method, scenario, output / "report.json", truth))
 
 
+def r4_case(context, scenario):
+    """One K script against the plain write rule, on a database copy inside a capture-off clone."""
+    leg = uuid.uuid4().hex
+    request = request_for(context, "r4", scenario, leg)
+    host, pg_bin = remote(request)
+    output = Path(request["artifact_dir"])
+    output.mkdir(mode=0o700, parents=True)
+    env = {"PATH": f"{pg_bin}{os.pathsep}{os.environ.get('PATH', os.defpath)}", "LC_ALL": "C",
+           "HOME": os.environ.get("HOME", "")}
+    result = output / "result.json"
+    try:
+        with ExitStack() as stack:
+            cell, _ = start_cell(stack, request, host, pg_bin, "off", attempt_after(leg, 0), output, "cell")
+            database = f"tyn_r4_{leg}"
+            subprocess.run([pg_bin / "psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-h", cell.socket, "-p",
+                            str(cell.port), "-U", "tyn_control", "-d", "postgres", "-c",
+                            f'CREATE DATABASE "{database}" TEMPLATE "{DATABASE}"'],
+                           env=env, check=True, capture_output=True, timeout=900)
+            (output / "service.conf").write_text(
+                f"[r4]\nhost={cell.socket}\nport={cell.port}\nuser=tyn_control\ndbname={database}\n")
+            # Its exit code says only whether there is an observation. report_case reads that from the result.
+            with (output / "r4.log").open("xb") as log:
+                subprocess.run([sys.executable, "-B", "bench/rivals/r4_prevention/run.py", scenario.lower(),
+                                "--service", "r4", "--host-facts", Path(context["run_dir"]) / "host-facts.txt",
+                                "--output", result], cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log,
+                               stderr=subprocess.STDOUT, env={**env, "PGSERVICEFILE": str(output / "service.conf")},
+                               timeout=900)
+            cell.clean()
+    finally:
+        reclaim(request)
+    (output / "SHA256SUMS").write_text(f"{sha(result)}  {result.name}\n")
+    return data(report_case(Path(context["root"]), "r4", scenario, result))
+
+
+def run_r4(context):
+    summary = Path(context["run_dir"]) / "kcases.json"
+    rows = data(summary) if summary.exists() else {}
+    for scenario in R4_CASES:
+        key = f"r4/{scenario}"
+        if key in rows:
+            continue
+        row = {"status": "pending"}
+        try:
+            if (Path(context["run_dir"]) / "r4" / scenario).exists():
+                reclaim_run(context)
+                raise Pending("an earlier run of this case was interrupted")
+            report = r4_case(context, scenario)
+            row.update(status="recorded", prevention_verdict=report["prevention_verdict"],
+                       setup_seconds=report["setup_seconds"])
+        except (Leftover, Pending) as error:
+            row["reason"] = str(error)
+            if isinstance(error, Leftover):
+                raise
+        except ERRORS as error:
+            row["reason"] = f"the case did not finish ({type(error).__name__})"
+        finally:
+            rows[key] = row
+            publish(summary, rows, extend=True)
+            print(f"{key}: {row.get('prevention_verdict') or row['status']}", flush=True)
+    return rows
+
+
 def reclaim_run(context):
     """The leg of an interrupted case is not known, so check everything this run reserved."""
     folder = Path(context["run_dir"]) / "reclaim"
@@ -447,7 +513,8 @@ def main(args):
             command.add_argument("--case", action="append", choices=(*SCENARIOS, *PROTECTIONS, *NAMED, "kill-K01"))
             command.add_argument("--protections", action="store_true", help="only the four P cases")
             command.add_argument("--named", action="store_true", help="only N17, N21, N22, N23 and G10")
-            command.add_argument("--drive", type=shlex.split, required=True,
+            command.add_argument("--r4", action="store_true", help="only the plain write rule, K01 to K05")
+            command.add_argument("--drive", type=shlex.split,
                                  help="independent command, called with METHOD CASE DIR and options added")
         else:
             command.add_argument("method", choices=MODES[1:])
@@ -455,6 +522,8 @@ def main(args):
             command.add_argument("attempt")
             command.add_argument("ack", type=Path)
     options = parser.parse_args(args)
+    if options.command == "run" and not (options.r4 or options.drive):
+        parser.error("--drive is needed for every case except --r4")
     if platform.system() != "Linux":
         print("S006 cases need a supplied Linux host", file=sys.stderr)
         return 2
@@ -475,7 +544,8 @@ def main(args):
             else:
                 wanted = ((*PROTECTIONS,) if options.protections else ()) + (NAMED if options.named else ())
                 wanted = wanted or options.case or (*SCENARIOS, *PROTECTIONS, *NAMED)
-                rows = run_all(context, options.method or MODES[1:], wanted, options.drive)
+                rows = run_r4(context) if options.r4 else run_all(context, options.method or MODES[1:], wanted,
+                                                                  options.drive)
                 return 3 if any(row["status"] == "pending" for row in rows.values()) else 0
         return 0
     except (Pending, Leftover) as error:
