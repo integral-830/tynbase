@@ -235,7 +235,7 @@ class Receipts(unittest.TestCase):
             (out / "receipt.json").write_text(json.dumps({
                 "gate": name, "sha": revision, "host_facts_sha256": HOST, "attempt": name, "status": status,
                 "remaining": [], "artifacts": {"ref": digest}}))
-            digests[name] = receipts.sha(out / "receipt.json")
+            digests[f"{folder}/{name}"] = receipts.sha(out / "receipt.json")
 
         for case in receipts.K_CASES:
             write_k(self.root, "log", case)
@@ -243,22 +243,22 @@ class Receipts(unittest.TestCase):
             write_k(self.root, "log", f"{case}-witness")
         for name in receipts.UNDO:
             gate("undo", name, previous)
-        undo_digests = dict(digests)
         for name in receipts.PRIOR:
             gate("gates", name, HEAD)
         for case in ("K01", "K02"):
             write_k(self.root, "undo", case)
             self.edit(f"undo/{case}/truth.json", build=previous)
-        def checked(**changes):
-            # G04 and the budgets have one designated digest for the gate and one for the undo.
-            prior = {name: receipts.sha(self.root / "gates" / name / "receipt.json") for name in receipts.PRIOR}
-            results = []
-            for wanted, check_name in ((prior, "prior_gates"), (undo_digests, "undo")):
-                references = {"previous_sha": previous, "choice": "log", "receipts": wanted, **changes}
-                results.append(receipts.grade(self.root, HEAD, HOST, references)["checks"][check_name])
-            return results
+        def checked(wanted=digests, **changes):
+            references = {"previous_sha": previous, "choice": "log", "receipts": wanted, **changes}
+            found = receipts.grade(self.root, HEAD, HOST, references)["checks"]
+            return [found["prior_gates"], found["undo"]]
 
+        # G04 and the budgets have a gate receipt and an undo receipt, each with its own digest.
         self.assertEqual(checked(), ["match", "match"])
+        swapped = {**digests, "gates/BM-01.c": digests["undo/BM-01.c"], "undo/BM-01.c": digests["gates/BM-01.c"]}
+        self.assertEqual(checked(swapped), ["pending", "pending"])
+        bare = {key.split("/")[1]: value for key, value in digests.items()}
+        self.assertEqual(checked(bare), ["pending", "pending"])
         self.assertEqual(checked(choice="key"), ["pending", "pending"])
         gate("gates", "G04", HEAD, "mismatch")
         self.assertEqual(checked()[0], "mismatch")

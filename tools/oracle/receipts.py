@@ -39,8 +39,9 @@ A twin needs its own server, not just another database: pg_rowbranch branches sh
 so its K11-witness runs on a separate instance, else G09 stays pending.
 
 prior_gates and undo need --references, a file the operator designates outside DIR:
-{"previous_sha": "...", "choice": "log"|"key", "receipts": {NAME: sha256}}. NAME's receipt
-is DIR/gates/NAME/receipt.json (candidate) or DIR/undo/NAME/receipt.json (previous build),
+{"previous_sha": "...", "choice": "log"|"key", "receipts": {"FOLDER/NAME": sha256}}. FOLDER is
+gates (candidate) or undo (previous build), so "gates/BM-01.c" and "undo/BM-01.c" are two
+receipts. A bare NAME does not count. The receipt is DIR/FOLDER/NAME/receipt.json,
 its sha256 is the designated one, and it says itself {"gate": NAME, "sha",
 "host_facts_sha256", "attempt", "status", "artifacts": {raw file: sha256}}. gates: G04,
 BM-01.c, BM-02.a, BM-04.a. undo: rollback (also "remaining": [] for what the rollback left
@@ -661,7 +662,7 @@ class Run:
         """The designated receipt of exactly this gate and revision, judged by its own status."""
         path = self.directory / folder / name / "receipt.json"
         value = load(path)
-        if not (value and sha(path) == references.get("receipts", {}).get(name)
+        if not (value and sha(path) == references.get("receipts", {}).get(f"{folder}/{name}")
                 and (value.get("gate"), value.get("sha"), value.get("host_facts_sha256")) == (name, revision, self.host)
                 and isinstance(value.get("attempt"), str) and value["attempt"]):
             return "pending"
