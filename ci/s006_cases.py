@@ -19,7 +19,7 @@ P-function also give the drive the ledger table or trigger function of public.or
 P-replica and P-uncovered are sealed and graded from the product report.
 The named cases N17, N21, N22 and N23 run the same way ("run --named"). N17 switches triggers off and N22
 attacks the ledger, so neither runs for log.
-G10 is a named case too and also gets a capture-off cell, which has a truth.json and no report.
+G10 is a named case too. It and both N21 cases also get a capture-off cell, which has a truth.json and no report.
 N21, N23 and G10 need their tables in the seed: see ci/s006_fixture.py.
 
 "run --case kill-K01" holds the clone and gives this command to the drive, which starts it after the
@@ -75,6 +75,7 @@ ATTACKED = {
 REFUSED = ("P-ledger", "P-function")  # the database must refuse these, so there is nothing to seal
 PROTECTIONS = (*REFUSED, "P-replica", "P-uncovered")
 NAMED = ("N17", *sorted(NCASES), "G10")
+OFF = ("N21-cascade", "N21-double_set_null", "G10")  # the judge reads a capture-off run of these
 TRIGGER_ONLY = (*PROTECTIONS, "N17", "N22")  # the log method has no capture triggers and no ledger
 R4_CASES = tuple(f"K{number:02}" for number in range(1, 6))
 DRIVE_LIMIT_S = 1800
@@ -345,38 +346,42 @@ def reclaim_run(context):
     reclaim({**context, "artifact_dir": str(folder)})
 
 
+def planned(methods, scenarios):
+    """The (method, scenario) runs that run_all makes for these methods and scenarios."""
+    return [(method, scenario) for method in ("off", *methods) for scenario in scenarios
+            if (scenario in OFF if method == "off" else scenario not in TRIGGER_ONLY or method in RIVALS)]
+
+
 def run_all(context, methods, scenarios, command):
     summary = Path(context["run_dir"]) / "kcases.json"
     rows = data(summary) if summary.exists() else {}
-    for method in ("off", *methods):
-        for scenario in scenarios:
-            key = f"{method}/{scenario}"
-            if (key in rows or (method == "off" and scenario != "G10")
-                    or (scenario in TRIGGER_ONLY and method not in RIVALS)):
-                continue
-            row = {"status": "pending"}
-            try:
-                if (Path(context["run_dir"]) / method / scenario).exists():
-                    reclaim_run(context)
-                    raise Pending("an earlier run of this case was interrupted")
-                report = run_case(context, method, scenario, command)
-                if report is None:
-                    row["status"] = "witnessed" if scenario in WITNESSES else "driven"
-                else:
-                    row.update(status="graded", **{name: report[name] for name in ("verdict", "reason", "note")})
-            except (Leftover, Pending) as error:
-                row["reason"] = str(error)
-                if isinstance(error, Leftover):
-                    raise
-            except ERRORS as error:
-                row["reason"] = f"the case did not finish ({type(error).__name__})"
-            except BaseException as error:
-                row["reason"] = f"interrupted ({type(error).__name__})"
+    for method, scenario in planned(methods, scenarios):
+        key = f"{method}/{scenario}"
+        if key in rows:
+            continue
+        row = {"status": "pending"}
+        try:
+            if (Path(context["run_dir"]) / method / scenario).exists():
+                reclaim_run(context)
+                raise Pending("an earlier run of this case was interrupted")
+            report = run_case(context, method, scenario, command)
+            if report is None:
+                row["status"] = "witnessed" if scenario in WITNESSES else "driven"
+            else:
+                row.update(status="graded", **{name: report[name] for name in ("verdict", "reason", "note")})
+        except (Leftover, Pending) as error:
+            row["reason"] = str(error)
+            if isinstance(error, Leftover):
                 raise
-            finally:
-                rows[key] = row
-                publish(summary, rows, extend=True)
-                print(f"{key}: {row.get('verdict') or row['status']}", flush=True)
+        except ERRORS as error:
+            row["reason"] = f"the case did not finish ({type(error).__name__})"
+        except BaseException as error:
+            row["reason"] = f"interrupted ({type(error).__name__})"
+            raise
+        finally:
+            rows[key] = row
+            publish(summary, rows, extend=True)
+            print(f"{key}: {row.get('verdict') or row['status']}", flush=True)
     return rows
 
 

@@ -208,6 +208,24 @@ class CaseRunner(unittest.TestCase):
         self.assertFalse((self.folder / "root/off/G10/report.json").exists())
         self.assertEqual([name for name in host.names() if name in ("seal", "open")], ["seal"])
 
+    def test_capture_off_runs_both_n21_cases_and_rows_already_there_do_not_block_them(self):
+        methods, every = cases.MODES[1:], (*cases.SCENARIOS, *cases.PROTECTIONS, *cases.NAMED)
+        made = cases.planned(methods, every)
+        self.assertEqual([name for method, name in made if method == "off"],
+                         ["N21-cascade", "N21-double_set_null", "G10"])
+        for method in methods:
+            skipped = set() if method in cases.RIVALS else set(cases.TRIGGER_ONLY)
+            self.assertEqual({name for found, name in made if found == method}, set(every) - skipped)
+        host, names = FakeHost(self.folder), ["N21-cascade", "N21-double_set_null"]
+        summary = Path(host.context["run_dir"]) / "kcases.json"
+        summary.parent.mkdir(exist_ok=True)
+        summary.write_text(json.dumps({f"log/{name}": {"status": "graded"} for name in names}))
+        with host.patched():
+            rows = cases.run_all(host.context, ["log"], names, fake_drive(names[0]))
+        self.assertEqual([rows[f"off/{name}"]["status"] for name in names], ["driven", "driven"])
+        self.assertFalse((self.folder / "root/off/N21-cascade/report.json").exists())
+        self.assertFalse((self.folder / "root/log/N21-cascade").exists())  # the recorded row was left alone
+
     def test_r4_is_recorded_for_five_cases_on_a_copy_of_a_capture_off_clone(self):
         host, ran = FakeHost(self.folder), []
         (self.folder / "run/host-facts.txt").write_text("host\n")
