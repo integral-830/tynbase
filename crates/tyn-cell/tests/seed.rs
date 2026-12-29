@@ -392,3 +392,75 @@ fn a_seed_is_built() {
     assert!(pg(&["-m", "fast", "stop"]));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// Foreign key actions run as the owner of the child table, `tyn_owner`, so they need its schema.
+#[test]
+#[ignore = "needs PostgreSQL, run by ci/run prep"]
+fn a_key_action_reaches_a_schema_outside_public() {
+    let path = std::env::var_os("PATH").expect("PATH");
+    let pg_bin = std::env::split_paths(&path)
+        .find(|d| d.join("initdb").exists())
+        .expect("initdb on PATH");
+    let root = PathBuf::from(format!("/tmp/tynseedkeys-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+
+    let (mut build, folder) = build(&pg_bin, &root, None);
+    let tables = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/ncases/N21/setup.sql"
+    );
+    build.load = [
+        "psql",
+        "-Xq",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-c",
+        "CREATE DATABASE tyn_seedtest",
+        "-c",
+        "\\c tyn_seedtest",
+        "-f",
+        tables,
+    ]
+    .map(String::from)
+    .to_vec();
+    build.run(&folder).expect("seed build");
+
+    let data = folder.root.join("data");
+    let pg_ctl = pg_bin.join("pg_ctl");
+    let mut start = Command::new(&pg_ctl);
+    start
+        .arg("-D")
+        .arg(&data)
+        .args(["-w", "-o", &format!("-k {} -p 5432", root.display()), "-l"])
+        .arg(root.join("server.log"))
+        .arg("start");
+    assert!(start.status().unwrap().success());
+    let sql = |text: &str| {
+        let mut psql = Command::new(pg_bin.join("psql"));
+        psql.args(["-XqAt", "-v", "ON_ERROR_STOP=1", "-p", "5432"])
+            .args(["-U", "tyn_control", "-d", "tyn_seedtest", "-h"])
+            .arg(&root)
+            .args(["-c", text]);
+        out(&mut psql)
+    };
+    // As in N21: the writer may change only the parents.
+    let (ok, answer) = sql(
+        "REVOKE INSERT, UPDATE, DELETE ON n21.items, n21.customer_orders FROM tyn_agent;
+         SET ROLE tyn_agent;
+         DELETE FROM n21.orders WHERE id = 7;
+         DELETE FROM n21.customers WHERE id = 9;
+         SELECT (SELECT count(*) FROM n21.items),
+                (SELECT count(*) FROM n21.customer_orders
+                 WHERE billing_id IS NULL AND shipping_id IS NULL)",
+    );
+    let stopped = Command::new(&pg_ctl)
+        .arg("-D")
+        .arg(&data)
+        .args(["-w", "stop"])
+        .status()
+        .unwrap();
+    assert!(ok, "{answer}");
+    assert_eq!(answer.trim(), "0|1");
+    assert!(stopped.success());
+    std::fs::remove_dir_all(&root).unwrap();
+}

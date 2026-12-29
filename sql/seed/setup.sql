@@ -37,6 +37,8 @@ BEGIN
     EXECUTE format('ALTER TABLE %s OWNER TO tyn_owner', t.rel);
     EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON %s TO tyn_agent', t.rel);
     EXECUTE format('GRANT USAGE ON SCHEMA %I TO tyn_agent', t.nspname);
+    -- Foreign key checks and actions run as the owner of a table, which must reach the other one by name.
+    EXECUTE format('GRANT USAGE ON SCHEMA %I TO tyn_owner', t.nspname);
     IF t.relkind = 'r' THEN
       EXECUTE format('ALTER TABLE %s REPLICA IDENTITY FULL', t.rel);
     END IF;
