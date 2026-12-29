@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import pathlib
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -152,6 +153,24 @@ class Command(unittest.TestCase):
                     with self.subTest(arguments=arguments, runs=len(record["runs"]), case=record["case"]):
                         code, out = run(*arguments)
                         self.assertEqual((code, out["status"]), (4, "unfinished"))
+
+
+class Streamed(unittest.TestCase):
+    def test_the_file_appears_only_when_psql_succeeded(self):
+        def fake(code):
+            def run(command, **given):
+                given["stdout"].write(b"half a line")
+                return subprocess.CompletedProcess(command, code, stderr="cut")
+            return mock.patch.object(check.subprocess, "run", run)
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = pathlib.Path(folder) / "before.export"
+            with fake(2), self.assertRaisesRegex(RuntimeError, "exit code 2"):
+                check.export("d", "a", path)
+            self.assertEqual(list(path.parent.iterdir()), [])
+            with fake(0):
+                check.export("d", "a", path)
+            self.assertEqual((path.read_bytes(), list(path.parent.iterdir())), (b"half a line", [path]))
 
 
 if __name__ == "__main__":

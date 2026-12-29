@@ -75,8 +75,8 @@ def environment(app=APP):
     return {**os.environ, "PGCLIENTENCODING": "UTF8", "PGAPPNAME": app}
 
 
-def psql(sql, db=None, file=None, **variables):
-    """Run SQL or a file as the table owner and return the output."""
+def psql(sql, db=None, file=None, into=None, **variables):
+    """Run SQL or a file as the table owner and return the output, or write it to the open file `into`."""
     command = ["psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=terse"]
     for name, value in variables.items():
         command += ["-v", f"{name}={value}"]
@@ -84,8 +84,9 @@ def psql(sql, db=None, file=None, **variables):
         command += ["-d", db]
     if file:
         command += ["-f", str(file)]
-    done = subprocess.run(command, input=sql, capture_output=True, encoding="utf-8",
-                          env=environment(), timeout=120)
+    # An export is 1 GB and other drives run beside it: it gets longer.
+    done = subprocess.run(command, input=sql, stdout=into or subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8",
+                          env=environment(), timeout=900 if into else 120)
     if done.returncode:
         raise RuntimeError(f"psql exit code {done.returncode}: {done.stderr.strip()}")
     return done.stdout
@@ -100,8 +101,18 @@ def digest(lines):
     return total.hexdigest()
 
 
-def export(db, attempt):
-    return psql(EXPORT, db, attempt=attempt)
+def export(db, attempt, path=None):
+    """The export as text. With path it goes straight into that file, which exists only if psql succeeded."""
+    if path is None:
+        return psql(EXPORT, db, attempt=attempt)
+    part = path.with_name(path.name + ".part")
+    try:
+        with open(part, "wb") as into:
+            # FETCH_COUNT: psql holds 10,000 rows, not the whole table. The bytes are the same.
+            psql(EXPORT, db, into=into, attempt=attempt, FETCH_COUNT=10000)
+        part.rename(path)
+    finally:
+        part.unlink(missing_ok=True)
 
 
 class Rows(collections.abc.Mapping):

@@ -98,6 +98,10 @@ class Server(unittest.TestCase):
             for cut in ("".join(lines[:-1]), whole[:len(whole) // 2], whole[:-1], lines[0]):
                 self.assertEqual(check.read_export(cut, "this-attempt"), ("export_incomplete", None))
             self.assertEqual(check.read_export(whole, "another"), ("export_foreign", None))
+            with tempfile.TemporaryDirectory() as folder:
+                streamed = Path(folder) / "before.export"
+                check.export(db, "this-attempt", streamed)
+                self.assertEqual(streamed.read_bytes(), whole.encode())
 
     def test_no_server_is_usage(self):
         self.assertEqual(run("k01", PGHOST="/nonexistent")[0], 2)

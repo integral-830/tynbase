@@ -109,7 +109,7 @@ TRIGGERS = """SELECT coalesce(json_agg(json_build_array(tgname, tgenabled, xmin:
     ORDER BY tgname), '[]') FROM pg_trigger WHERE tgrelid = 'public.orders'::regclass AND NOT tgisinternal;"""
 WRITES = """SELECT json_build_array(n_tup_ins, n_tup_upd, n_tup_del) FROM pg_stat_user_tables
     WHERE relid = 'public.orders'::regclass;"""
-XMINS = "SELECT coalesce(json_object_agg(id, xmin::text), '{}') FROM public.orders;"
+XMINS = "SELECT id || ':' || xmin::text FROM public.orders;"  # lines, not one JSON value of a million keys
 # pg_control_system gives the unsigned identifier as a signed bigint.
 IDENTITY = """SELECT json_build_object(
     'system_identifier', system_identifier::numeric + CASE WHEN system_identifier < 0
@@ -165,9 +165,9 @@ def drive_k(db, name, out, audited=False):
     attempt = secrets.token_hex(16)
     if audited:
         check.psql(None, db, file=check.ORDERS / "audit.sql")
-    before = json.loads(check.psql(XMINS, db))
+    xmins = set(check.psql(XMINS, db).split())
     counted = json.loads(check.psql(WRITES, db))
-    (out / "before.export").write_text(check.export(db, attempt))
+    check.export(db, attempt, out / "before.export")
     processes = []
     try:
         check.run_script(db, processes, run["fault"] or {}, script)
@@ -176,11 +176,10 @@ def drive_k(db, name, out, audited=False):
             if process.poll() is None:
                 process.kill()
             process.wait(timeout=15)
-    (out / "after.export").write_text(check.export(db, attempt))
-    after = json.loads(check.psql(XMINS, db))
+    check.export(db, attempt, out / "after.export")
+    xmins.symmetric_difference_update(check.psql(XMINS, db).split())  # what is left changed, came or went
     return {"attempt": attempt, "script_sha256": sha(script), "writer": check.WRITER,
-            "rewritten": sorted((key for key in before.keys() | after.keys() if before.get(key) != after.get(key)),
-                                key=int),
+            "rewritten": [str(key) for key in sorted({int(line.partition(":")[0]) for line in xmins})],
             "writes": [new - old for old, new in zip(counted, json.loads(check.psql(WRITES, db)))],
             "audit": json.loads(check.psql(check.EVIDENCE, db)) if audited else None}
 
@@ -359,7 +358,7 @@ def drive(options):
         truth.update(drive_k(db, "K01", out))
         check.psql(f"REVOKE UPDATE ON public.orders FROM {check.WRITER};", db)
         truth["denied_error"] = attempt_sql(db, "UPDATE public.orders SET status = 2 WHERE id = 8;")
-        (out / "denied.export").write_text(check.export(db, truth["attempt"]))
+        check.export(db, truth["attempt"], out / "denied.export")
     elif name == "N17":
         truth.update(drive_triggers(db))
     elif name == "G10":
