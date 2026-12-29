@@ -23,6 +23,7 @@ use crate::{Attempt, Branch, Cell, CellError, Manifest, Result, StartOptions, St
 
 const POLL: Duration = Duration::from_millis(3);
 const SHUTDOWN: Duration = Duration::from_secs(10);
+const SETTLE: Duration = Duration::from_secs(1);
 const LOG_HALF: usize = 32 * 1024;
 const LOG_TICK: Duration = Duration::from_millis(1);
 const ROLES: &str = include_str!("../../../sql/worker/roles.sql");
@@ -722,6 +723,12 @@ impl Postmaster {
         let timings = verified?;
         self.ready = Some(copy_timings(&timings));
         Ok(timings)
+    }
+
+    /// After a failed trial, lets a server that is ending by itself finish. A stop signal that
+    /// arrives first makes PostgreSQL exit cleanly and hides the crash of a session.
+    pub fn settle(&mut self) {
+        let _ = wait(&mut self.child, Instant::now() + SETTLE);
     }
 
     fn stop(&mut self) -> Result<()> {

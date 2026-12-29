@@ -472,6 +472,9 @@ fn execute(
                 }
                 Ok(())
             });
+        if trial.is_err() {
+            postmaster.settle();
+        }
         removal_from = Some(Instant::now());
         let stopped = cell
             .stop(&mut postmaster)
