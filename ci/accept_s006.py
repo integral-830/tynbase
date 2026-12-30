@@ -394,7 +394,11 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
             phase = stage(driver, directory, common, name,
                           {"reuse_sessions": True, "fresh_clones": True, **spec}, timeout, report, run,
                           recorded=joined)
-            ruled_out.update(phase.get("ruled_out", []))
+            if name in LOSERS:  # it lost that case only; the run goes on
+                for mode in phase.get("ruled_out", []):
+                    lost.setdefault(name, {})[mode] = "lost, skipped requests"
+            else:
+                ruled_out.update(phase.get("ruled_out", []))
             for leg in phase["legs"]:
                 if leg["attempt"] in seen:
                     raise ValueError("trial reused across phases")
@@ -403,7 +407,7 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
                     # Founder's decision: a method over the time limit, or one that skips on its own account,
                     # has lost that case. It is reported, and the run goes on.
                     over = leg["outcome"] == "censored" and leg["deadline_ns"] >= LOSER_LIMIT_NS
-                    if over or (leg["outcome"] == "censored" and leg["mode"] not in ("off", "log")):
+                    if over or (leg["outcome"] == "censored" and leg["mode"] != "off"):
                         lost.setdefault(name, {})[leg["mode"]] = "lost, over 900 s" if over else "lost, skipped requests"
                     elif leg["outcome"] != "verified":
                         losing_incomplete.add(name)
@@ -473,6 +477,10 @@ LOSER_LIMIT_NS = 900 * 10**9
 
 
 
+def pair_recorded(pair):
+    return f"pair {pair} recorded: judged only by --join"
+
+
 def pair_run(driver, directory, common, options, timeout, report, run=run_driver):
     """The stages of one host pair. It records and never judges: --join does."""
     result = {"status": "unfinished", "provisional_decision": None}
@@ -492,7 +500,7 @@ def pair_run(driver, directory, common, options, timeout, report, run=run_driver
             if options.sample_pairs and name.startswith("P1D-"):
                 specs[name]["schedule"] = specs[name]["schedule"][:options.sample_pairs]
             step(name, {"reuse_sessions": True, "fresh_clones": True, **specs[name]})
-        result.update(status="inconclusive", reason=f"pair {options.pair} recorded: judged only by --join")
+        result.update(status="inconclusive", reason=pair_recorded(options.pair))
     except Stop as error:
         result.update(status=error.status, reason=str(error))
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError,
@@ -519,6 +527,10 @@ def gather(folders, directory):
     sources = {}
     for pair, names in PAIRS.items():
         folder, common = by_pair[pair]
+        # The pair's own final checks (hosts, latency hold, driver) must have held.
+        ended = json.loads((folder / "run.json").read_text())
+        if ended.get("status") != "inconclusive" or ended.get("reason") != pair_recorded(pair):
+            raise Stop("usage", f"the run of pair {pair} did not end as recorded")
         pilot = json.loads((folder / "calibration/receipt.json").read_text())
         rate = number(pilot["maximum_commits_per_second"], 1) * 0.70
         for name in names:
@@ -545,10 +557,13 @@ def measured_host(remote, pg_bin, host="H1"):
 
 def judged_checks(oracles, head, facts_sha):
     """The K verdicts of the first oracle file and, per file, the ledger it judged and what it left open."""
-    checks, correct = [], None
+    checks, correct = [], {}
     for path in oracles:
         found, pending, failed = verdicts(path, head, facts_sha)
-        correct = found if correct is None else correct
+        # A method is correct only if every file says so.
+        for mode, value in found.items():
+            had = correct.get(mode, True)
+            correct[mode] = False if False in (had, value) else None if None in (had, value) else True
         checks.append((json.loads(path.read_text()).get("choice"), pending, failed, left_out(path)))
     return correct, checks
 

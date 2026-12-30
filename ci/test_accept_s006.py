@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from accept import EXIT, Stop
 from accept_s003 import Remote
-from accept_s006 import (latency_held, measured_host, CHECKS, FORMAT, MODES, RIVALS, ROOT, decide, effect, left_out, main,
+from accept_s006 import (judged_checks, latency_held, measured_host, CHECKS, FORMAT, MODES, RIVALS, ROOT, decide, effect, left_out, main,
                          measure, pair_run, gather, PAIRS, schedule, selection, sha, verdicts, workload_stages)
 
 
@@ -130,7 +130,8 @@ class Runner(unittest.TestCase):
                       "fixture_seed": 1, "measured_versions": {}, "driver_sha256": "d", "pair": pair,
                       "host_facts_sha256": pair * 64, **changes.get(pair, {})}
             (folder / "common.json").write_text(json.dumps(common))
-            pair_run("test-only", folder, common, self.pair_options(pair), 3, {}, run=Driver())
+            ended = pair_run("test-only", folder, common, self.pair_options(pair), 3, {}, run=Driver())
+            (folder / "run.json").write_text(json.dumps(ended))
             folders.append(folder)
         return folders
 
@@ -167,7 +168,8 @@ class Runner(unittest.TestCase):
 
     def test_a_losing_case_over_900_seconds_is_lost_and_the_run_goes_on(self):
         for mode, deadline, incomplete in (("append", 900 * 10**9, False), ("off", 900 * 10**9, False),
-                                           ("summary", 10**6, False), ("log", 10**6, True)):
+                                           ("summary", 10**6, False), ("log", 10**6, False),
+                                           ("off", 10**6, True)):
             def vary(sent, result, _directory):
                 if sent["stage"] == "wide_rows":
                     for leg in result["legs"]:
@@ -297,6 +299,34 @@ class Runner(unittest.TestCase):
         self.assertEqual((len(sent["P1D-8"]["schedule"]), len(sent["P1D-1"]["schedule"])), (20, 2))
         self.assertNotIn("off", {mode for order in sent["P1D-1"]["schedule"] + sent["P1D-8"]["schedule"]
                                  for mode in order})
+
+    def test_skips_in_a_losing_case_cost_that_case_only(self):
+        def vary(sent, result, _directory):
+            if sent["stage"] == "unrelated_writes":
+                result["ruled_out"] = ["log", "key"]
+
+        observed, _ = self.measure(Driver(vary))
+        self.assertEqual(observed["eligible"], {"log": True, "key": True}, observed)
+        self.assertEqual(observed["censored_and_lost"]["unrelated_writes"],
+                         dict.fromkeys(("log", "key"), "lost, skipped requests"))
+
+    def test_a_pair_that_did_not_end_as_recorded_is_not_joined(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folders = self.three_pairs(Path(tmp))
+            (folders[1] / "run.json").write_text('{"status": "mismatch", "reason": "a host changed"}')
+            joined = Path(tmp) / "joined"
+            joined.mkdir()
+            with self.assertRaisesRegex(Stop, "pair b did not end as recorded"):
+                gather(folders, joined)
+
+    def test_a_method_is_correct_only_if_every_oracle_file_says_so(self):
+        found = iter([({"log": True, "key": True}, [], []), ({"log": False, "key": None}, [], [])])
+        with tempfile.TemporaryDirectory() as tmp, patch("accept_s006.verdicts", side_effect=lambda *_: next(found)), \
+                patch("accept_s006.left_out", return_value=[]):
+            path = Path(tmp) / "oracle.json"
+            path.write_text("{}")
+            correct, _ = judged_checks([path, path], "a", "b")
+        self.assertEqual(correct, {"log": False, "key": None})
 
     def test_pending_stage_does_not_become_a_pass(self):
         def vary(sent, result, _directory):
