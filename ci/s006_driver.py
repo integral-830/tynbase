@@ -268,7 +268,10 @@ def run_leg(backend, request, pair, mode, directory, seen):
                             or clones[index].rsplit("/", 1)[-1] != report["attempt"]):
                         raise Pending("a durable report identifies another trial")
                     if verify_report(report, output / str(index), context) != "match":
-                        raise ValueError("a verified leg has an independent mismatch")
+                        if request["stage"] != "P1-long":
+                            raise ValueError("a verified leg has an independent mismatch")
+                        # The check has no other way to hold a verdict against a method: the leg is kept as wrong.
+                        leg["outcome"] = "wrong"
         if leg["outcome"] == "verified":
             if request["stage"] in P1_STAGES:
                 if sealed is not None:
@@ -367,7 +370,8 @@ def workload(backend, request, directory):
                 done[pair] = measured
         if pair == 1:
             # Never because a capture mode is slow: that is its own result, not a fault of the run.
-            broken = sorted({leg["mode"] for leg in done[1] if leg["outcome"] == "wrong"
+            broken = sorted({leg["mode"] for leg in done[1]
+                             if (leg["outcome"] == "wrong" and request["stage"] != "P1-long")
                              or (leg["mode"] == "off" and leg["outcome"] != "verified"
                                  and request["stage"] in (*P1_STAGES, "P1D-1", "P1D-8"))})
             if broken:
@@ -394,6 +398,12 @@ def seal_look(done):
                                   corrected_looks=True)
             if low <= 0.50 < high:
                 undecided.append(rival)
+    # The fixed limit of 2,000 ms has the same looks.
+    for mode in ("log", "key"):
+        if all(row[mode]["outcome"] == "verified" for row in rows):
+            low, high = seal_bounds([row[mode]["seal_ns"] for row in rows])
+            if low <= 2_000_000_000 < high:
+                undecided.append(f"{mode} seal p95")
     return {"pairs": len(rows), "undecided": undecided, "next": {100: 200, 200: 400}.get(len(rows)) if undecided else None}
 
 

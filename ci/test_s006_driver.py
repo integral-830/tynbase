@@ -526,6 +526,38 @@ class Driver(unittest.TestCase):
             look = seal_look(done)
             self.assertEqual((look["undecided"], look["next"]), (undecided, more), (log, rival, look))
         self.assertIsNone(seal_look({1: []}))
+        slow = {pair: [{"mode": mode, "outcome": "verified",
+                        "seal_ns": 3_000_000_000 if pair < 5 and mode == "key" else 1_000_000_000}
+                       for mode in MODES[1:]] for pair in range(100)}
+        self.assertIn("key seal p95", seal_look(slow)["undecided"])
+        self.assertNotIn("log seal p95", seal_look(slow)["undecided"])
+
+    def test_a_wrong_verdict_in_the_first_long_pair_is_kept_against_its_method(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            executable = root / "backend"
+            executable.touch(mode=0o700)
+            backend = Backend()
+
+            def measured(executable_, operation, context):
+                receipt = backend(executable_, operation, context)
+                if operation == "trial":
+                    receipt["load"].update(offered_rate=context["offered_rate"], latency_ns=[30, 40],
+                                           committed_rows=2, cpu_ns=80, wal_bytes=40, cpu_end_ns=80)
+                    if "seal" in receipt:
+                        receipt["seal"]["cpu_with_seal_ns"] = 90
+                return receipt
+
+            spec = {**long_spec(dict(workload_stages(700.0, 100))["P1"]), "reuse_sessions": True, "fresh_clones": True}
+            spec["schedule"] = spec["schedule"][:1]
+            with (patch.dict(os.environ, {"TYN_S006_BACKEND": str(executable)}),
+                  patch("s006_driver.run_backend", side_effect=measured),
+                  patch("s006_driver.verify_report", side_effect=lambda report, output, context:
+                        "mismatch" if context["mode"] == "key" else "match")):
+                stage("driver", root, self.common, "calibration", {"mode": "off"}, 10, {}, self.call)
+                done = stage("driver", root, {**self.common, "rehearsal": True}, "P1-long", spec, 10, {}, self.call)
+            self.assertEqual({leg["mode"]: leg["outcome"] for leg in done["legs"]},
+                             {"off": "verified", "log": "verified", "key": "wrong"})
 
     def test_raw_reference_leg_must_match_bound_run(self):
         with tempfile.TemporaryDirectory() as tmp:
