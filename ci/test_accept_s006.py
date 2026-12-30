@@ -386,7 +386,9 @@ class Runner(unittest.TestCase):
             sent = {request["stage"]: request for request in driver.requests}
             self.assertEqual((sent["P1-long"]["duration_seconds"], len(sent["P1-long"]["schedule"])), (300, 5))
             self.assertNotIn("P1-long", sent["analysis"]["inputs"])
-            self.assertEqual(observed["cheaper_ledger_check"], {"rows": ["median commit time"], "state": state})
+            check = observed["cheaper_ledger_check"]
+            self.assertEqual((check["rows"], check["state"]), (["median commit time"], state))
+            self.assertIn("without the seal", check["note"])
             self.assertEqual(observed["provisional_decision"],
                              "switch_to_key_ledger" if state == "held" else "continue_without_claim", observed)
 

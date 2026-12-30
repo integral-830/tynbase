@@ -454,7 +454,9 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
                     state = "held" if set(rows) <= set(dearer_log(long["legs"])) else "turned round"
                 except (Stop, OSError, ValueError, KeyError, TypeError):
                     state = "missing or broken"
-                ledger_check = {"rows": rows, "state": state}
+                ledger_check = {"rows": rows, "state": state,
+                                "note": "The 300 s legs are not sealed: their CPU per committed row is the CPU of "
+                                        "the commits without the seal. The 120 s figure it checks includes the seal."}
             if name in LOSERS:  # it lost that case only; the run goes on
                 for mode in phase.get("ruled_out", []):
                     if mode == "off":  # no baseline for this case
