@@ -20,11 +20,11 @@ seed_for_pair_schedule = 20260926
 
 [profiles.P1]
 touched_keys = 100
-clients = 8
+clients = 32
 offered_rate_fraction_of_uncaptured_maximum = 0.70
 rate_requires_calibration = true
 # A single calibrated rate is shared across all five modes on the same host class.
-# P1 offers this fraction of the 8-client uncaptured maximum, which may be limited by latency and not by the server.
+# P1 offers this fraction of the uncaptured maximum, measured with 8 clients and offered with 32. It may be limited by latency and not by the server.
 # P1D writes are not timed and have no rate.
 rate_per_second_source = "uncaptured_saturation_calibration"
 duration_seconds = 300
