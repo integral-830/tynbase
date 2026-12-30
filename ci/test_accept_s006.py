@@ -117,6 +117,21 @@ class Runner(unittest.TestCase):
         self.assertEqual((sent["P1"]["clients_per_trial"], sent["P1D-8"]["schedule"]), (32, schedule(100)[:2]))
         self.assertTrue(all(request["first_look"] for request in driver.requests))
 
+    def test_a_losing_case_over_900_seconds_is_lost_and_the_run_goes_on(self):
+        for mode, deadline, incomplete in (("append", 900 * 10**9, False), ("off", 900 * 10**9, False),
+                                           ("summary", 10**6, False), ("log", 10**6, True)):
+            def vary(sent, result, _directory):
+                if sent["stage"] == "wide_rows":
+                    for leg in result["legs"]:
+                        if leg["mode"] == mode:
+                            leg.update(outcome="censored", deadline_ns=deadline)
+
+            observed, _ = self.measure(Driver(vary))
+            if incomplete:
+                self.assertIn("losing-case evidence is incomplete", observed["reason"])
+            else:
+                self.assertEqual(observed["censored_and_lost"], {"wide_rows": [mode]})
+
     def test_only_a_rehearsal_may_have_a_short_p1_leg(self):
         def short(sent, result, _directory):
             if sent["stage"] == "P1":

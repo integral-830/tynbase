@@ -144,6 +144,10 @@ def seal(directory):
     (directory / "SHA256SUMS").write_text("".join(files), encoding="utf-8")
 
 
+# The exit status of a run that stopped because the first pair of a stage was broken.
+BROKEN, BROKEN_EXIT = "broken first pair", 5
+
+
 def set_aside(path):
     """Keep an earlier attempt's file under a new name. Nothing is overwritten."""
     number_ = 1
@@ -186,6 +190,8 @@ def stage(driver, root, common, name, spec, timeout, report, run=run_driver, res
         raise ValueError("receipt does not identify its request")
     if actual["status"] in ("pending", "inconclusive", "unfinished", "mismatch"):
         summary["status"] = actual["status"]
+        if actual.get("broken"):
+            raise Stop("unfinished", f"{BROKEN}: {name}, {actual['reason']}")
         raise Stop("inconclusive" if actual["status"] == "pending" else actual["status"], f"{name} evidence is {actual['status']}")
     if actual["status"] != "recorded" or actual.get("cleanup") != "complete":
         raise Stop("unfinished", f"{name} cleanup is unconfirmed")
@@ -207,6 +213,9 @@ def stage(driver, root, common, name, spec, timeout, report, run=run_driver, res
                 if type(leg["committed"]) is not int or leg["committed"] < 100_000:
                     raise Stop("inconclusive", "P1 p99 needs at least 100000 commits per leg")
     summary["status"] = "recorded"
+    if actual.get("rerun"):
+        summary["rerun_pairs"] = [{"pair": record["pair"], "modes_that_skipped": record["modes_that_skipped"]}
+                                  for record in actual["rerun"]]
     return actual
 
 
@@ -303,6 +312,9 @@ def decide(analysis, correct, unusable, ineligible, seal_pairs, host="H1"):
     eligible, reasons = {}, {}
     for method in ("log", "key"):
         m = metrics[method]
+        if not m:
+            eligible[method], reasons[method] = False, {"P1": "a leg of it was not verified"}
+            continue
         means = {name: upper(m[name], 1.05) for name in ("mean_off", "cpu_off")}
         # The p99 step rule fails only with an interval wholly above the limit.
         p99 = bounds(m["p99_off"], 0)[0] <= 1.05
@@ -340,7 +352,7 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
         attempted = True
         pilot = stage(driver, directory, common, "calibration", {"mode": "off"}, timeout, report, run)
         rate = number(pilot["maximum_commits_per_second"], 1) * 0.70
-        unusable, ineligible, losing_incomplete = set(), set(), set()
+        unusable, ineligible, losing_incomplete, lost = set(), set(), set(), {}
         seen = set()
         for name, spec in workload_stages(rate, seal_pairs):
             phase = stage(driver, directory, common, name,
@@ -350,7 +362,12 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
                     raise ValueError("trial reused across phases")
                 seen.add(leg["attempt"])
                 if name in LOSERS:
-                    if leg["outcome"] != "verified":
+                    # Founder's decision: a method over the time limit, or one that skips on its own account,
+                    # has lost that case. It is reported, and the run goes on.
+                    if leg["outcome"] == "censored" and (leg["deadline_ns"] >= LOSER_LIMIT_NS
+                                                         or leg["mode"] not in ("off", "log")):
+                        lost.setdefault(name, []).append(leg["mode"])
+                    elif leg["outcome"] != "verified":
                         losing_incomplete.add(name)
                     continue
                 mode = leg["mode"]
@@ -375,6 +392,7 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
                           "no_speed_evidence": sorted(unusable)},
                          timeout, report, run)
         result = decide(analysis["bounds"], correct, unusable, ineligible, seal_pairs, common.get("host", "H1"))
+        result["censored_and_lost"] = {name: sorted(set(modes)) for name, modes in lost.items()}
     except Stop as error:
         result.update(status=error.status, reason=str(error))
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError,
@@ -401,6 +419,8 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
         result.update(status="unfinished", reason="measured receipts changed", provisional_decision=None)
     return result
 
+
+LOSER_LIMIT_NS = 900 * 10**9
 
 FIRST_LOOK = "first look: not a gate, no verdict, no choice of method"
 
@@ -571,7 +591,7 @@ def main(args):
             result.update(status="unfinished", reason="could not seal the evidence", provisional_decision=None)
             write(summary, {**common, **result, "stages": report})
     print(json.dumps({"status": result["status"], "host": options.host, "results": str(folder)}))
-    return EXIT[result["status"]]
+    return BROKEN_EXIT if result.get("reason", "").startswith(BROKEN) else EXIT[result["status"]]
 
 
 if __name__ == "__main__":

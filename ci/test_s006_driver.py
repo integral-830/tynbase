@@ -143,6 +143,66 @@ class Driver(unittest.TestCase):
             with self.assertRaisesRegex(Stop, "other settings"):
                 stage("driver", root, self.common, "P1D-1", {**spec, "trials": 8}, 10, {}, self.call, resume=True)
 
+    def p1(self, skip, pairs=3, environment=None):
+        """Run P1 with a backend that skips a request wherever skip(pair, mode, try) says so."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        executable = root / "backend"
+        executable.touch(mode=0o700)
+        backend, tries = Backend(), {}
+
+        def measured(executable_, operation, context):
+            receipt = backend(executable_, operation, context)
+            if operation == "trial":
+                key = context["pair"], context["mode"]
+                tries[key] = tries.get(key, 0) + 1
+                receipt["load"].update(offered_rate=context["offered_rate"], latency_ns=[30, 40],
+                                       committed_rows=2, cpu_ns=80, wal_bytes=40, cpu_end_ns=80)
+                if "seal" in receipt:
+                    receipt["seal"]["cpu_with_seal_ns"] = 90
+                if skip(*key, tries[key]):
+                    receipt["load"] = {"outcome": "censored", "deadline_ns": 1_000_000}
+                    receipt.pop("seal", None)
+            return receipt
+
+        marked = {**self.common, "first_look": True, "rehearsal": True}
+        spec = {"trials": 1, "schedule": schedule(pairs), "fresh_clones": True, "reuse_sessions": True,
+                "offered_rate": 700, "clients_per_trial": 32}
+        with (patch.dict(os.environ, {"TYN_S006_BACKEND": str(executable), **(environment or {})}),
+              patch("s006_driver.run_backend", side_effect=measured)):
+            stage("driver", root, self.common, "calibration", {"mode": "off"}, 10, {}, self.call)
+            done = stage("driver", root, marked, "P1", spec, 10, {}, self.call)
+        return done, tries
+
+    def test_a_skipped_request_reruns_the_whole_pair_and_keeps_both(self):
+        done, tries = self.p1(lambda pair, mode, attempt: (pair, mode, attempt) == (2, "log", 1))
+        self.assertEqual([tries[2, mode] for mode in MODES], [2] * len(MODES))
+        self.assertEqual([(record["pair"], record["modes_that_skipped"]) for record in done["rerun"]], [(2, ["log"])])
+        self.assertEqual(len(done["rerun"][0]["legs"]), len(MODES))
+        self.assertEqual({leg["outcome"] for leg in done["legs"]}, {"verified"})
+        self.assertEqual(done["discarded"], [])
+
+    def test_a_mode_that_skips_in_two_attempts_gets_no_more_and_the_others_go_on(self):
+        done, tries = self.p1(lambda pair, mode, attempt: mode == "key" and pair > 1)
+        self.assertEqual([tries[2, "off"], tries[3, "off"]], [2, 1])
+        self.assertEqual([leg["outcome"] for leg in done["legs"] if leg["mode"] == "key"],
+                         ["verified", "censored", "censored"])
+
+    def test_no_more_than_two_reruns_in_a_stage(self):
+        done, _ = self.p1(lambda pair, mode, attempt: attempt == 1 and (pair, mode) in
+                          ((2, "log"), (3, "key"), (4, "append")), pairs=4)
+        self.assertEqual(len(done["rerun"]), 2)
+        self.assertEqual([leg["mode"] for leg in done["legs"] if leg["outcome"] == "censored"], ["append"])
+
+    def test_a_broken_first_pair_stops_the_stage_with_its_own_message(self):
+        with self.assertRaisesRegex(Stop, "broken first pair: P1, the first pair is broken in log"):
+            self.p1(lambda pair, mode, attempt: (pair, mode) == (1, "log"))
+
+    def test_no_leg_starts_after_the_time_limit(self):
+        with self.assertRaisesRegex(Stop, "evidence is pending"):
+            self.p1(lambda *_: False, environment={"TYN_S006_STOP_AT": "1"})
+
     def test_a_short_first_look_rehearsal_gets_past_the_first_p1_leg(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

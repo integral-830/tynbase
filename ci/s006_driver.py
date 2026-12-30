@@ -216,13 +216,18 @@ def marks():
         (folder / "timed").unlink(missing_ok=True)
 
 
-def finished_pairs(directory):
-    """Pairs that one earlier session finished in every mode. A part of a pair is never carried over."""
-    sessions = {}
-    for path in sorted(directory.glob("*/leg.json")):
-        saved = json.loads(path.read_text())
-        sessions.setdefault((saved["leg"]["pair"], saved["session"]), {})[saved["leg"]["mode"]] = saved["leg"]
-    return {pair: legs for (pair, _), legs in sessions.items() if set(legs) == set(MODES)}
+def keep(path, value):
+    """Write a record whole: a killed run leaves the .part file, never half a record."""
+    part = path.with_suffix(".part")
+    with part.open("w") as stream:
+        json.dump(value, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    part.rename(path)
+
+
+class Broken(RuntimeError):
+    """The first pair of a stage cannot be trusted. Nothing about speed is looked at."""
 
 
 def run_leg(backend, request, pair, mode, directory, seen):
@@ -316,28 +321,55 @@ def workload(backend, request, directory):
                 "seal_request", "durable_report_fsynced", "outside_timer"):
         raise ValueError("the seal clock does not match the BM-03 contract")
     seen = set()
-    done, session, legs = finished_pairs(directory), uuid.uuid4().hex, []
+    paced = request["stage"] in ("P1", "unrelated_writes")
+    pairs = directory / "pairs"
+    pairs.mkdir(exist_ok=True)
+    tries = [json.loads(path.read_text()) for path in sorted(pairs.glob("*.json"))]
+    done = {record["pair"]: record["legs"] for record in tries if record["accepted"]}
+    skipped = {mode: sum(skips(record["legs"], mode) for record in tries) for mode in MODES}
+    legs = []
     for pair, order in enumerate(plan, 1):
-        if pair in done:
-            legs.extend(done[pair][mode] for mode in order)
-            continue
-        for mode in order:
-            with marks():
-                started = time.monotonic()
-                leg = run_leg(backend, request, pair, mode, directory, seen)
-                leg["leg_seconds"] = round(time.monotonic() - started, 1)
-            # Written last: a folder with leg.json is a finished leg and is not changed again.
-            part = directory / leg["attempt"] / "leg.part"
-            with part.open("x") as stream:
-                json.dump({"session": session, "leg": leg}, stream)
-                stream.flush()
-                os.fsync(stream.fileno())
-            part.rename(part.with_name("leg.json"))
-            legs.append(leg)
-    used = {leg["attempt"] for leg in legs}
-    # An interrupted leg, or one of a part pair that was run again, stays on disk and is named here.
-    discarded = sorted(path.name for path in directory.iterdir() if path.is_dir() and path.name not in used)
-    return {"legs": legs, "discarded": discarded}
+        while pair not in done:
+            measured = []
+            for mode in order:
+                stop_at = os.environ.get("TYN_S006_STOP_AT")
+                if stop_at and time.time() >= float(stop_at):
+                    raise Pending("the time limit of this server pair is reached")
+                with marks():
+                    started = time.monotonic()
+                    leg = run_leg(backend, request, pair, mode, directory, seen)
+                    leg["leg_seconds"] = round(time.monotonic() - started, 1)
+                # Written last: a folder with leg.json is a finished leg and is not changed again.
+                keep(directory / leg["attempt"] / "leg.json", leg)
+                measured.append(leg)
+            # Founder's rule for a skipped request: the whole pair again, at most twice in a stage. A mode
+            # that skipped in two attempts gets no more: that is its own cost.
+            now = [mode for mode in MODES if paced and skips(measured, mode)]
+            for mode in now:
+                skipped[mode] += 1
+            again = any(skipped[mode] < 2 for mode in now) and sum(not record["accepted"] for record in tries) < 2
+            record = {"pair": pair, "accepted": not again, "modes_that_skipped": now, "legs": measured}
+            keep(pairs / f"{len(tries) + 1:04}.json", record)
+            tries.append(record)
+            if not again:
+                done[pair] = measured
+        if pair == 1:
+            broken = sorted({leg["mode"] for leg in done[1] if leg["outcome"] == "wrong"
+                             or (leg["outcome"] != "verified" and request["stage"] in ("P1", "P1D-1", "P1D-8"))})
+            if broken:
+                raise Broken("the first pair is broken in " + ", ".join(broken))
+        legs.extend(done[pair])
+    used = {leg["attempt"] for record in tries for leg in record["legs"]}
+    # An interrupted leg, or one of a pair that was not finished, stays on disk and is named here.
+    discarded = sorted(path.name for path in directory.iterdir()
+                       if path.is_dir() and path != pairs and path.name not in used)
+    return {"legs": legs, "rerun": [record for record in tries if not record["accepted"]], "discarded": discarded}
+
+
+def skips(legs, mode):
+    """Whether the leg of this mode was censored for a skipped request, not for running out of time."""
+    return any(leg["mode"] == mode and leg["outcome"] == "censored" and leg["deadline_ns"] < WORKLOAD_LIMIT_S * 10**9
+               for leg in legs)
 
 
 def run_backend(executable, operation, request):
@@ -437,13 +469,16 @@ def measured_bounds(rows):
     p1 = rows["P1"]
     p1d = [rows[name] for name in ("P1D-1", "P1D-8")]
     if (len(p1) != 30 or any(len(block) not in (100, 200, 400) for block in p1d)
-            or any(row[mode]["outcome"] != "verified" for row in p1 for mode in ("off", "log", "key"))
+            or any(row[mode]["outcome"] != "verified" for row in p1 for mode in ("off", "log"))
             or any(row["off"]["outcome"] != "verified" for block in p1d for row in block)):
         raise Pending("complete verified P1 and P1D pairs are required for analysis")
     unavailable = {mode for block in (p1, *p1d) for row in block for mode in MODES
                    if row[mode]["outcome"] != "verified"}
     methods = {}
     for mode in ("log", "key"):
+        if any(row[mode]["outcome"] != "verified" for row in p1):
+            methods[mode] = {}  # ruled out: decide() reads no figure of it
+            continue
         methods[mode] = {
             result: load_ratio([(row[mode][metric], row["off"][metric]) for row in p1])
             for result, metric in (("mean_off", "mean_ns"), ("p99_off", "p99_ns"), ("cpu_off", "cpu_per_commit"))
@@ -656,6 +691,8 @@ def main(args):
     receipt = {"format": FORMAT, "request_sha256": sha(path)}
     try:
         receipt.update(run_stage(request, path.parent, os.environ.get("TYN_S006_BACKEND")), status="recorded")
+    except Broken as error:
+        receipt.update(status="unfinished", reason=str(error), broken=True)
     except Pending as error:
         receipt.update(status="pending", reason=str(error))
     except ValueError as error:
