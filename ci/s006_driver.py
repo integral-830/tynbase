@@ -377,8 +377,24 @@ def workload(backend, request, directory):
     # An interrupted leg, or one of a pair that was not finished, stays on disk and is named here.
     discarded = sorted(path.name for path in directory.iterdir()
                        if path.is_dir() and path != pairs and path.name not in used)
-    return {"legs": legs, "rerun": [record for record in tries if not record["accepted"]], "discarded": discarded,
+    return {**({"seal_look": seal_look(done)} if request["stage"] == "P1D-1" else {}),
+            "legs": legs, "rerun": [record for record in tries if not record["accepted"]], "discarded": discarded,
             "ruled_out": [mode for mode in MODES if skipped[mode] >= 2]}
+
+
+def seal_look(done):
+    """At a planned look, the rivals whose 0.50x seal ratio is not yet decided: more pairs are due."""
+    if len(done) not in (100, 200, 400):
+        return None
+    rows = [{leg["mode"]: leg for leg in legs} for legs in done.values()]
+    undecided = []
+    for rival in RIVALS:
+        if all(row[mode]["outcome"] == "verified" for row in rows for mode in ("log", rival)):
+            low, high = bootstrap([(row["log"]["seal_ns"], row[rival]["seal_ns"]) for row in rows], p95_ratio,
+                                  corrected_looks=True)
+            if low <= 0.50 < high:
+                undecided.append(rival)
+    return {"pairs": len(rows), "undecided": undecided, "next": {100: 200, 200: 400}.get(len(rows)) if undecided else None}
 
 
 def skips(legs, mode):

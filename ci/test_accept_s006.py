@@ -364,6 +364,18 @@ class Runner(unittest.TestCase):
             self.assertEqual(observed["provisional_decision"],
                              "switch_to_key_ledger" if state == "held" else "continue_without_claim", observed)
 
+    def test_a_wrong_leg_of_the_long_check_rules_its_method_out(self):
+        def vary(sent, result, _directory):
+            if sent["stage"] in ("P1", "P1-long"):
+                for leg in result["legs"]:
+                    if leg["mode"] == "log":
+                        leg["median_ns"] = 40
+            if sent["stage"] == "P1-long":
+                next(leg for leg in result["legs"] if leg["mode"] == "log")["outcome"] = "wrong"
+
+        observed, _ = self.measure(Driver(vary))
+        self.assertFalse(observed["eligible"]["log"], observed)
+
     def test_pending_stage_does_not_become_a_pass(self):
         def vary(sent, result, _directory):
             if sent["stage"] == "P1":

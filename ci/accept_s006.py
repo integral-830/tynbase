@@ -424,6 +424,8 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
                     long = stage(driver, directory, common, "P1-long",
                                  {"reuse_sessions": True, "fresh_clones": True, **long_spec(spec)}, timeout, report,
                                  run, recorded=joined)
+                    # A wrong verdict rules its method out, here as anywhere.
+                    ineligible.update(leg["mode"] for leg in long["legs"] if leg["outcome"] == "wrong")
                     if any(leg["outcome"] != "verified" for leg in long["legs"]):
                         raise ValueError("a long leg is not verified")
                     # Judged on the rows that set the check off.
@@ -544,13 +546,16 @@ def pair_run(driver, directory, common, options, timeout, report, run=run_driver
             if options.sample_pairs and name.startswith("P1D-"):
                 specs[name]["schedule"] = specs[name]["schedule"][:options.sample_pairs]
             phase = step(name, {"reuse_sessions": True, "fresh_clones": True, **specs[name]})
+            if look := phase.get("seal_look"):
+                result["seal_look"] = look  # before the servers go: --resume with --seal-pairs of "next"
             if name == "P1" and dearer_log(phase["legs"]):
                 extra = long_spec(specs[name])
                 if options.p1_seconds < P1_SECONDS or options.p1_warmup < P1_WARMUP:  # rehearsal
                     extra.update(duration_seconds=options.p1_seconds, warmup_seconds=options.p1_warmup)
                 try:
                     step("P1-long", {"reuse_sessions": True, "fresh_clones": True, **extra})
-                except Stop:  # missing or broken blocks the switch at --join, not the pair's P1
+                # Missing or broken blocks the switch at --join; it must not cost the pair its P1.
+                except (Stop, OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
                     pass
         result.update(status="inconclusive", reason=pair_recorded(options.pair))
     except Stop as error:
@@ -797,7 +802,8 @@ def main(args):
         except (OSError, ValueError):
             result.update(status="unfinished", reason="could not seal the evidence", provisional_decision=None)
             write(summary, {**common, **result, "stages": report})
-    print(json.dumps({"status": result["status"], "host": options.host, "results": str(folder)}))
+    print(json.dumps({"status": result["status"], "host": options.host, "results": str(folder),
+                      **({"seal_look": result["seal_look"]} if "seal_look" in result else {})}))
     return BROKEN_EXIT if result.get("reason", "").startswith(BROKEN) else EXIT[result["status"]]
 
 

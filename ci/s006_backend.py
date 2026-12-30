@@ -547,7 +547,7 @@ def verify_report_on_host(cell, pg_bin, directory, context, stamp, clone_start):
     request = {
         "port": cell.port, "pg_bin": str(pg_bin), "handoff_dir": handoff, "wait": wait, "scripts": scripts,
         "binding": {**stamp, "mode": mode, **{key: context[key] for key in ("sha", "host_facts_sha256")}},
-        "trial": {"case": None, "profile": context["stage"], "pair": context.get("pair"),
+        "trial": {"case": None, "profile": verifier_profile(context["stage"]), "pair": context.get("pair"),
                   "fixture_seed": context.get("fixture_seed", 20260926),
                   "load_seed": load_seed(context, int(directory.name)),
                   "rows": {table: export["rows"] for table, export in context["before_export"].items()},
@@ -580,6 +580,11 @@ def copy_raw(path, target):
 def counted_update(table, assignment, predicate, count):
     return (f"WITH changed AS (UPDATE public.{table} SET {assignment} WHERE {predicate} RETURNING 1)\n"
             f"SELECT 1 / (count(*) = {count})::integer FROM changed;\n")
+
+
+def verifier_profile(stage):
+    """P1-long is the P1 workload with longer legs: the verifier knows it as P1."""
+    return "P1" if stage == "P1-long" else stage
 
 
 def load_seed(request, index):

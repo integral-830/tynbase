@@ -9,8 +9,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from accept import Stop
-from accept_s006 import MODES, long_spec, schedule, sha, stage, workload_stages
-from s006_driver import (WORKLOADS, stage_modes, stage_rows, Pending, main, measured_bounds, p1_metrics, reference_ratio, seal_bounds,
+from accept_s006 import RIVALS, MODES, long_spec, schedule, sha, stage, workload_stages
+from s006_driver import (WORKLOADS, seal_look, stage_modes, stage_rows, Pending, main, measured_bounds, p1_metrics, reference_ratio, seal_bounds,
                         seal_time, verify_report, reference_evidence)
 
 
@@ -516,6 +516,16 @@ class Driver(unittest.TestCase):
                     spec = {**spec, "schedule": spec["schedule"][:1], "reuse_sessions": True, "fresh_clones": True}
                     done = stage("driver", root, common, name, spec, 10, {}, self.call)
                     self.assertEqual([leg["mode"] for leg in done["legs"]], spec["schedule"][0], name)
+
+    def test_a_look_asks_for_more_pairs_only_while_the_seal_ratio_is_undecided(self):
+        for log, rival, undecided, more in ((100, 200, [], None), (100, 100, [], None),
+                                            (None, 200, list(RIVALS), 200)):
+            done = {pair: [{"mode": mode, "outcome": "verified",
+                            "seal_ns": rival if mode != "log" else log or (120 if pair < 5 else 90)}
+                           for mode in MODES[1:]] for pair in range(100)}
+            look = seal_look(done)
+            self.assertEqual((look["undecided"], look["next"]), (undecided, more), (log, rival, look))
+        self.assertIsNone(seal_look({1: []}))
 
     def test_raw_reference_leg_must_match_bound_run(self):
         with tempfile.TemporaryDirectory() as tmp:

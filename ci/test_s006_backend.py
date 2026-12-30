@@ -12,7 +12,7 @@ from unittest.mock import patch
 import s006_backend
 from accept_s006 import sha
 from s006_driver import TRIAL_LIMIT_S, VERIFIER_WAIT_LIMIT_S, WORKLOAD_LIMIT_S
-from s006_backend import (DATABASE, Pending, attempt_after, verify_on_host, workload_policy, cleanup, ledger_command, measured_cell,
+from s006_backend import (verifier_profile, DATABASE, Pending, attempt_after, verify_on_host, workload_policy, cleanup, ledger_command, measured_cell,
                           pgbench_command, pgbench_samples, references, reserve, run_trial, owned_resources)
 
 
@@ -192,6 +192,10 @@ class MeasuredBackend(unittest.TestCase):
                     else:
                         self.assertEqual(run_trial(context, Path(tmp))["load"],
                                          {"outcome": "censored", "deadline_ns": 900 * 10**9})
+
+    def test_the_long_check_reaches_the_verifier_as_p1(self):
+        self.assertEqual([verifier_profile(stage) for stage in ("P1-long", "P1", "P1D-1", "wide_rows")],
+                         ["P1", "P1", "P1D-1", "wide_rows"])
 
     def test_ledger_seal_fences_writers_before_committing_marker(self):
         with tempfile.TemporaryDirectory() as tmp:
