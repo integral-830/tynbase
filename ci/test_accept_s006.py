@@ -181,7 +181,7 @@ class Runner(unittest.TestCase):
             ["calibration", "P1", "P1D-1", "P1D-8", "wide_rows", "hot_key", "unrelated_writes", "analysis", "cleanup"],
         )
         self.assertEqual(driver.requests[1]["offered_rate"], 700)
-        self.assertEqual(driver.requests[1]["warmup_seconds"], 60)
+        self.assertEqual(driver.requests[1]["warmup_seconds"], 30)
         self.assertEqual([r["trials"] for r in driver.requests[2:4]], [1, 8])
         for request in driver.requests[2:4]:
             self.assertEqual(request["seal_start"], "seal_request")
