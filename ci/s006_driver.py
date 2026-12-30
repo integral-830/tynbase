@@ -59,9 +59,12 @@ from accept import SMALL_HOSTS
 from accept_baseline import paired_durations, p95_ratio
 from accept_s006 import DIGEST, FORMAT, LOSERS, MODES, PROFILE_SEED, RIVALS, artifacts, number, schedule, sha
 
-WORKLOADS = ("P1", "P1D-1", "P1D-8", *LOSERS)
+WORKLOADS = ("P1", "P1-seal", "P1D-1", "P1D-8", *LOSERS)
 # P1-long is P1 at 300 s after 60 s, for the check of a ledger that looks cheaper than the log.
-P1_STAGES = ("P1", "P1-long")
+P1_STAGES = ("P1", "P1-seal", "P1-long")
+# The product reads at most 64 MiB of log evidence, which a timed P1 leg passes: these legs are not sealed.
+# CPU per row with the seal comes from P1-seal, the same profile with 100,000 commits.
+UNSEALED = ("P1", "P1-long")
 
 
 def stage_modes(stage):
@@ -69,7 +72,8 @@ def stage_modes(stage):
     return ("off", "log", "key") if stage == "P1-long" else MODES[1:] if stage.startswith("P1D-") else MODES
 # Their writes are not timed and the profile gives them no rate.
 UNPACED = ("P1D-1", "P1D-8", "hot_key")
-OUTCOMES = ("verified", "wrong", "censored")
+# "lost" and "unchecked" are results of a losing case only: see run_trial in s006_backend.
+OUTCOMES = ("verified", "wrong", "censored", "lost", "unchecked")
 # One trial call holds the longest workload (900 s), the seal and the longest verifier wait.
 WORKLOAD_LIMIT_S = 900
 VERIFIER_WAIT_LIMIT_S = 900
@@ -106,7 +110,8 @@ def outcome(observation):
     if state not in OUTCOMES:
         raise ValueError("invalid trial outcome")
     return {"outcome": state, **({"deadline_ns": integer(observation["deadline_ns"], 1)}
-                                if state == "censored" else {})}
+                                if state == "censored" else {}),
+            **({"reason": str(observation["reason"])} if state in ("lost", "unchecked") else {})}
 
 
 def p1_metrics(request, load, seal):
@@ -255,10 +260,14 @@ def run_leg(backend, request, pair, mode, directory, seen):
         write(output / "load.json", load)
         leg.update(outcome(load))
         sealed = None
-        if leg["outcome"] == "verified" and mode != "off":
+        if leg["outcome"] == "verified" and mode != "off" and request["stage"] not in UNSEALED:
             sealed = observed["seal"]
             write(output / "seal.json", sealed)
             leg.update(outcome(sealed))
+            if leg["outcome"] in ("lost", "unchecked") and request["stage"] not in LOSERS:
+                raise ValueError("only a losing case can end a seal this way")
+            if leg["outcome"] == "unchecked":
+                leg["seal_ns"] = integer(sealed["fsynced_ns"], 1) - integer(sealed["seal_request_ns"], 1)
             if leg["outcome"] == "verified":
                 reports = sealed["reports"]
                 if len(reports) != request["trials"]:
@@ -268,10 +277,7 @@ def run_leg(backend, request, pair, mode, directory, seen):
                             or clones[index].rsplit("/", 1)[-1] != report["attempt"]):
                         raise Pending("a durable report identifies another trial")
                     if verify_report(report, output / str(index), context) != "match":
-                        if request["stage"] != "P1-long":
-                            raise ValueError("a verified leg has an independent mismatch")
-                        # The check has no other way to hold a verdict against a method: the leg is kept as wrong.
-                        leg["outcome"] = "wrong"
+                        raise ValueError("a verified leg has an independent mismatch")
         if leg["outcome"] == "verified":
             if request["stage"] in P1_STAGES:
                 if sealed is not None:
@@ -371,7 +377,7 @@ def workload(backend, request, directory):
         if pair == 1:
             # Never because a capture mode is slow: that is its own result, not a fault of the run.
             broken = sorted({leg["mode"] for leg in done[1]
-                             if (leg["outcome"] == "wrong" and request["stage"] != "P1-long")
+                             if leg["outcome"] == "wrong"
                              or (leg["mode"] == "off" and leg["outcome"] != "verified"
                                  and request["stage"] in (*P1_STAGES, "P1D-1", "P1D-8"))})
             if broken:
@@ -509,17 +515,17 @@ def values(rows, mode, name):
 
 
 def measured_bounds(rows):
-    p1 = rows["P1"]
+    p1, short = rows["P1"], rows["P1-seal"]  # short: the sealed legs of the same profile
     # One branch decides the 2,000 ms limit and the 0.50x ratio. Eight branches are only reported.
     p1d, eight = [rows["P1D-1"]], rows["P1D-8"]
-    if (len(p1) != 30 or len(p1d[0]) not in (100, 200, 400) or len(eight) != 20
-            or any(row["off"]["outcome"] != "verified" for row in p1)):
+    if (len(p1) != 30 or len(short) != 30 or len(p1d[0]) not in (100, 200, 400) or len(eight) != 20
+            or any(row["off"]["outcome"] != "verified" for row in (*p1, *short))):
         raise Pending("complete verified P1 and P1D pairs are required for analysis")
-    unavailable = {mode for block in (p1, *p1d) for row in block for mode, leg in row.items()
+    unavailable = {mode for block in (p1, short, *p1d) for row in block for mode, leg in row.items()
                    if leg["outcome"] != "verified"}
     methods = {}
     for mode in ("log", "key"):
-        if any(row[mode]["outcome"] != "verified" for row in p1):
+        if any(row[mode]["outcome"] != "verified" for row in (*p1, *short)):
             methods[mode] = {}  # ruled out: decide() reads no figure of it
             continue
         methods[mode] = {
@@ -534,12 +540,12 @@ def measured_bounds(rows):
             effects[rival] = {}
             continue
         jobs = []
-        for row in p1:
+        for row, sealed in zip(p1, short, strict=True):
             off = row["off"]["median_ns"]
             ledger = row[rival]["median_ns"] - off
             log = row["log"]["median_ns"] - off
             jobs.append((ledger / off, log - 0.50 * ledger,
-                         row["log"]["total_cpu_per_row"] - row[rival]["total_cpu_per_row"]))
+                         sealed["log"]["total_cpu_per_row"] - sealed[rival]["total_cpu_per_row"]))
         effects[rival] = {name: bootstrap(list(column), statistics.mean)
                           for name, column in zip(("ledger_increase", "median_contrast_ns",
                                                    "cpu_contrast_ns_per_row"), zip(*jobs), strict=True)}

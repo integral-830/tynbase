@@ -39,8 +39,8 @@ from types import SimpleNamespace
 
 from accept_s002 import clean_head, release_build
 from accept_s003 import CellRun, Remote, attempt_path, checked, recorded_dataset, seed_path, seed_receipt
-from accept_s006 import FORMAT, MODES, PROFILE_SEED, REPORT_BINDING, artifacts, sha
-from s006_driver import (WORKLOAD_LIMIT_S, VERIFIER_WAIT_LIMIT_S, Pending, verify_capture,
+from accept_s006 import FORMAT, LOSERS, MODES, PROFILE_SEED, REPORT_BINDING, artifacts, sha
+from s006_driver import (UNSEALED, WORKLOAD_LIMIT_S, VERIFIER_WAIT_LIMIT_S, Pending, verify_capture,
                          verify_report)
 
 DATABASE = "tyn_orders"
@@ -378,16 +378,21 @@ def ledger_command(request):
     with service.open("x") as output:
         output.write(services)
     reader = {"key": "r2_trigger_ledger", "append": "r2_append_ledger", "summary": "r2_summary_ledger"}[mode]
-    output = subprocess.run(
-        [sys.executable, "-B", f"bench/rivals/{reader}/read.py", "--sealed-service", "sealed",
-         *(["--seed-service", "seed"] if mode == "key" else []),
-         "--catalog", work / "postgresql.capture-catalog.json", "--attempt", attempt, "--generation", "0",
-         "--nonce-file", nonce_path, "--boot-id", boot, "--pool-load-guid", str(guid),
-         "--output", work / "report.json"],
-        text=True, capture_output=True, timeout=240,
-        env={"PATH": f"{pg_bin}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
-             "LC_ALL": "C", "PGSERVICEFILE": str(service)},
-    )
+    try:
+        output = subprocess.run(
+            [sys.executable, "-B", f"bench/rivals/{reader}/read.py", "--sealed-service", "sealed",
+             *(["--seed-service", "seed"] if mode == "key" else []),
+             "--catalog", work / "postgresql.capture-catalog.json", "--attempt", attempt, "--generation", "0",
+             "--nonce-file", nonce_path, "--boot-id", boot, "--pool-load-guid", str(guid),
+             "--output", work / "report.json"],
+            text=True, capture_output=True, timeout=request.get("seal_seconds", 240),
+            env={"PATH": f"{pg_bin}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
+                 "LC_ALL": "C", "PGSERVICEFILE": str(service)},
+        )
+    except subprocess.TimeoutExpired:
+        if "seal_seconds" not in request:
+            raise
+        return {"status": "over_time"}
     if output.returncode:
         if output.returncode == 3 and (work / "report.json").is_file():
             bind_report(work, attempt, mode)
@@ -419,7 +424,8 @@ def host_call(host, operation, request, timeout=None, program="ci/s006_backend.p
 
 def ledger(cell, pg_bin, mode, action, **extra):
     return host_call(cell.host, "_ledger", {"attempt": cell.identity, "port": cell.port,
-                     "pg_bin": str(pg_bin), "mode": mode, "action": action, **extra})
+                     "pg_bin": str(pg_bin), "mode": mode, "action": action, **extra},
+                     timeout=extra["seal_seconds"] + 60 if "seal_seconds" in extra else None)
 
 
 def measured_clock():
@@ -515,12 +521,12 @@ def verify_on_host(request):
     return {"status": "answered", "folder": str(source)}
 
 
-def read_report(cell, directory, context):
+def read_report(cell, directory, context, seconds=90):
     """Copy the durable report and its publication binding to the load host."""
     path = directory / "report.json"
     command = cell.host.command("cat", "--", cell.socket.parent / "report.json")
     with path.open("xb") as report:
-        subprocess.run(command, check=True, stdout=report, stderr=subprocess.DEVNULL, timeout=90)
+        subprocess.run(command, check=True, stdout=report, stderr=subprocess.DEVNULL, timeout=seconds)
         report.flush()
         os.fsync(report.fileno())
     stamp = {"run_id": context["run_id"], "attempt": cell.identity, "report_sha256": sha(path)}
@@ -584,8 +590,8 @@ def counted_update(table, assignment, predicate, count):
 
 
 def verifier_profile(stage):
-    """P1-long is the P1 workload with longer legs: the verifier knows it as P1."""
-    return "P1" if stage == "P1-long" else stage
+    """P1-seal and P1-long are the P1 workload with another length: the verifier knows them as P1."""
+    return "P1" if stage in ("P1-seal", "P1-long") else stage
 
 
 def load_seed(request, index):
@@ -601,7 +607,7 @@ def workload_policy(request):
         # The scripts skip id 10, which the fixture does not hold.
         return [[1, last]] if last < 10 else [[1, 9], [11, last]]
 
-    if stage in ("P1", "P1-long", "calibration"):
+    if stage in ("P1", "P1-seal", "P1-long", "calibration"):
         orders = {"allowed_ids": rows(101), "goal": step}
     elif stage == "wide_rows":
         orders = {"allowed_ids": rows(1000001), "goal": "pad becomes 2048 letters x; status is unchanged",
@@ -633,6 +639,11 @@ def load(cellspec, request, index, directory, local, parallel):
     pg_bin = load_bin(request)
     seed = load_seed(request, index)
     update_order = counted_update("orders", "status = (coalesce(status, 0) + 1) % 4", "id = :key + (:key >= 10)::integer", 1)
+    if stage == "P1-seal":  # the P1 load with a fixed count, so that the log evidence stays under its limit
+        script.write_text("\\set key random(1, 100)\n" + update_order)
+        command = pgbench_command(pg_bin, local, cellspec.port, script, directory, request["clients_per_trial"], rate,
+                                  ["-t", str(request["transactions_per_client"])], seed)
+        return run_pgbench(command, directory, cellspec)
     if stage in ("P1", "P1-long", "calibration"):
         script.write_text("\\set key random(1, 100)\n" + update_order)
         duration = request.get("duration_seconds", 60)
@@ -692,6 +703,32 @@ def start_cell(stack, context, host, pg_bin, mode, attempt, directory, label):
     return cell, dataset
 
 
+class Lost(RuntimeError):
+    """A losing case: the method did not seal it. A result of that method; the run goes on."""
+
+
+class Unchecked(RuntimeError):
+    """A losing case: sealed, but this runner did not get the report checked."""
+
+
+def seal_log(cell, losing):
+    """SEAL the log cell. In a losing case the product's own refusal of too much evidence is the log's result."""
+    try:
+        cell.command_response("seal", "sealed", timeout=WORKLOAD_LIMIT_S if losing else 240)
+    except TimeoutError:
+        if losing:
+            raise Lost(f"its seal was not finished within {WORKLOAD_LIMIT_S} s") from None
+        raise
+    except RuntimeError:
+        if losing:
+            _, cell.errors = cell.process.communicate(timeout=60)
+            cell.drained = True
+            if b"over the reader's limit" in cell.errors:
+                raise Lost("over the reader's limit: the log cannot verify an attempt above 64 MiB "
+                           "or 1,000,000 frames") from None
+        raise
+
+
 def run_trial(context, directory):
     mode, count = context["mode"], context["trials"]
     leg = identity(context["attempt"])
@@ -748,19 +785,27 @@ def run_trial(context, directory):
                     "offered_rate": context.get("offered_rate"),
                     **{key: sum(sample[key] for sample in loads) for key in ("cpu_ns", "wal_bytes")}}
         if context["stage"] not in ("calibration", "P1", "P1-long", "wide_rows"):
-            required = 100_000 if context["stage"] == "hot_key" else context.get("touched_keys", 10_000)
+            required = (100_000 if context["stage"] == "hot_key"
+                        else context["clients_per_trial"] * context["transactions_per_client"]
+                        if context["stage"] == "P1-seal" else context.get("touched_keys", 10_000))
             if any(len(sample["latency_ns"]) != required for sample in loads):
                 return {"prepared": {"clock": sessions[0][0].clock, "clones": clones},
                         "load": {"outcome": "censored", "deadline_ns": word_time(900)}}
 
+        losing = context["stage"] in LOSERS
+
         def seal(index):
             cell, scratch, output, _, scratch_start = sessions[index]
             if mode == "log":
-                cell.command_response("seal", "sealed")
+                seal_log(cell, losing)
                 stamped = host_call(host, "_publish_log", {"attempt": cell.identity, "port": cell.port})
             else:
                 extra = {} if scratch is None else {"scratch": scratch.identity, "scratch_port": scratch.port}
+                if losing:
+                    extra["seal_seconds"] = WORKLOAD_LIMIT_S
                 stamped = ledger(cell, pg_bin, mode, "seal", **extra)
+                if stamped.get("status") == "over_time":
+                    raise Lost(f"its seal was not finished within {WORKLOAD_LIMIT_S} s")
             if (stamped["clock"] != cell.clock or stamped["clock"] != batch["clock"]
                     or not batch["seal_ns"] <= stamped["seal_ns"] < stamped["fsynced_ns"]):
                 raise ValueError("incomplete or inconsistent measured seal timing")
@@ -777,14 +822,28 @@ def run_trial(context, directory):
             cpu = {"cell_ns": loads[index]["cpu_ns"] + final - loads[index]["cpu_end_ns"],
                    "scratch_ns": scratch_cpu, "helper_ns": helper_cpu}
             private_json(output / "seal-cpu.json", cpu)
-            return stamped["fsynced_ns"], sum(cpu.values()), read_report(cell, output, context)
+            try:
+                copied = read_report(cell, output, context, 600 if losing else 90)
+            except subprocess.TimeoutExpired:
+                if not losing:
+                    raise
+                # The copy is this runner's tooling, not the method: the leg is neither lost nor verified.
+                raise Unchecked("sealed, report not checked: the copy of the report was not done in 600 s",
+                                {"seal_request_ns": batch["seal_ns"], "fsynced_ns": stamped["fsynced_ns"]})
+            return stamped["fsynced_ns"], sum(cpu.values()), copied
 
         result = {"prepared": {"clones": clones, "clock": sessions[0][0].clock}, "load": observed}
-        if mode != "off":
+        if mode != "off" and context["stage"] not in UNSEALED:
             batch = host_call(host, "_clock", {})
             private_json(directory / "seal-batch.json", batch)
+            try:
+                with ThreadPoolExecutor(max_workers=count) as pool:
+                    sealed = list(pool.map(seal, range(count)))
+            except Lost as error:
+                return {**result, "seal": {"outcome": "lost", "reason": str(error)}}
+            except Unchecked as error:
+                return {**result, "seal": {"outcome": "unchecked", "reason": error.args[0], **error.args[1]}}
             with ThreadPoolExecutor(max_workers=count) as pool:
-                sealed = list(pool.map(seal, range(count)))
                 # Only after every seal, so no verifier runs while another trial is still timed.
                 def verify(index):
                     started = time.monotonic()

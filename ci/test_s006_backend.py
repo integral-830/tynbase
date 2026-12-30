@@ -85,6 +85,41 @@ class MeasuredBackend(unittest.TestCase):
                     command = s006_backend.load(SimpleNamespace(port=1), request, 0, Path(tmp), Path(tmp), 1)
                 self.assertEqual("--rate=700.0" in command, paced)
 
+    def test_a_timed_p1_leg_is_not_sealed_and_a_losing_case_seal_ends_as_lost(self):
+        def trial(stage, mode, command=None, stamped=None):
+            def answer(name, _expected, timeout=None):
+                if name == "seal":
+                    self.assertIsNotNone(command, f"{stage} {mode} was sealed")
+                    raise command
+                return {"cpu_ns": 2000}
+
+            process = SimpleNamespace(communicate=lambda timeout: (b"", b"tynbase: evidence read incomplete: "
+                                                                         b"over the reader's limit\n"))
+            cell = SimpleNamespace(identity="a" * 32, clock="boot", port=50123, command_response=answer,
+                                   process=process, clean=lambda: None)
+            context = {"run_id": "b" * 32, "attempt": "a" * 32, "mode": mode, "trials": 1, "stage": stage,
+                       "touched_keys": 2, "offered_rate": 700}
+            with (tempfile.TemporaryDirectory() as tmp,
+                  patch("s006_backend.remote", return_value=(object(), Path("/pg"))),
+                  patch("s006_backend.start_cell", return_value=(cell, "tyn/workers/x")),
+                  patch("s006_backend.tunnel", side_effect=lambda *_: nullcontext()),
+                  patch("s006_backend.ledger", return_value=stamped or {}),
+                  patch("s006_backend.host_call", return_value={"clock": "boot", "seal_ns": 10}),
+                  patch("s006_backend.load", return_value={"latency_ns": [20, 20], "skipped": 0, "cpu_ns": 700,
+                                                           "wal_bytes": 600, "cpu_end_ns": 1500})):
+                return run_trial(context, Path(tmp))
+
+        self.assertNotIn("seal", trial("P1", "log"))
+        for stage, mode, command, stamped, reason in (
+                ("wide_rows", "log", RuntimeError("measurement cell exited early"), None, "over the reader's limit"),
+                ("wide_rows", "log", TimeoutError(), None, "within 900 s"),
+                ("wide_rows", "key", None, {"status": "over_time"}, "within 900 s")):
+            seal = trial(stage, mode, command, stamped)["seal"]
+            self.assertEqual(seal["outcome"], "lost")
+            self.assertIn(reason, seal["reason"])
+        with self.assertRaisesRegex(RuntimeError, "exited early"):  # outside a losing case it is a fault
+            trial("P1D-1", "log", RuntimeError("measurement cell exited early"))
+
     def test_calibration_measures_the_client_counts_of_the_paced_stages(self):
         counts = []
 
@@ -132,7 +167,7 @@ class MeasuredBackend(unittest.TestCase):
 
                 def start(_stack, _context, _host, _pg_bin, mode, attempt, _directory, label):
                     calls.append(("start", mode, label, attempt))
-                    def command(name, _expected):
+                    def command(name, _expected, timeout=None):
                         if name == "seal":
                             calls.append(("seal", attempt))
                             return {"clock": "boot", "seal_ns": 30, "fsynced_ns": 130}

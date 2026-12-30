@@ -264,17 +264,32 @@ class Runner(unittest.TestCase):
         self.assertEqual((result["status"], result["provisional_decision"]), ("match", "continue_with_claim"))
         self.assertEqual(
             [r["stage"] for r in driver.requests],
-            ["calibration", "P1", "P1D-1", "P1D-8", "wide_rows", "hot_key", "unrelated_writes", "analysis", "cleanup"],
+            ["calibration", "P1", "P1-seal", "P1D-1", "P1D-8", "wide_rows", "hot_key", "unrelated_writes",
+             "analysis", "cleanup"],
         )
         self.assertEqual(driver.requests[1]["offered_rate"], 700)
         self.assertEqual(driver.requests[1]["warmup_seconds"], 30)
-        self.assertEqual([r["trials"] for r in driver.requests[2:4]], [1, 8])
-        for request in driver.requests[2:4]:
+        self.assertEqual([r["trials"] for r in driver.requests[3:5]], [1, 8])
+        for request in driver.requests[3:5]:
             self.assertEqual(request["seal_start"], "seal_request")
             self.assertEqual(request["seal_end"], "durable_report_fsynced")
             self.assertEqual(request["seal_form"], "local")
             self.assertEqual(request["oracle_verification"], "outside_timer")
         self.assertEqual(set(driver.requests[-2]["inputs"]), set(report) - {"analysis", "cleanup"})
+
+    def test_a_lost_or_unchecked_losing_case_is_reported_and_the_run_goes_on(self):
+        def vary(sent, result, _directory):
+            if sent["stage"] == "wide_rows":
+                for leg in result["legs"]:
+                    if leg["mode"] == "log":
+                        leg.update(outcome="lost", reason="over the reader's limit")
+                    elif leg["mode"] == "key":
+                        leg.update(outcome="unchecked", reason="sealed, report not checked", seal_ns=5)
+
+        result, _ = self.measure(Driver(vary))
+        self.assertEqual(result["status"], "match", result)
+        self.assertEqual(result["censored_and_lost"]["wide_rows"], {"log": "lost, over the reader's limit"})
+        self.assertEqual(result["sealed_not_checked"]["wide_rows"]["key"]["seal_ns"], 5)
 
     def test_missing_or_censored_seal_cannot_pass_for_the_selected_method(self):
         for stage, mode, censored, decision, status in (

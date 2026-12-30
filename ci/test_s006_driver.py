@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import accept_s006
 import s006_backend
+import s006_driver
 from accept import ROOT as REPO, Stop
 from test_accept_s006 import facts_text
 from accept_s006 import CHECKS, PAIRS, pair_run, main as accept_main, RIVALS, MODES, long_spec, schedule, sha, stage, workload_stages
@@ -90,6 +91,18 @@ class Backend:
             case "references":
                 return {**receipt, "status": "pending"}
         raise AssertionError(operation)
+
+
+BOOTSTRAPS = {}
+
+
+def remembered(rows, estimate, corrected_looks=False, compute=s006_driver.bootstrap):
+    """The joins of one test run judge the same rows many times: each interval is computed once."""
+    held = [cell.cell_contents for cell in getattr(estimate, "__closure__", None) or ()]
+    key = (estimate.__qualname__, repr(held), repr(rows), corrected_looks)
+    if key not in BOOTSTRAPS:
+        BOOTSTRAPS[key] = compute(rows, estimate, corrected_looks)
+    return list(BOOTSTRAPS[key])
 
 
 def made_up_pairs(root, facts=None, choice="log", head="a" * 40):
@@ -192,7 +205,8 @@ class Made:
             return main(["--request", str(request), "--receipt", str(receipt)])
 
         with (patch("accept_s006.ROOT", results), patch("accept_s006.clean_head", return_value=self.head),
-              patch("accept_s006.run_driver", side_effect=call), patch.dict(os.environ), redirect_stdout(printed),
+              patch("accept_s006.run_driver", side_effect=call), patch("s006_driver.bootstrap", remembered),
+              patch.dict(os.environ), redirect_stdout(printed),
               redirect_stderr(io.StringIO())):
             os.environ.pop("TYN_S006_BACKEND", None)
             accept_main(arguments)
@@ -539,7 +553,7 @@ class Driver(unittest.TestCase):
                      "cpu_per_commit": 10, "total_cpu_per_row": 15} for mode in MODES}
         legs1 = {mode: {"outcome": "verified", "seal_ns": index + 100} for index, mode in enumerate(MODES) if index}
         legs8 = {mode: {**leg, "seal_ns": 2 * leg["seal_ns"]} for mode, leg in legs1.items()}
-        return {"P1": [p1] * 30, "P1D-1": [legs1] * 100, "P1D-8": [legs8] * 20}
+        return {"P1": [p1] * 30, "P1-seal": [p1] * 30, "P1D-1": [legs1] * 100, "P1D-8": [legs8] * 20}
 
     @staticmethod
     def reference_pairs(count):
@@ -613,7 +627,8 @@ class Driver(unittest.TestCase):
             # A few pieces only: every join judges the whole run, and "check" has 180 s for all suites.
             self.assertNotEqual(made.join(checks={"prior_gates": "pending"})["status"], "match")
             report = next((made.folders["b"] / "P1D-1").rglob("report.json"))
-            for path in (made.root / "a/P1/receipt.json", made.root / "c/BM-04.a/samples.json", report):
+            for path in (made.root / "a/P1/receipt.json", made.root / "a/P1-seal/receipt.json",
+                         made.root / "c/BM-04.a/samples.json", report):
                 held = path.read_bytes()
                 path.unlink()
                 self.assertNotEqual(made.join()["status"], "match", path)
@@ -645,7 +660,7 @@ class Driver(unittest.TestCase):
             operation, context = seen[("P1", "log")]
             seen[("P1-long", "log")] = (operation, {**context, "stage": "P1-long"})  # same request, longer schedule
             self.assertEqual({stage for stage, _ in seen},
-                             {"calibration", "P1", "P1-long", "P1D-1", "P1D-8", "wide_rows", "hot_key",
+                             {"calibration", "P1", "P1-seal", "P1-long", "P1D-1", "P1D-8", "wide_rows", "hot_key",
                               "unrelated_writes"})
             alive = SimpleNamespace(poll=lambda: None, terminate=lambda: None, wait=lambda timeout=None: 0)
             fakes = {"remote": lambda _: (None, Path("/pg")), "start_cell": lambda *_: (cell, "dataset"),
@@ -662,7 +677,11 @@ class Driver(unittest.TestCase):
                             s006_backend.calibration(context, output)
                         else:
                             s006_backend.run_trial(context, output)
-                    self.assertEqual(reached.exception.args[0][0], Path("/pg/pgbench"), (stage, mode))
+                    command = reached.exception.args[0]
+                    self.assertEqual(command[0], Path("/pg/pgbench"), (stage, mode))
+                    if stage == "P1-seal":  # 32 clients, 100,000 commits
+                        self.assertEqual((command[command.index("-c") + 1], command[command.index("-t") + 1]),
+                                         ("32", "3125"))
 
     def test_complete_pair_folders_can_name_the_key_ledger(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -711,33 +730,6 @@ class Driver(unittest.TestCase):
                        for mode in MODES[1:]] for pair in range(100)}
         self.assertIn("key seal p95", seal_look(slow)["undecided"])
         self.assertNotIn("log seal p95", seal_look(slow)["undecided"])
-
-    def test_a_wrong_verdict_in_the_first_long_pair_is_kept_against_its_method(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            executable = root / "backend"
-            executable.touch(mode=0o700)
-            backend = Backend()
-
-            def measured(executable_, operation, context):
-                receipt = backend(executable_, operation, context)
-                if operation == "trial":
-                    receipt["load"].update(offered_rate=context["offered_rate"], latency_ns=[30, 40],
-                                           committed_rows=2, cpu_ns=80, wal_bytes=40, cpu_end_ns=80)
-                    if "seal" in receipt:
-                        receipt["seal"]["cpu_with_seal_ns"] = 90
-                return receipt
-
-            spec = {**long_spec(dict(workload_stages(700.0, 100))["P1"]), "reuse_sessions": True, "fresh_clones": True}
-            spec["schedule"] = spec["schedule"][:1]
-            with (patch.dict(os.environ, {"TYN_S006_BACKEND": str(executable)}),
-                  patch("s006_driver.run_backend", side_effect=measured),
-                  patch("s006_driver.verify_report", side_effect=lambda report, output, context:
-                        "mismatch" if context["mode"] == "key" else "match")):
-                stage("driver", root, self.common, "calibration", {"mode": "off"}, 10, {}, self.call)
-                done = stage("driver", root, {**self.common, "rehearsal": True}, "P1-long", spec, 10, {}, self.call)
-            self.assertEqual({leg["mode"]: leg["outcome"] for leg in done["legs"]},
-                             {"off": "verified", "log": "verified", "key": "wrong"})
 
     def test_raw_reference_leg_must_match_bound_run(self):
         with tempfile.TemporaryDirectory() as tmp:

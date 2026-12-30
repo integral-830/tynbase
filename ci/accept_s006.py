@@ -18,7 +18,7 @@ a larger --seal-pairs extends them. With any size below the plan's it is a rehea
 never judged, and only then may a P1 leg have under 100,000 commits. --join A B C
 copies the three folders into one, refuses any difference between them and judges it,
 with --host-facts naming the facts of the pair that ran correctness.
-Pair c first times BM-04.a; --join judges it and BM-02.a. Correctness may come from a rehearsal
+Pair a runs P1 (timed, not sealed) and P1-seal (100,000 commits, sealed). Pair c first times BM-04.a; --join judges it and BM-02.a. Correctness may come from a rehearsal
 host; it times nothing. --join compares kernel, ZFS and PostgreSQL lines of its facts with the pairs'.
 TYN_S006_STOP_AT, in unix seconds, starts no leg after that time. Exit status 5 means
 the first pair of a stage was broken.
@@ -113,20 +113,30 @@ def long_spec(p1):
             "schedule": schedule(LONG_PAIRS, ("off", "log", "key"))}
 
 
-def dearer_log(legs):
-    """The rows in which the log costs more than the key ledger: the mean over the pairs that have both."""
-    pairs = {}
-    for leg in legs:
-        if leg["mode"] in ("log", "key") and leg["outcome"] == "verified":
-            pairs.setdefault(leg["pair"], {})[leg["mode"]] = leg
-    both = [pair for pair in pairs.values() if len(pair) == 2]
-    return [row for row, field in ROWS if both and sum(pair["log"][field] - pair["key"][field] for pair in both) > 0]
+def dearer_log(legs, cpu_legs=None):
+    """The rows in which the log costs more than the key ledger: the mean over the pairs that have both.
+
+    CPU with the seal comes from cpu_legs, the sealed short legs (P1-seal). The long legs are not sealed, so
+    their check compares CPU without it."""
+    found = []
+    for (row, field), source in zip(ROWS, (legs, cpu_legs or legs)):
+        pairs = {}
+        for leg in source:
+            if leg["mode"] in ("log", "key") and leg["outcome"] == "verified":
+                pairs.setdefault(leg["pair"], {})[leg["mode"]] = leg
+        both = [pair for pair in pairs.values() if len(pair) == 2]
+        if both and sum(pair["log"][field] - pair["key"][field] for pair in both) > 0:
+            found.append(row)
+    return found
 
 
 def workload_stages(rate, seal_pairs):
     yield "P1", {"profile": "P1", "trials": 1, "touched_keys": 100, "clients_per_trial": 32,
                  "duration_seconds": P1_SECONDS, "warmup_seconds": P1_WARMUP, "checkpoint_at_share": 0.5,
                  "offered_rate": rate, "schedule": schedule(LOAD_PAIRS)}
+    # The same profile with a fixed count, sealed: 100,000 commits stay under the log reader's limit.
+    yield "P1-seal", {"profile": "P1", "trials": 1, "touched_keys": 100, "clients_per_trial": 32,
+                      "transactions_per_client": 3125, "offered_rate": rate, "schedule": schedule(LOAD_PAIRS)}
     for trials in (1, 8):
         yield f"P1D-{trials}", {"profile": "P1D", "trials": trials, "touched_keys": 10_000,
                                 "seal_start": "seal_request", "seal_end": "durable_report_fsynced",
@@ -180,7 +190,7 @@ def seal(directory):
 
 PG_VERSION_COMMAND = "/usr/lib/postgresql/18/bin/postgres --version"
 # The founder's host pairs for the first S006. Each runs its own calibration.
-PAIRS = {"a": ("P1",), "b": ("P1D-1",), "c": (*LOSERS, "P1D-8")}
+PAIRS = {"a": ("P1", "P1-seal"), "b": ("P1D-1",), "c": (*LOSERS, "P1D-8")}
 # What two pairs' requests may differ in. The offered rate is checked against that pair's own calibration.
 PAIR_OWN = {"run_id", "host_facts_sha256", "target", "host_pair", "offered_rate"}
 SAME_FOR_ALL = ("step", "sha", "host", "fixture_seed", "measured_versions", "driver_sha256", "rehearsal")
@@ -255,7 +265,8 @@ def stage(driver, root, common, name, spec, timeout, report, run=run_driver, res
         expected = [(pair, mode) for pair, order in enumerate(spec["schedule"], 1) for mode in order]
         if [(leg["pair"], leg["mode"]) for leg in actual["legs"]] != expected:
             raise ValueError("paired schedule incomplete or out of order")
-        if any(leg["outcome"] not in ("verified", "censored", "wrong") for leg in actual["legs"]):
+        allowed = ("verified", "censored", "wrong", *(("lost", "unchecked") if name in LOSERS else ()))
+        if any(leg["outcome"] not in allowed for leg in actual["legs"]):
             raise ValueError("unobserved leg in a recorded phase")
         ids = [leg["attempt"] for leg in actual["legs"]]
         if len(ids) != len(set(ids)) or any(not isinstance(value, str) or not value for value in ids):
@@ -263,7 +274,7 @@ def stage(driver, root, common, name, spec, timeout, report, run=run_driver, res
         for leg in actual["legs"]:
             if leg["outcome"] == "censored":
                 number(leg["deadline_ns"], 1)
-            if name == "P1" and leg["outcome"] == "verified" and not {**common, **spec}.get("rehearsal"):
+            if name in ("P1", "P1-seal") and leg["outcome"] == "verified" and not {**common, **spec}.get("rehearsal"):
                 if type(leg["committed"]) is not int or leg["committed"] < 100_000:
                     raise Stop("inconclusive", "P1 p99 needs at least 100000 commits per leg")
     summary["status"] = "recorded"
@@ -419,7 +430,7 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
         pilot = stage(driver, directory, common, "calibration", {"mode": "off"}, timeout, report, run, recorded=joined)
         rate = number(pilot["maximum_commits_per_second"], 1) * 0.70
         unusable, ineligible, losing_incomplete, lost, ruled_out = set(), set(), set(), {}, set()
-        eight_wrong, ledger_check = set(), None
+        eight_wrong, ledger_check, unchecked, p1 = set(), None, {}, None
         seen = set()
         for name, spec in workload_stages(rate, seal_pairs):
             if joined and name.startswith("P1D-"):  # each may have stopped at its own look
@@ -428,10 +439,12 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
             phase = stage(driver, directory, common, name,
                           {"reuse_sessions": True, "fresh_clones": True, **spec}, timeout, report, run,
                           recorded=joined)
-            if name == "P1" and (rows := dearer_log(phase["legs"])):
+            if name == "P1":
+                p1 = spec, phase["legs"]
+            if name == "P1-seal" and (rows := dearer_log(p1[1], phase["legs"])):
                 try:
                     long = stage(driver, directory, common, "P1-long",
-                                 {"reuse_sessions": True, "fresh_clones": True, **long_spec(spec)}, timeout, report,
+                                 {"reuse_sessions": True, "fresh_clones": True, **long_spec(p1[0])}, timeout, report,
                                  run, recorded=joined)
                     # A wrong verdict rules its method out, here as anywhere.
                     ineligible.update(leg["mode"] for leg in long["legs"] if leg["outcome"] == "wrong")
@@ -458,7 +471,12 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
                     # Founder's decision: a method over the time limit, or one that skips on its own account,
                     # has lost that case. It is reported, and the run goes on.
                     over = leg["outcome"] == "censored" and leg["deadline_ns"] >= LOSER_LIMIT_NS
-                    if over or (leg["outcome"] == "censored" and leg["mode"] != "off"):
+                    if leg["outcome"] == "lost":
+                        lost.setdefault(name, {})[leg["mode"]] = "lost, " + leg["reason"]
+                    elif leg["outcome"] == "unchecked":
+                        unchecked.setdefault(name, {})[leg["mode"]] = {"state": leg["reason"],
+                                                                      "seal_ns": leg.get("seal_ns")}
+                    elif over or (leg["outcome"] == "censored" and leg["mode"] != "off"):
                         lost.setdefault(name, {})[leg["mode"]] = "lost, over 900 s" if over else "lost, could not hold the rate"
                     elif leg["outcome"] != "verified":
                         losing_incomplete.add(name)
@@ -473,7 +491,7 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
                     continue
                 if leg["outcome"] != "verified":
                     unusable.add(mode)
-                    if leg["outcome"] == "wrong" or name == "P1":
+                    if leg["outcome"] == "wrong" or name in ("P1", "P1-seal"):
                         ineligible.add(mode)
                 elif "seal_end" in spec and mode != "off":
                     if (seal_ns := leg.get("seal_ns")) is None:
@@ -497,6 +515,7 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
                         else "the check at 300 s is " + ledger_check["state"])
         result["cheaper_ledger_check"] = ledger_check
         result["censored_and_lost"] = lost
+        result["sealed_not_checked"] = unchecked
         result["eight_branches"] = {"state": "reported, not judged", "seal_ns": analysis["bounds"].get("eight_branches")}
         if eight_wrong:
             result.update(status="mismatch", provisional_decision=None,
@@ -622,14 +641,19 @@ def pair_run(driver, directory, common, options, timeout, report, run=run_driver
                            duration_seconds=options.p1_seconds, warmup_seconds=options.p1_warmup)
         if options.pair == "c":
             branch_starts(options, directory, common)
+        p1 = []
         for name in PAIRS[options.pair]:
+            if name == "P1-seal":
+                specs[name]["schedule"] = specs[name]["schedule"][:options.p1_pairs]
             if options.sample_pairs and name.startswith("P1D-"):
                 specs[name]["schedule"] = specs[name]["schedule"][:options.sample_pairs]
             phase = step(name, {"reuse_sessions": True, "fresh_clones": True, **specs[name]})
             if look := phase.get("seal_look"):
                 result["seal_look"] = look  # before the servers go: --resume with --seal-pairs of "next"
-            if name == "P1" and dearer_log(phase["legs"]):
-                extra = long_spec(specs[name])
+            if name == "P1":
+                p1 = phase["legs"]
+            if name == "P1-seal" and dearer_log(p1, phase["legs"]):
+                extra = long_spec(specs["P1"])
                 if options.p1_seconds < P1_SECONDS or options.p1_warmup < P1_WARMUP:  # rehearsal
                     extra.update(duration_seconds=options.p1_seconds, warmup_seconds=options.p1_warmup)
                 try:
