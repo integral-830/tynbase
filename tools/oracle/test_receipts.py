@@ -349,6 +349,13 @@ class Receipts(unittest.TestCase):
 
         # G04 and the budgets have a gate receipt and an undo receipt, each with its own digest.
         self.assertEqual(checked(), ["match", "match"])
+        # No receipt for BM-02.a, and none of a previous build's timings, is asked for.
+        removed = ("gates/BM-02.a", "undo/BM-02.a", "undo/BM-04.a")
+        self.assertFalse(set(removed) & set(digests))
+        # Every receipt that is still asked for is still needed.
+        for key in list(digests):
+            without = {name: value for name, value in digests.items() if name != key}
+            self.assertEqual(checked(without)[key.startswith("undo/")], "pending", key)
         swapped = {**digests, "gates/BM-01.c": digests["undo/BM-01.c"], "undo/BM-01.c": digests["gates/BM-01.c"]}
         self.assertEqual(checked(swapped), ["pending", "pending"])
         bare = {key.split("/")[1]: value for key, value in digests.items()}
