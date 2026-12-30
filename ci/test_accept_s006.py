@@ -206,7 +206,7 @@ class Runner(unittest.TestCase):
 
                 result, _ = self.measure(Driver(vary))
                 self.assertEqual((result["provisional_decision"], result["status"]), (decision, status))
-                for gate in ("seal_p95_ns", "seal_previous"):
+                for gate in ("seal_p95_ns",):
                     self.assertEqual(result["selected_gates"][gate], status)
 
     def test_pending_stage_does_not_become_a_pass(self):
@@ -286,15 +286,19 @@ class Runner(unittest.TestCase):
         evidence = analysis()
         correct = dict.fromkeys(MODES[1:], True)
         self.assertEqual(decide(evidence, {**correct, "log": None}, set(), set(), 400)["status"], "inconclusive")
-        evidence["methods"]["log"]["batch_previous"] = [1.01, 1.04]
         result = decide(evidence, correct, set(), set(), 400)
-        self.assertEqual(result["selected_gates"]["batch_previous"], "inconclusive")
-        self.assertEqual(result["status"], "inconclusive")
+        self.assertEqual(list(result["selected_gates"]), ["seal_p95_ns"])
+        self.assertTrue(result["not_judged"]["batch_r2"]["state"].startswith("moved to S018"))
+        self.assertTrue(result["not_judged"]["mean_previous"]["state"].startswith("not applicable"))
+
+    def test_the_report_says_why_a_row_keeps_a_method_out(self):
         evidence = analysis()
-        del evidence["methods"]["log"]["seal_p95_ns"]
-        result = decide(evidence, correct, set(), set(), 400)
-        self.assertEqual(result["selected_gates"]["seal_p95_ns"], "inconclusive")
-        self.assertEqual(result["status"], "inconclusive")
+        evidence["methods"] = {"log": {**evidence["methods"]["log"], "mean_off": [1.04, 1.06]},
+                               "key": {**evidence["methods"]["key"], "cpu_off": [1.06, 1.07], "p99_off": [1.06, 1.07]}}
+        result = decide(evidence, dict.fromkeys(MODES[1:], True), set(), set(), 400)
+        self.assertEqual(result["reasons"], {"log": {"mean_off": "not shown to be within the limit"},
+                                             "key": {"cpu_off": "over the limit", "p99_off": "over the limit"}})
+        self.assertEqual(result["provisional_decision"], "stop")
 
     def test_small_host_miss_of_the_fixed_limit_is_inconclusive(self):
         evidence = analysis()

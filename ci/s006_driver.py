@@ -576,11 +576,7 @@ def analyze(backend, request, directory):
     rows = stage_rows(request, directory.parent)
     bounds = measured_bounds(rows)
     write(directory / "measured-bounds.json", bounds)
-    references = observe(backend, "references", {**request, "artifact_dir": str(directory)})
-    write(directory / "references.json", references)
-    reference = reference_bounds(references, request, rows, bounds["methods"], directory)
-    for mode, measured in bounds["methods"].items():
-        measured.update(reference[mode])
+    # No previous build at the first S006, and BM-01.b is in S018: see NOT_JUDGED in accept_s006.
     return {"bounds": bounds}
 
 

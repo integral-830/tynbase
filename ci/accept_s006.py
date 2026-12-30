@@ -284,31 +284,47 @@ def selection(log, key, effects):
     return "continue_without_claim"
 
 
+def _not_judged(state, *names):
+    return {name: {"state": state, "decided": "2026-12-30", "by": "founder"} for name in names}
+
+
+# What the first S006 does not judge. Recorded in every result; never a pass and never measured.
+NOT_JUDGED = {**_not_judged("not applicable: no previous build", "mean_previous", "cpu_previous", "p99_previous",
+                            "seal_previous"),
+              **_not_judged("moved to S018 with BM-01.b", "batch_r2", "batch_previous", "batch_release")}
+
+
+# Why a row keeps a method from being chosen (VALIDATION.md, BM-02.a and BM-02.e).
+WHY = {"mismatch": "over the limit", "inconclusive": "not shown to be within the limit"}
+
+
 def decide(analysis, correct, unusable, ineligible, seal_pairs, host="H1"):
     metrics = analysis["methods"]
-    eligible = {}
+    eligible, reasons = {}, {}
     for method in ("log", "key"):
         m = metrics[method]
-        means = (upper(m[name], limit) for name, limit in
-                 (("mean_off", 1.05), ("cpu_off", 1.05), ("mean_previous", 1.02), ("cpu_previous", 1.02)))
+        means = {name: upper(m[name], 1.05) for name in ("mean_off", "cpu_off")}
         # The p99 step rule fails only with an interval wholly above the limit.
-        p99 = bounds(m["p99_off"], 0)[0] <= 1.05 and bounds(m["p99_previous"], 0)[0] <= 1.01
+        p99 = bounds(m["p99_off"], 0)[0] <= 1.05
         eligible[method] = (None if correct[method] is None else
-                            correct[method] and method not in ineligible and p99 and all(s == "match" for s in means))
+                            correct[method] and method not in ineligible and p99
+                            and all(state == "match" for state in means.values()))
+        reasons[method] = {name: WHY[state] for name, state in means.items() if state != "match"}
+        if not p99:
+            reasons[method]["p99_off"] = WHY["mismatch"]
     effects = {rival: effect(analysis["effects"][rival], not ({"log", rival} & unusable), seal_pairs == 400)
                for rival in RIVALS}
     decision = None if None in eligible.values() else selection(eligible["log"], eligible["key"], effects)
-    result = {"eligible": eligible, "effects": effects, "provisional_decision": decision, "status": "inconclusive"}
+    result = {"eligible": eligible, "reasons": reasons, "effects": effects, "provisional_decision": decision, "status": "inconclusive",
+              "not_judged": NOT_JUDGED}
     if decision == "stop":
         result["status"] = "mismatch"
     elif decision:
         chosen = "key" if decision == "switch_to_key_ledger" else "log"
         gates = {}
-        for name, limit in (("seal_p95_ns", 2_000_000_000), ("seal_previous", 1.05), ("batch_r2", 1.05),
-                            ("batch_previous", 1.03), ("batch_release", 1.05)):
-            interval = metrics[chosen].get(name)
-            seal_incomplete = name in ("seal_p95_ns", "seal_previous") and chosen in unusable
-            gates[name] = "inconclusive" if interval is None or seal_incomplete else upper(interval, limit)
+        interval = metrics[chosen].get("seal_p95_ns")
+        gates["seal_p95_ns"] = ("inconclusive" if interval is None or chosen in unusable
+                                else upper(interval, 2_000_000_000))
         # A fixed limit missed on the small host decides nothing; ratios on one host stay final.
         if host in SMALL_HOSTS and gates["seal_p95_ns"] == "mismatch":
             gates["seal_p95_ns"] = "inconclusive"

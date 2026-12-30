@@ -370,29 +370,21 @@ class Driver(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "censored"):
             reference_ratio(pairs, 100, tail=True)
 
-    def test_analysis_receipt_with_and_without_reference_pairs(self):
+    def test_analysis_records_without_previous_build_or_batch_references(self):
         common = {**self.common, "fixture_seed": 20260926, "host_facts_sha256": "0" * 64, "measured_versions": {}}
         spec = {"bootstrap_resamples": 10_000, "trial_concurrency": [1, 8]}
-        for ready in (False, True):
-            with self.subTest(ready=ready), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                executable = root / "backend"
-                executable.touch(mode=0o700)
-                method = dict.fromkeys(("p99_previous", "mean_previous", "cpu_previous"), self.reference_pairs(30))
-                method.update(dict.fromkeys(("batch_r2", "batch_previous", "batch_release"), self.reference_pairs(100)))
-                method["seal_previous"] = dict.fromkeys(("1", "8"), self.reference_pairs(100))
-                reference = {**common, "status": "recorded", "complete": True, "batch_profile": "P32",
-                             "release_sha": "c" * 40, "previous_sha": "d" * 40,
-                             "methods": dict.fromkeys(("log", "key"), method)}
-                backend = Backend()
-                with (patch.dict(os.environ, {"TYN_S006_BACKEND": str(executable)}),
-                      patch("s006_driver.run_backend", side_effect=(lambda *_: reference) if ready else backend),
-                      patch("s006_driver.stage_rows", return_value=self.analysis_rows()),
-                      patch("s006_driver.bootstrap", side_effect=lambda rows, stat, **_: [stat(rows)] * 2)):
-                    with self.assertRaisesRegex(Stop, "evidence is pending"):
-                        stage("driver", root, common, "analysis", spec, 10, {}, self.call)
-                self.assertTrue((root / "analysis/measured-bounds.json").is_file())
-
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            executable = root / "backend"
+            executable.touch(mode=0o700)
+            backend = Backend()
+            with (patch.dict(os.environ, {"TYN_S006_BACKEND": str(executable)}),
+                  patch("s006_driver.run_backend", side_effect=backend),
+                  patch("s006_driver.stage_rows", return_value=self.analysis_rows()),
+                  patch("s006_driver.bootstrap", side_effect=lambda rows, stat, **_: [stat(rows)] * 2)):
+                done = stage("driver", root, common, "analysis", spec, 10, {}, self.call)
+            self.assertEqual(backend.requests, [])
+            self.assertEqual(sorted(done["bounds"]["methods"]["log"]), ["cpu_off", "mean_off", "p99_off", "seal_p95_ns"])
 
     def test_raw_reference_leg_must_match_bound_run(self):
         with tempfile.TemporaryDirectory() as tmp:
