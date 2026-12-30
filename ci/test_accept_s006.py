@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from accept import EXIT, Stop
 from accept_s003 import Remote
-from accept_s006 import (judged_checks, apply_checks, latency_held, measured_host, CHECKS, FORMAT, MODES, RIVALS, ROOT, decide, effect, left_out, main,
+from accept_s006 import (branch_starts, judged_checks, apply_checks, latency_held, measured_host, CHECKS, FORMAT, MODES, RIVALS, ROOT, decide, effect, left_out, main,
                          measure, pair_run, gather, PAIRS, schedule, selection, sha, verdicts, workload_stages)
 
 
@@ -66,6 +66,11 @@ class Driver:
 
 
 class Runner(unittest.TestCase):
+    def setUp(self):
+        starts = patch("accept_s006.branch_starts")
+        self.starts = starts.start()
+        self.addCleanup(starts.stop)
+
     def measure(self, driver):
         with tempfile.TemporaryDirectory() as tmp, patch("accept_s006.LOAD_PAIRS", 2):
             report = {}
@@ -375,6 +380,27 @@ class Runner(unittest.TestCase):
 
         observed, _ = self.measure(Driver(vary))
         self.assertFalse(observed["eligible"]["log"], observed)
+
+    def test_branch_starts_are_judged_on_the_absolute_limit_alone(self):
+        options = SimpleNamespace(measured="m", remote_root="/r", pg_bin="/pg", host="H1-8", seed="s003")
+        common = {"run_id": "f" * 32, "sha": "a" * 40, "host": "H1-8", "host_facts_sha256": "b" * 64}
+        for slow, status in ((0, "match"), (10, "inconclusive"), (200, "mismatch")):
+            times = iter([2_000_000_000] * slow + [1_000_000_000] * (200 - slow))
+            with tempfile.TemporaryDirectory() as tmp, patch("accept_s006.Remote.helper"), \
+                    patch("accept_s006.run_once", side_effect=lambda *_: ({"client_ready_ns": next(times)}, [])):
+                branch_starts(options, Path(tmp), common)
+                result = json.loads((Path(tmp) / "BM-04.a/result.json").read_text())
+                samples = json.loads((Path(tmp) / "BM-04.a/samples.json").read_text())
+            self.assertEqual((result["status"], result["absolute_limit_ms"], len(samples["client_ready_ns"])),
+                             (status, 1500, 200))
+            self.assertIn("not applicable", result["relative"])
+
+    def test_only_pair_b_times_the_branch_starts(self):
+        for pair in PAIRS:
+            self.starts.reset_mock()
+            with tempfile.TemporaryDirectory() as tmp:
+                pair_run("test-only", Path(tmp), {"sha": "a" * 40}, self.pair_options(pair), 3, {}, run=Driver())
+            self.assertEqual(self.starts.called, pair == "b")
 
     def test_pending_stage_does_not_become_a_pass(self):
         def vary(sent, result, _directory):

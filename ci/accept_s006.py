@@ -37,10 +37,12 @@ import sys
 import tomllib
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 from accept import EXIT, REDUCED_MARK, REHEARSAL_MARK, ROOT, SMALL_HOSTS, Stop
 from accept_s002 import clean_head, measured_versions, stop_group
 from accept_s003 import Remote, checked, write
+from accept_s003 import LIMIT_NS as START_LIMIT_NS, STARTS, ranks, run_once
 from host_setup import CPU_LATENCY_CHECK, cpu_latency_is_zero
 
 MODES = ("off", "log", "key", "append", "summary")
@@ -523,6 +525,33 @@ LOSER_LIMIT_NS = 900 * 10**9
 
 
 
+def branch_starts(options, folder, common):
+    """BM-04.a once: 200 branch starts, judged on the absolute limit alone (founder's decision for the first
+    S006). The timer is S003's, unchanged."""
+    target = folder / "BM-04.a"
+    if (target / "result.json").is_file():
+        return
+    if target.exists():  # stopped half way: kept, and measured again from the first start
+        set_aside(target)
+    target.mkdir(mode=0o700)
+    remote = Remote(SimpleNamespace(measured=options.measured, remote_root=options.remote_root, database="tyn_orders",
+                                    pg_bin=options.pg_bin, seed=options.seed))
+    remote.attempts_path = target / "attempts.json"
+    remote_dir = Path(f"/tmp/tyn-s003-{uuid.uuid4().hex}")
+    remote.helper("_prepare", remote_dir, options.pg_bin, options.host, options.seed, common["sha"], timeout=660)
+    samples = [run_once(remote, remote_dir, remote_dir / "noop.sql", "bm04a")[0]["client_ready_ns"]
+               for _ in range(STARTS)]
+    write(target / "samples.json", {"client_ready_ns": samples})
+    found = ranks(samples)
+    write(target / "result.json", {
+        "benchmark": "BM-04.a", **{key: common[key] for key in ("run_id", "sha", "host", "host_facts_sha256")},
+        "status": ("match" if found["upper_ns"] <= START_LIMIT_NS else
+                   "mismatch" if found["lower_ns"] > START_LIMIT_NS else "inconclusive"),
+        "absolute_limit_ms": START_LIMIT_NS // 1_000_000,
+        "relative": "not applicable at the first S006: no previous build", **found})
+    seal(target)
+
+
 def pair_recorded(pair):
     return f"pair {pair} recorded: judged only by --join"
 
@@ -542,6 +571,8 @@ def pair_run(driver, directory, common, options, timeout, report, run=run_driver
         specs = dict(workload_stages(rate, options.seal_pairs))
         specs["P1"].update(schedule=specs["P1"]["schedule"][:options.p1_pairs],
                            duration_seconds=options.p1_seconds, warmup_seconds=options.p1_warmup)
+        if options.pair == "b":
+            branch_starts(options, directory, common)
         for name in PAIRS[options.pair]:
             if options.sample_pairs and name.startswith("P1D-"):
                 specs[name]["schedule"] = specs[name]["schedule"][:options.sample_pairs]
@@ -594,6 +625,8 @@ def gather(folders, directory):
             request = json.loads((folder / name / "request.json").read_text())
             if request.get("offered_rate", rate) != rate:
                 raise Stop("usage", f"{name} was not offered its own pair's rate")
+        if pair == "b" and (folder / "BM-04.a").is_dir():
+            shutil.copytree(folder / "BM-04.a", directory / "BM-04.a", symlinks=True)
         extra = ("calibration", *(("P1-long",) if (folder / "P1-long").is_dir() else ())) if pair == "a" else ()
         for name in (*names, *extra):
             shutil.copytree(folder / name, directory / name, symlinks=True)
@@ -696,6 +729,7 @@ def main(args):
     parser.add_argument("--measured", help="SSH alias of the measured host")
     parser.add_argument("--remote-root", help="absolute clean checkout on the measured host")
     parser.add_argument("--pg-bin", default="/usr/lib/postgresql/18/bin")
+    parser.add_argument("--seed", default="s003", help="the measured seed of pair b's branch starts (BM-04.a)")
     parser.add_argument("--driver", type=Path, help="operator-supplied S006 workload and statistics executable")
     parser.add_argument("--oracle-evidence", type=Path, action="append",
                         help="independent case receipts from this host and revision; once per ledger")
