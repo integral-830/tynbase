@@ -13,8 +13,13 @@ from unittest.mock import patch
 
 from accept import EXIT, Stop
 from accept_s003 import Remote
-from accept_s006 import (artifacts, branch_starts, judged_checks, apply_checks, latency_held, measured_host, CHECKS, FORMAT, MODES, RIVALS, ROOT, decide, effect, left_out, main,
+from accept_s006 import (branch_starts, start_gate, correctness_host, REHEARSAL_MARK, PG_VERSION_COMMAND, judged_checks, apply_checks, latency_held, measured_host, CHECKS, FORMAT, MODES, RIVALS, ROOT, decide, effect, left_out, main,
                          measure, pair_run, gather, PAIRS, schedule, selection, sha, verdicts, workload_stages)
+
+
+def facts_text(kernel="7.0.0-1021-aws", zfs="2.4.0-1", mark="tyn-reduced: smaller than H1"):
+    return (f"{mark}\n$ uname -srm\nLinux {kernel} x86_64\n$ cat /sys/module/zfs/version\n{zfs}\n"
+            f"$ {PG_VERSION_COMMAND}\npostgres (PostgreSQL) 18.7 (Ubuntu)\n")
 
 
 def analysis():
@@ -96,6 +101,11 @@ class Runner(unittest.TestCase):
         p1 = dict(workload_stages(700.0, 100))["P1"]
         self.assertEqual((p1["clients_per_trial"], p1["offered_rate"]), (32, 700.0))
 
+    def setUp(self):
+        starts = patch("accept_s006.branch_starts")
+        self.starts = starts.start()
+        self.addCleanup(starts.stop)
+
     def pair_options(self, pair, **changes):
         return SimpleNamespace(**{"pair": pair, "resume": None, "p1_pairs": 30, "sample_pairs": None,
                                   "p1_seconds": 120, "p1_warmup": 30, "seal_pairs": 100, **changes})
@@ -130,6 +140,7 @@ class Runner(unittest.TestCase):
                       "fixture_seed": 1, "measured_versions": {}, "driver_sha256": "d", "pair": pair,
                       "host_facts_sha256": pair * 64, **changes.get(pair, {})}
             (folder / "common.json").write_text(json.dumps(common))
+            (folder / "host-facts.txt").write_text("tyn-reduced\n")
             ended = pair_run("test-only", folder, common, self.pair_options(pair), 3, {}, run=Driver())
             (folder / "run.json").write_text(json.dumps(ended))
             folders.append(folder)
@@ -376,35 +387,32 @@ class Runner(unittest.TestCase):
         observed, _ = self.measure(Driver(vary))
         self.assertFalse(observed["eligible"]["log"], observed)
 
-    def test_branch_starts_write_the_gate_receipt_on_the_absolute_limit_alone(self):
+    def test_branch_starts_are_judged_on_the_absolute_limit_and_never_end_the_pair(self):
+        patch.stopall()
         options = SimpleNamespace(measured="m", remote_root="/r", pg_bin="/pg", host="H1-8", seed="s006-log")
         for slow, status in ((0, "match"), (10, "inconclusive"), (200, "mismatch")):
             times = iter([2_000_000_000] * slow + [1_000_000_000] * (200 - slow))
             with tempfile.TemporaryDirectory() as tmp, patch("accept_s006.Remote.helper"), \
                     patch("accept_s006.run_once", side_effect=lambda *_: ({"client_ready_ns": next(times)}, [])):
-                root = Path(tmp)
-                facts = root / "facts.txt"
-                facts.write_text("tyn-reduced\n")
-                branch_starts(options, root / "kcases", facts, "a" * 40)
-                gate = root / "kcases/gates/BM-04.a"
-                receipt = json.loads((gate / "receipt.json").read_text())
-                artifacts(gate, receipt["artifacts"])
-                self.assertEqual(len(json.loads((gate / "samples.json").read_text())["client_ready_ns"]), 200)
-                self.assertEqual((receipt["status"], receipt["absolute_limit_ms"], receipt["relative"],
-                                  receipt["host_facts_sha256"]), (status, 1500, "not applicable", sha(facts)))
+                branch_starts(options, Path(tmp), {"sha": "a" * 40})
+                self.assertEqual(start_gate(Path(tmp)), status)
+        with tempfile.TemporaryDirectory() as tmp, patch("accept_s006.Remote.helper", side_effect=RuntimeError("x")):
+            branch_starts(options, Path(tmp), {"sha": "a" * 40})
+            self.assertEqual(start_gate(Path(tmp)), "inconclusive")
+            self.assertTrue((Path(tmp) / "BM-04.a/not-measured.json").is_file())
 
-    def test_a_failed_branch_start_is_not_measured_and_leaves_no_receipt(self):
-        with tempfile.TemporaryDirectory() as tmp, patch("accept_s006.clean_head", return_value="a" * 40), \
-                patch("accept_s006.Remote.helper", side_effect=RuntimeError("no seed")), \
-                redirect_stderr(io.StringIO()):
-            facts = Path(tmp) / "facts.txt"
-            facts.write_text("tyn-reduced\n")
-            code = main(["--host", "H1-8", "--host-facts", str(facts), "--measured", "m", "--remote-root", "/r",
-                         "--branch-starts", tmp])
-            self.assertEqual(code, EXIT["unfinished"])
-            self.assertEqual(json.loads((Path(tmp) / "BM-04.a-not-measured.json").read_text())["state"],
-                             "not measured")
-            self.assertFalse((Path(tmp) / "gates/BM-04.a/receipt.json").exists())
+    def test_correctness_may_come_from_a_rehearsal_host_with_the_same_versions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pair, other = Path(tmp) / "pair.txt", Path(tmp) / "other.txt"
+            pair.write_text(facts_text())
+            other.write_text(f"{REHEARSAL_MARK}\n" + facts_text())
+            self.assertEqual(correctness_host(other, [pair])["use"], "correctness only, no timing")
+            for text, message in ((facts_text(zfs="9.9.9-1"), "differs in zfs"),
+                                  (facts_text(kernel="6.0.0-other"), "differs in kernel"),
+                                  (facts_text().replace("$ uname -srm", "$ uname"), "no kernel version line")):
+                other.write_text(text)
+                with self.assertRaisesRegex(Stop, message):
+                    correctness_host(other, [pair])
 
     def test_a_match_needs_commit_p99_of_the_chosen_method_inside_the_limit(self):
         correct = dict.fromkeys(MODES[1:], True)

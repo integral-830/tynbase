@@ -691,6 +691,8 @@ def run_stage(request, directory, executable):
         raise ValueError("invalid driver state")
     if stage == "cleanup" and not state.exists():
         return {"cleanup": "complete"}
+    if stage == "analysis":  # arithmetic on the recorded legs: no backend, so --join runs on any host
+        return {**analyze(None, request, directory), "cleanup": "complete", "artifacts": outputs(directory)}
     if not executable:
         raise Pending("TYN_S006_BACKEND is required for measured stages")
     backend = Path(executable)

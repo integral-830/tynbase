@@ -1,5 +1,8 @@
 """Pure protocol and statistics tests for the measured backend driver."""
 
+import io
+from types import SimpleNamespace
+from contextlib import redirect_stderr, redirect_stdout
 import json
 import os
 import shutil
@@ -8,8 +11,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from accept import Stop
-from accept_s006 import RIVALS, MODES, long_spec, schedule, sha, stage, workload_stages
+import accept_s006
+from accept import ROOT as REPO, Stop
+from test_accept_s006 import facts_text
+from accept_s006 import CHECKS, PAIRS, pair_run, main as accept_main, RIVALS, MODES, long_spec, schedule, sha, stage, workload_stages
 from s006_driver import (WORKLOADS, seal_look, stage_modes, stage_rows, Pending, main, measured_bounds, p1_metrics, reference_ratio, seal_bounds,
                         seal_time, verify_report, reference_evidence)
 
@@ -84,6 +89,114 @@ class Backend:
             case "references":
                 return {**receipt, "status": "pending"}
         raise AssertionError(operation)
+
+
+def made_up_pairs(root, facts=None, choice="log", head="a" * 40):
+    """Complete folders of pairs a, b and c, good in every row, made by the real runner and driver from a fake
+    backend. Nothing in them is a measurement. choice is the ledger --join will name: "log" or "key". facts is
+    the host facts file of the correctness host, pair c's by default."""
+    backend = Backend()
+    executable = root / "backend"
+    executable.touch(mode=0o700)
+    driver = Path(__file__).with_name("s006_driver.py")
+
+    def measured(executable_, operation, context):
+        receipt = backend(executable_, operation, context)
+        if operation == "trial":
+            receipt["load"].update(offered_rate=context.get("offered_rate"), latency_ns=[100],
+                                   committed_rows=2, cpu_ns=80, wal_bytes=40, cpu_end_ns=80)
+            if "seal" in receipt:
+                receipt["seal"]["cpu_with_seal_ns"] = 90
+                if choice == "log" and context["mode"] != "log":  # a ledger twice as slow to seal as the log
+                    directory = Path(context["artifact_dir"])
+                    for stamp in directory.glob("*/seal-clock.json"):
+                        stamp.write_text(json.dumps({"clock": "boot-1", "seal_ns": 800, "fsynced_ns": 2300}))
+                    receipt["seal"]["report_fsynced_ns"] = 2300
+        return receipt
+
+    def figures(request, load, sealed):
+        return {"committed": 100_000, "mean_ns": 100, "median_ns": 100, "p99_ns": 100, "cpu_per_commit": 10,
+                "total_cpu_per_row": 10, "wal_bytes_per_row": 1}
+
+    def call(_driver, request, receipt, _timeout, _directory):
+        return main(["--request", str(request), "--receipt", str(receipt)])
+
+    def starts(options, folder, common):
+        with patch("accept_s006.Remote.helper"), patch("accept_s006.run_once",
+                                                       return_value=({"client_ready_ns": 10**9}, [])):
+            real_starts(options, folder, common)
+
+    real_starts = accept_s006.branch_starts
+    environment = {"TYN_S006_BACKEND": str(executable), "TYN_S006_UNRELATED_RATE": "1"}
+    with (patch.dict(os.environ, environment), patch("s006_driver.run_backend", side_effect=measured),
+          patch("s006_driver.p1_metrics", side_effect=figures), patch("accept_s006.branch_starts", starts)):
+        for number_, pair in enumerate(PAIRS, 1):
+            folder = root / pair
+            folder.mkdir()
+            (folder / "host-facts.txt").write_text(facts_text(mark=f"tyn-reduced {pair}"))
+            common = {"step": "S006", "run_id": str(number_) * 32, "sha": head, "host": "H1-8",
+                      "host_facts_sha256": sha(folder / "host-facts.txt"), "fixture_seed": 20260926,
+                      "measured_versions": {}, "driver_sha256": sha(driver), "pair": pair}
+            (folder / "common.json").write_text(json.dumps(common))
+            options = SimpleNamespace(pair=pair, resume=None, p1_pairs=30, sample_pairs=None, p1_seconds=120,
+                                      p1_warmup=30, seal_pairs=100, measured="m", remote_root="/r",
+                                      pg_bin="/pg", host="H1-8", seed="s006-log")
+            ended = pair_run("driver", folder, {**common, "target": Driver.common["target"]}, options, 10, {},
+                             run=call)
+            (folder / "run.json").write_text(json.dumps(ended))
+    return Made(root, head, driver, facts or root / "c/host-facts.txt")
+
+
+class Made:
+    def __init__(self, root, head, driver, facts):
+        self.root, self.head, self.driver, self.facts = root, head, driver, facts
+        self.folders = {pair: root / pair for pair in PAIRS}
+        self.count = 0
+
+    def oracle(self, choice, checks):
+        """A stand-in for the judge's file. The judge's own test builds it with receipts.py build."""
+        self.count += 1
+        folder = self.root / f"oracle-{self.count}"
+        folder.mkdir()
+        frozen = json.loads((REPO / "tests/cases/S006/expected.json").read_text())
+        verdict = {case: json.loads((REPO / "fixtures/kcases" / f"{case.lower()}.json").read_text())
+                   ["runs"][0]["verdict"] for case in frozen["required_k_cases"]}
+        negative = {"N21": "FAIL", "N23": "FAIL", "N17": "UNKNOWN", "N22": "FAIL"}
+        raw = folder / "stand-in.txt"
+        raw.write_text("not an observation\n")
+        path = folder / "oracle.json"
+        path.write_text(json.dumps({
+            "sha": self.head, "host_facts_sha256": sha(self.facts), "artifacts": {raw.name: sha(raw)},
+            "choice": choice,
+            "checks": {**dict.fromkeys(CHECKS, "match"), "G09": "not run", "R6": "not run", "R4": "recorded",
+                       **checks},
+            "methods": {mode: {"k_verdicts": verdict, "negative_verdicts": negative} for mode in MODES[1:]}}))
+        return path
+
+    def join(self, oracles=("log", "key"), checks=None, oracle_files=None):
+        """Run --join as the command does. oracle_files replaces the stand-in oracle files."""
+        files = oracle_files or [self.oracle(choice, checks or {}) for choice in oracles]
+        arguments = ["--host", "H1-8", "--host-facts", str(self.facts), "--driver", str(self.driver), "--join",
+                     *(str(self.folders[pair]) for pair in PAIRS)]
+        for path in files:
+            arguments += ["--oracle-evidence", str(path)]
+        self.count += 1
+        results = self.root / f"joined-{self.count}"
+        results.mkdir()
+        (results / "tests").symlink_to(REPO / "tests")
+        (results / "fixtures").symlink_to(REPO / "fixtures")
+        printed = io.StringIO()
+
+        def call(_driver, request, receipt, _timeout, _directory):
+            return main(["--request", str(request), "--receipt", str(receipt)])
+
+        with (patch("accept_s006.ROOT", results), patch("accept_s006.clean_head", return_value=self.head),
+              patch("accept_s006.run_driver", side_effect=call), patch.dict(os.environ), redirect_stdout(printed),
+              redirect_stderr(io.StringIO())):
+            os.environ.pop("TYN_S006_BACKEND", None)
+            accept_main(arguments)
+        folder = Path(json.loads(printed.getvalue())["results"])
+        return json.loads((folder / "run.json").read_text())
 
 
 class Driver(unittest.TestCase):
@@ -489,6 +602,31 @@ class Driver(unittest.TestCase):
         specs["P1-long"] = long_spec(specs["P1"])
         for name, spec in specs.items():
             self.assertEqual(spec["schedule"], schedule(len(spec["schedule"]), stage_modes(name)), name)
+
+    def test_complete_pair_folders_join_to_match_and_no_piece_may_be_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            made = made_up_pairs(Path(tmp))
+            result = made.join()
+            self.assertEqual((result["status"], result["provisional_decision"]),
+                             ("match", "continue_with_claim"), result)
+            for checks in ({"prior_gates": "pending"}, {"undo": "pending"}, {"N21": "mismatch"}):
+                self.assertNotEqual(made.join(checks=checks)["status"], "match", checks)
+            report = next((made.folders["b"] / "P1D-1").rglob("report.json"))
+            for path in (*(made.root / piece for piece in (
+                    "a/run.json", "a/common.json", "a/P1/receipt.json", "a/calibration/receipt.json",
+                    "b/P1D-1/receipt.json", "c/P1D-8/receipt.json", "c/wide_rows/receipt.json",
+                    "c/BM-04.a/samples.json")), report):
+                held = path.read_bytes()
+                path.unlink()
+                self.assertNotEqual(made.join()["status"], "match", path)
+                path.write_bytes(held)
+            self.assertEqual(made.join()["status"], "match", "every piece was put back")
+
+    def test_complete_pair_folders_can_name_the_key_ledger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = made_up_pairs(Path(tmp), choice="key").join()
+            self.assertEqual((result["status"], result["provisional_decision"]),
+                             ("match", "switch_to_key_ledger"), result)
 
     def test_every_stage_starts_through_the_real_driver(self):
         specs = dict(workload_stages(700.0, 100))
