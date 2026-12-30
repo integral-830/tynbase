@@ -743,6 +743,17 @@ def seal_log(cell, losing):
         raise
 
 
+def clean_after_loss(cells):
+    """Stop the cells as a normal leg does. A cell that exited, or is still busy, cannot answer: it destroys its
+    clone when its session closes, and the cleanup step confirms that."""
+    for cell in reversed(cells):
+        if not getattr(cell, "drained", False):
+            try:
+                cell.clean()
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                pass
+
+
 def run_trial(context, directory):
     mode, count = context["mode"], context["trials"]
     leg = identity(context["attempt"])
@@ -854,8 +865,10 @@ def run_trial(context, directory):
                 with ThreadPoolExecutor(max_workers=count) as pool:
                     sealed = list(pool.map(seal, range(count)))
             except Lost as error:
+                clean_after_loss(cells)
                 return {**result, "seal": {"outcome": "lost", "reason": str(error)}}
             except Unchecked as error:
+                clean_after_loss(cells)
                 return {**result, "seal": {"outcome": "unchecked", "reason": error.args[0], **error.args[1]}}
             with ThreadPoolExecutor(max_workers=count) as pool:
                 # Only after every seal, so no verifier runs while another trial is still timed.
@@ -870,6 +883,7 @@ def run_trial(context, directory):
                 except (NoAnswer, subprocess.TimeoutExpired) as error:
                     if not losing:  # every report of a judged stage must be checked
                         raise
+                    clean_after_loss(cells)
                     return {**result, "seal": {
                         "outcome": "unchecked", "reason": f"sealed, report not checked: {error}",
                         "seal_request_ns": batch["seal_ns"], "fsynced_ns": max(at for at, _, _ in sealed)}}

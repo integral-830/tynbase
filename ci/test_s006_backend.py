@@ -96,7 +96,7 @@ class MeasuredBackend(unittest.TestCase):
 
             process = SimpleNamespace(communicate=lambda timeout: (b"", diagnostics))
             cell = SimpleNamespace(identity="a" * 32, clock="boot", port=50123, command_response=answer,
-                                   process=process, clean=lambda: None)
+                                   process=process, clean=lambda: cleaned.append(stage))
             context = {"run_id": "b" * 32, "attempt": "a" * 32, "mode": mode, "trials": 1, "stage": stage,
                        "touched_keys": 2, "offered_rate": 700, "build": {"seeds": {}}}
             with (tempfile.TemporaryDirectory() as tmp,
@@ -109,6 +109,7 @@ class MeasuredBackend(unittest.TestCase):
                                                            "wal_bytes": 600, "cpu_end_ns": 1500})):
                 return run_trial(context, Path(tmp))
 
+        cleaned = []
         self.assertNotIn("seal", trial("P1", "log"))
         for stage, mode, command, stamped, reason in (
                 ("wide_rows", "log", RuntimeError("measurement cell exited early"), None, "over the reader's limit"),
@@ -117,6 +118,8 @@ class MeasuredBackend(unittest.TestCase):
             seal = trial(stage, mode, command, stamped)["seal"]
             self.assertEqual(seal["outcome"], "lost")
             self.assertIn(reason, seal["reason"])
+        # Stopped: P1, the log cell that gave no answer (asked anyway), the key ledger and its scratch. Not the exited one.
+        self.assertEqual(cleaned, ["P1", "wide_rows", "wide_rows", "wide_rows"])
         slow = b"tynbase: evidence read incomplete\n"
         with patch("s006_backend.PRODUCT_SEAL_SECONDS", 0):
             seal = trial("wide_rows", "log", RuntimeError("exited"), diagnostics=slow)["seal"]
