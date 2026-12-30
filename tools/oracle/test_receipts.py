@@ -325,20 +325,8 @@ class Receipts(unittest.TestCase):
             write_k(self.root, "log", f"{case}-witness")
         for name in receipts.UNDO:
             gate("undo", name, previous)
-        def start_gate(times, status="match", **changes):
-            out = self.root / "gates/BM-04.a"
-            out.mkdir(parents=True, exist_ok=True)
-            (out / "samples.json").write_text(json.dumps({"client_ready_ns": times}))
-            (out / "receipt.json").write_text(json.dumps({
-                "gate": "BM-04.a", "sha": HEAD, "host_facts_sha256": HOST, "attempt": "a", "status": status,
-                "absolute_limit_ms": 1500, "relative": "not applicable",
-                "artifacts": {"samples.json": receipts.sha(out / "samples.json")}, **changes}))
-            digests["gates/BM-04.a"] = receipts.sha(out / "receipt.json")
-
         for name in receipts.PRIOR:
             gate("gates", name, HEAD)
-        fast, slow = [10**9] * 200, 2 * 10**9
-        start_gate(fast)
         for case in ("K01", "K02"):
             write_k(self.root, "undo", case)
             self.edit(f"undo/{case}/truth.json", build=previous)
@@ -350,7 +338,7 @@ class Receipts(unittest.TestCase):
         # G04 and the budgets have a gate receipt and an undo receipt, each with its own digest.
         self.assertEqual(checked(), ["match", "match"])
         # No receipt for BM-02.a, and none of a previous build's timings, is asked for.
-        removed = ("gates/BM-02.a", "undo/BM-02.a", "undo/BM-04.a")
+        removed = ("gates/BM-02.a", "gates/BM-04.a", "undo/BM-02.a", "undo/BM-04.a")
         self.assertFalse(set(removed) & set(digests))
         # Every receipt that is still asked for is still needed.
         for key in list(digests):
@@ -361,17 +349,6 @@ class Receipts(unittest.TestCase):
         bare = {key.split("/")[1]: value for key, value in digests.items()}
         self.assertEqual(checked(bare), ["pending", "pending"])
         self.assertEqual(checked(choice="key"), ["pending", "pending"])
-        for slow_starts, status, wanted_result in (
-                (3, "match", "match"), (4, "match", "pending"), (17, "match", "pending"),
-                (18, "match", "mismatch"), (18, "inconclusive", "mismatch"), (0, "inconclusive", "pending"), (0, "mismatch", "mismatch")):
-            start_gate(fast[slow_starts:] + [slow] * slow_starts, status)
-            self.assertEqual(checked()[0], wanted_result, (slow_starts, status))
-        for wrong in ({"relative": "match"}, {"absolute_limit_ms": 2000}):
-            start_gate(fast, **wrong)
-            self.assertEqual(checked()[0], "pending", wrong)
-        start_gate(fast[:199])
-        self.assertEqual(checked()[0], "pending")
-        start_gate(fast)
         gate("gates", "G04", HEAD, "mismatch")
         self.assertEqual(checked()[0], "mismatch")
         (self.root / "undo/C0/ref").write_text("changed")

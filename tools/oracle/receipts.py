@@ -44,9 +44,7 @@ gates (candidate) or undo (previous build), so "gates/BM-01.c" and "undo/BM-01.c
 receipts. A bare NAME does not count. The receipt is DIR/FOLDER/NAME/receipt.json,
 its sha256 is the designated one, and it says itself {"gate": NAME, "sha",
 "host_facts_sha256", "attempt", "status", "artifacts": {raw file: sha256}}. gates: G04,
-BM-01.c, BM-04.a (BM-02.a is judged in the join, not here). gates/BM-04.a is judged on the absolute limit, from its artifact
-samples.json {"client_ready_ns": [200 starts]}, and says "absolute_limit_ms": 1500 and
-"relative": "not applicable". undo: rollback (also "remaining": [] for what the rollback left
+BM-01.c (BM-02.a and BM-04.a are judged in the join, not here). undo: rollback (also "remaining": [] for what the rollback left
 behind), fixture, C0, BM-01.c (no timing gate: not applicable at the first S006), and for choice key also key-seed
 (candidate sha). Previous-build K01 and K02 are `drive undo K01 --build PREVIOUS_SHA`.
 The K verdicts of the chosen method are judged; accept_s006 ignores both checks when the
@@ -101,10 +99,9 @@ SCRIPT_WRITES = [check.load(case.lower())["runs"][0]["script_writes"] for case i
 NOT_RUN = json.loads((ROOT / "tests/cases/S006/expected.json").read_text())["not_run"]
 NOT_RUN_FOLDERS = {"G09": "rowbranch", "R6": "r6"}
 # Founder, 30 December 2026, first S006 only: no earlier build was accepted with these timings, so their undo is not
-# applicable, and BM-02.a of this build is judged in the join from pair a's P1, against the same limit.
-PRIOR = ("G04", "BM-01.c", "BM-04.a")
+# applicable, and BM-02.a and BM-04.a of this build are judged in the join from the timed pairs, against the same limits.
+PRIOR = ("G04", "BM-01.c")
 UNDO = ("rollback", "fixture", "C0", "BM-01.c")
-STARTS, START_LIMIT_NS = 200, 1_500_000_000  # BM-04.a, the absolute limit
 NCASES, GCASES = ROOT / "fixtures/ncases", ROOT / "fixtures/gcases"
 # scenario: (script, tables whose rows are saved)
 SCRIPTS = {
@@ -418,22 +415,6 @@ def load(path):
         return None
 
 
-def starts(folder, receipt):
-    """BM-04.a from its own samples: ranks of VALIDATION.md rule 6 at 200 starts.
-
-    A first acceptance has no earlier build, so only the absolute limit is judged."""
-    if (receipt.get("absolute_limit_ms"), receipt.get("relative")) != (START_LIMIT_NS // 10**6, "not applicable") \
-            or "samples.json" not in receipt["artifacts"]:
-        return "pending"
-    times = (load(folder / "samples.json") or {}).get("client_ready_ns")
-    if not (isinstance(times, list) and len(times) == STARTS and all(type(t) is int and t > 0 for t in times)):
-        return "pending"
-    ordered = sorted(times, reverse=True)
-    if ordered[17] > START_LIMIT_NS or receipt.get("status") == "mismatch":  # the 18th largest, or a failed start check
-        return "mismatch"
-    return "match" if ordered[3] <= START_LIMIT_NS and receipt.get("status") == "match" else "pending"
-
-
 class Run:
     def __init__(self, directory, head, host):
         self.directory, self.head, self.host, self.notes = directory, head, host, []
@@ -702,8 +683,6 @@ class Run:
             artifacts(path.parent, value.get("artifacts"))
         except (OSError, ValueError, TypeError):
             return "pending"
-        if (folder, name) == ("gates", "BM-04.a"):
-            return starts(path.parent, value)
         return value["status"] if value.get("status") in ("match", "mismatch") else "pending"
 
     def prior_gates(self, methods, references):
