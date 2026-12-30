@@ -98,6 +98,26 @@ P1_SECONDS, P1_WARMUP = 120, 30
 EIGHT_PAIRS = 20
 
 
+LONG_PAIRS, LONG_SECONDS, LONG_WARMUP = 5, 300, 60
+ROWS = (("median commit time", "median_ns"), ("CPU per committed row, seal included", "total_cpu_per_row"))
+
+
+def long_spec(p1):
+    """Founder's check of a short leg: the same pair of hosts, P1 again for off, log and key, at full length."""
+    return {**p1, "duration_seconds": LONG_SECONDS, "warmup_seconds": LONG_WARMUP,
+            "schedule": schedule(LONG_PAIRS, ("off", "log", "key"))}
+
+
+def dearer_log(legs):
+    """The rows in which the log costs more than the key ledger: the mean over the pairs that have both."""
+    pairs = {}
+    for leg in legs:
+        if leg["mode"] in ("log", "key") and leg["outcome"] == "verified":
+            pairs.setdefault(leg["pair"], {})[leg["mode"]] = leg
+    both = [pair for pair in pairs.values() if len(pair) == 2]
+    return [row for row, field in ROWS if both and sum(pair["log"][field] - pair["key"][field] for pair in both) > 0]
+
+
 def workload_stages(rate, seal_pairs):
     yield "P1", {"profile": "P1", "trials": 1, "touched_keys": 100, "clients_per_trial": 32,
                  "duration_seconds": P1_SECONDS, "warmup_seconds": P1_WARMUP, "checkpoint_at_share": 0.5,
@@ -335,7 +355,7 @@ NOT_JUDGED = {**_not_judged("not applicable: no previous build", "mean_previous"
 WHY = {"mismatch": "over the limit", "inconclusive": "not shown to be within the limit"}
 
 
-def decide(analysis, correct, unusable, ineligible, seal_pairs, host="H1", ruled_out=()):
+def decide(analysis, correct, unusable, ineligible, seal_pairs, host="H1", ruled_out=(), key_not_better=None):
     metrics = analysis["methods"]
     eligible, reasons = {}, {}
     for method in ("log", "key"):
@@ -358,6 +378,10 @@ def decide(analysis, correct, unusable, ineligible, seal_pairs, host="H1", ruled
     effects = {rival: effect(analysis["effects"][rival], not ({"log", rival} & unusable), seal_pairs == 400)
                for rival in RIVALS}
     decision = None if None in eligible.values() else selection(eligible["log"], eligible["key"], effects)
+    # Founder's rule: an unconfirmed cheaper ledger blocks only the switch to it and takes nothing from the log.
+    if key_not_better and decision == "switch_to_key_ledger":
+        decision = "continue_without_claim" if eligible["log"] else "stop"
+        reasons["key"]["P1-long"] = key_not_better
     result = {"eligible": eligible, "reasons": reasons, "effects": effects, "provisional_decision": decision, "status": "inconclusive",
               "not_judged": NOT_JUDGED}
     if decision == "stop":
@@ -385,7 +409,7 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
         pilot = stage(driver, directory, common, "calibration", {"mode": "off"}, timeout, report, run, recorded=joined)
         rate = number(pilot["maximum_commits_per_second"], 1) * 0.70
         unusable, ineligible, losing_incomplete, lost, ruled_out = set(), set(), set(), {}, set()
-        eight_wrong = set()
+        eight_wrong, ledger_check = set(), None
         seen = set()
         for name, spec in workload_stages(rate, seal_pairs):
             if joined and name.startswith("P1D-"):  # each may have stopped at its own look
@@ -394,6 +418,18 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
             phase = stage(driver, directory, common, name,
                           {"reuse_sessions": True, "fresh_clones": True, **spec}, timeout, report, run,
                           recorded=joined)
+            if name == "P1" and (rows := dearer_log(phase["legs"])):
+                try:
+                    long = stage(driver, directory, common, "P1-long",
+                                 {"reuse_sessions": True, "fresh_clones": True, **long_spec(spec)}, timeout, report,
+                                 run, recorded=joined)
+                    if any(leg["outcome"] != "verified" for leg in long["legs"]):
+                        raise ValueError("a long leg is not verified")
+                    # Judged on the rows that set the check off.
+                    state = "held" if set(rows) <= set(dearer_log(long["legs"])) else "turned round"
+                except (Stop, OSError, ValueError, KeyError, TypeError):
+                    state = "missing or broken"
+                ledger_check = {"rows": rows, "state": state}
             if name in LOSERS:  # it lost that case only; the run goes on
                 for mode in phase.get("ruled_out", []):
                     if mode == "off":  # no baseline for this case
@@ -419,7 +455,8 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
                 if name == "P1D-8":  # only reported, but not optional
                     if leg["outcome"] == "wrong":
                         eight_wrong.add(mode)
-                    elif leg["outcome"] != "verified" or leg.get("seal_ns") is None:
+                    # A censored leg is a figure of that mode, reported with its count.
+                    elif leg["outcome"] == "verified" and mode != "off" and leg.get("seal_ns") is None:
                         raise Stop("unfinished", "P1D-8 is incomplete")
                     continue
                 if leg["outcome"] != "verified":
@@ -436,14 +473,17 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
         if losing_incomplete:
             raise Stop("inconclusive", "losing-case evidence is incomplete: " + ", ".join(sorted(losing_incomplete)))
         analysis = stage(driver, directory, common, "analysis",
-                         {"inputs": {name: item["receipt_sha256"] for name, item in report.items()},
+                         {"inputs": {name: item["receipt_sha256"] for name, item in report.items()
+                                     if name != "P1-long"},
                           "load_pairs": LOAD_PAIRS, "seal_pairs": seal_pairs,
                           "trial_concurrency": [1, 8], "bootstrap_resamples": 10_000,
                           "effect_units": "paired original units", "separate_concurrency_bounds": True,
                           "no_speed_evidence": sorted(unusable), **({"sources": sources} if joined else {})},
                          timeout, report, run)
         result = decide(analysis["bounds"], correct, unusable, ineligible, seal_pairs, common.get("host", "H1"),
-                        ruled_out)
+                        ruled_out, None if not ledger_check or ledger_check["state"] == "held"
+                        else "the check at 300 s is " + ledger_check["state"])
+        result["cheaper_ledger_check"] = ledger_check
         result["censored_and_lost"] = lost
         result["eight_branches"] = {"state": "reported, not judged", "seal_ns": analysis["bounds"].get("eight_branches")}
         if eight_wrong:
@@ -502,7 +542,15 @@ def pair_run(driver, directory, common, options, timeout, report, run=run_driver
         for name in PAIRS[options.pair]:
             if options.sample_pairs and name.startswith("P1D-"):
                 specs[name]["schedule"] = specs[name]["schedule"][:options.sample_pairs]
-            step(name, {"reuse_sessions": True, "fresh_clones": True, **specs[name]})
+            phase = step(name, {"reuse_sessions": True, "fresh_clones": True, **specs[name]})
+            if name == "P1" and dearer_log(phase["legs"]):
+                extra = long_spec(specs[name])
+                if options.p1_seconds < P1_SECONDS or options.p1_warmup < P1_WARMUP:  # rehearsal
+                    extra.update(duration_seconds=options.p1_seconds, warmup_seconds=options.p1_warmup)
+                try:
+                    step("P1-long", {"reuse_sessions": True, "fresh_clones": True, **extra})
+                except Stop:  # missing or broken blocks the switch at --join, not the pair's P1
+                    pass
         result.update(status="inconclusive", reason=pair_recorded(options.pair))
     except Stop as error:
         result.update(status=error.status, reason=str(error))
@@ -540,7 +588,8 @@ def gather(folders, directory):
             request = json.loads((folder / name / "request.json").read_text())
             if request.get("offered_rate", rate) != rate:
                 raise Stop("usage", f"{name} was not offered its own pair's rate")
-        for name in (*names, *(("calibration",) if pair == "a" else ())):
+        extra = ("calibration", *(("P1-long",) if (folder / "P1-long").is_dir() else ())) if pair == "a" else ()
+        for name in (*names, *extra):
             shutil.copytree(folder / name, directory / name, symlinks=True)
             sources[name] = common["run_id"]
     return by_pair, sources
@@ -577,9 +626,8 @@ def apply_checks(result, checks, correct):
     choice, pending, failed, not_run = next((item for item in checks if item[0] == wanted), checks[0])
     pending, failed = bind_choice(decision, choice, pending, failed)
     result.update(pending_checks=pending, failed_checks=failed, not_run_checks=not_run)
-    if wrong := sorted(mode for mode, value in correct.items() if value is False):
-        result.update(status="mismatch", provisional_decision=None,
-                      reason="a wrong K verdict: " + ", ".join(wrong))
+    # A wrong K verdict rules out its method and no other: decide() has done so. It is named in the report.
+    result["wrong_k_verdicts"] = sorted(mode for mode, value in correct.items() if value is False)
     if failed and result["status"] in ("match", "inconclusive"):
         result.update(status="mismatch", reason="an independent S006 check failed")
     if pending and result["status"] == "match":

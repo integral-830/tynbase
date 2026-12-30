@@ -595,7 +595,7 @@ def workload_policy(request):
         # The scripts skip id 10, which the fixture does not hold.
         return [[1, last]] if last < 10 else [[1, 9], [11, last]]
 
-    if stage in ("P1", "calibration"):
+    if stage in ("P1", "P1-long", "calibration"):
         orders = {"allowed_ids": rows(101), "goal": step}
     elif stage == "wide_rows":
         orders = {"allowed_ids": rows(1000001), "goal": "pad becomes 2048 letters x; status is unchanged",
@@ -627,7 +627,7 @@ def load(cellspec, request, index, directory, local, parallel):
     pg_bin = load_bin(request)
     seed = load_seed(request, index)
     update_order = counted_update("orders", "status = (coalesce(status, 0) + 1) % 4", "id = :key + (:key >= 10)::integer", 1)
-    if stage in ("P1", "calibration"):
+    if stage in ("P1", "P1-long", "calibration"):
         script.write_text("\\set key random(1, 100)\n" + update_order)
         duration = request.get("duration_seconds", 60)
         warmup = request.get("warmup_seconds", 15)
@@ -741,7 +741,7 @@ def run_trial(context, directory):
         observed = {"outcome": "verified", "latency_ns": latencies, "committed_rows": len(latencies),
                     "offered_rate": context.get("offered_rate"),
                     **{key: sum(sample[key] for sample in loads) for key in ("cpu_ns", "wal_bytes")}}
-        if context["stage"] not in ("calibration", "P1", "wide_rows"):
+        if context["stage"] not in ("calibration", "P1", "P1-long", "wide_rows"):
             required = 100_000 if context["stage"] == "hot_key" else context.get("touched_keys", 10_000)
             if any(len(sample["latency_ns"]) != required for sample in loads):
                 return {"prepared": {"clock": sessions[0][0].clock, "clones": clones},

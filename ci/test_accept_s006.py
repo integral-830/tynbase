@@ -51,7 +51,7 @@ class Driver:
         if "schedule" in sent:
             result["legs"] = [
                 {"pair": pair, "mode": mode, "attempt": f"{name}-{pair}-{mode}", "outcome": "verified",
-                 "committed": 100000}
+                 "committed": 100000, "median_ns": 30, "total_cpu_per_row": 15}
                 for pair, order in enumerate(sent["schedule"], 1) for mode in order
             ]
             if name in ("P1D-1", "P1D-8"):
@@ -285,13 +285,14 @@ class Runner(unittest.TestCase):
                     self.assertEqual(result["selected_gates"][gate], status)
 
     def test_eight_branches_are_only_reported_but_not_optional(self):
-        for outcome, status in (("wrong", "mismatch"), ("censored", "unfinished")):
+        for outcome, status in (("wrong", "mismatch"), ("censored", "match")):
             def vary(sent, result, _directory):
                 if sent["stage"] == "P1D-8":
                     result["legs"][0].update(outcome=outcome, deadline_ns=1)
 
             observed, _ = self.measure(Driver(vary))
-            self.assertEqual((observed["status"], observed["provisional_decision"]), (status, None), observed)
+            self.assertEqual(observed["status"], status, observed)
+            self.assertEqual(observed["provisional_decision"] is None, outcome == "wrong")
         driver = Driver()
         observed, _ = self.measure(driver)
         self.assertEqual(observed["eight_branches"]["state"], "reported, not judged")
@@ -329,8 +330,39 @@ class Runner(unittest.TestCase):
         self.assertEqual(correct, {"log": False, "key": None})
         result = {"status": "match", "provisional_decision": "continue_with_claim"}
         apply_checks(result, [("log", [], [], [])], correct)
-        self.assertEqual((result["status"], result["provisional_decision"], result["reason"]),
-                         ("mismatch", None, "a wrong K verdict: log"))
+        self.assertEqual((result["status"], result["provisional_decision"], result["wrong_k_verdicts"]),
+                         ("match", "continue_with_claim", ["log"]))
+
+    def test_a_cheaper_ledger_is_checked_at_300_seconds_before_any_switch(self):
+        for long_log, lose_long, state in ((40, False, "held"), (30, False, "turned round"),
+                                           (40, True, "missing or broken")):
+            def vary(sent, result, _directory):
+                if sent["stage"] in ("P1", "P1-long"):
+                    dearer = 40 if sent["stage"] == "P1" else long_log
+                    for leg in result["legs"]:
+                        if leg["mode"] == "log":
+                            leg["median_ns"] = dearer
+                    if sent["stage"] == "P1-long" and lose_long:
+                        result["status"] = "pending"
+                if sent["stage"] == "P1D-1":  # the log has no seal figure: the key ledger would be chosen
+                    result["legs"][0]["seal_ns"] = 1
+                if sent["stage"] == "P1":
+                    result["ruled_out"] = []
+
+            def bounds(sent, result, directory):
+                vary(sent, result, directory)
+                if sent["stage"] == "analysis":
+                    result["bounds"]["effects"]["key"]["seal_ratio"] = [0.7, 0.7]
+                    result["bounds"]["effects"]["key"]["ledger_increase"] = [0.0, 0.0]
+
+            driver = Driver(bounds)
+            observed, _ = self.measure(driver)
+            sent = {request["stage"]: request for request in driver.requests}
+            self.assertEqual((sent["P1-long"]["duration_seconds"], len(sent["P1-long"]["schedule"])), (300, 5))
+            self.assertNotIn("P1-long", sent["analysis"]["inputs"])
+            self.assertEqual(observed["cheaper_ledger_check"], {"rows": ["median commit time"], "state": state})
+            self.assertEqual(observed["provisional_decision"],
+                             "switch_to_key_ledger" if state == "held" else "continue_without_claim", observed)
 
     def test_pending_stage_does_not_become_a_pass(self):
         def vary(sent, result, _directory):

@@ -60,6 +60,13 @@ from accept_baseline import paired_durations, p95_ratio
 from accept_s006 import DIGEST, FORMAT, LOSERS, MODES, PROFILE_SEED, RIVALS, artifacts, number, schedule, sha
 
 WORKLOADS = ("P1", "P1D-1", "P1D-8", *LOSERS)
+# P1-long is P1 at 300 s after 60 s, for the check of a ledger that looks cheaper than the log.
+P1_STAGES = ("P1", "P1-long")
+
+
+def stage_modes(stage):
+    """Which modes a pair of this stage holds. Capture off has no seal."""
+    return ("off", "log", "key") if stage == "P1-long" else MODES[1:] if stage.startswith("P1D-") else MODES
 # Their writes are not timed and the profile gives them no rate.
 UNPACED = ("P1D-1", "P1D-8", "hot_key")
 OUTCOMES = ("verified", "wrong", "censored")
@@ -263,7 +270,7 @@ def run_leg(backend, request, pair, mode, directory, seen):
                     if verify_report(report, output / str(index), context) != "match":
                         raise ValueError("a verified leg has an independent mismatch")
         if leg["outcome"] == "verified":
-            if request["stage"] == "P1":
+            if request["stage"] in P1_STAGES:
                 if sealed is not None:
                     seal_time(sealed, output, prepared["clock"], request["trials"])
                 leg.update(p1_metrics(request, load, sealed))
@@ -293,10 +300,10 @@ def calibration(backend, request, directory):
 
 def workload(backend, request, directory):
     plan = request["schedule"]
-    if (not plan or plan != schedule(len(plan)) or request["trials"] != (8 if request["stage"] == "P1D-8" else 1)
+    if (not plan or plan != schedule(len(plan), stage_modes(request["stage"])) or request["trials"] != (8 if request["stage"] == "P1D-8" else 1)
             or request["fresh_clones"] is not True or request["reuse_sessions"] is not True):
         raise ValueError("the trial schedule or isolation request differed from the profile")
-    if request["stage"] == "P1":
+    if request["stage"] in P1_STAGES:
         number(request["offered_rate"], 1)
     elif request["stage"] in UNPACED:
         request = {key: value for key, value in request.items() if key != "offered_rate"}
@@ -321,7 +328,7 @@ def workload(backend, request, directory):
                 "seal_request", "durable_report_fsynced", "outside_timer"):
         raise ValueError("the seal clock does not match the BM-03 contract")
     seen = set()
-    paced = request["stage"] in ("P1", "unrelated_writes")
+    paced = request["stage"] in (*P1_STAGES, "unrelated_writes")
     pairs = directory / "pairs"
     pairs.mkdir(exist_ok=True)
     tries = [json.loads(path.read_text()) for path in sorted(pairs.glob("*.json"))]
@@ -362,7 +369,7 @@ def workload(backend, request, directory):
             # Never because a capture mode is slow: that is its own result, not a fault of the run.
             broken = sorted({leg["mode"] for leg in done[1] if leg["outcome"] == "wrong"
                              or (leg["mode"] == "off" and leg["outcome"] != "verified"
-                                 and request["stage"] in ("P1", "P1D-1", "P1D-8"))})
+                                 and request["stage"] in (*P1_STAGES, "P1D-1", "P1D-8"))})
             if broken:
                 raise Broken("the first pair is broken in " + ", ".join(broken))
         legs.extend(done[pair])
@@ -479,8 +486,7 @@ def measured_bounds(rows):
     # One branch decides the 2,000 ms limit and the 0.50x ratio. Eight branches are only reported.
     p1d, eight = [rows["P1D-1"]], rows["P1D-8"]
     if (len(p1) != 30 or len(p1d[0]) not in (100, 200, 400) or len(eight) != 20
-            or any(row["off"]["outcome"] != "verified" for row in p1)
-            or any(leg["outcome"] != "verified" for row in eight for leg in row.values())):
+            or any(row["off"]["outcome"] != "verified" for row in p1)):
         raise Pending("complete verified P1 and P1D pairs are required for analysis")
     unavailable = {mode for block in (p1, *p1d) for row in block for mode, leg in row.items()
                    if leg["outcome"] != "verified"}
@@ -516,8 +522,15 @@ def measured_bounds(rows):
         ])
     reported = {}
     for mode in MODES[1:]:
-        seals = values(eight, mode, "seal_ns")
-        reported[mode] = {"median_ns": statistics.median(seals), "interval_ns": bootstrap(seals, statistics.median)}
+        if any(row[mode]["outcome"] == "wrong" for row in eight):  # accept_s006 fails the run for it
+            reported[mode] = {"outcome": "wrong"}
+            continue
+        done = [row for row in eight if row[mode]["outcome"] == "verified"]
+        reported[mode] = {"censored": len(eight) - len(done)}
+        if done:
+            seals = values(done, mode, "seal_ns")
+            reported[mode].update(median_ns=statistics.median(seals),
+                                  interval_ns=bootstrap(seals, statistics.median))
     return {"methods": methods, "effects": effects, "eight_branches": reported}
 
 
@@ -681,7 +694,7 @@ def run_stage(request, directory, executable):
         result = calibration(call, request, directory)
     elif stage == "analysis":
         result = analyze(call, request, directory)
-    elif stage in WORKLOADS:
+    elif stage in (*WORKLOADS, "P1-long"):
         result = workload(call, request, directory)
     else:
         raise ValueError("unknown S006 stage")

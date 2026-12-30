@@ -9,8 +9,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from accept import Stop
-from accept_s006 import MODES, schedule, sha, stage
-from s006_driver import (WORKLOADS, stage_rows, Pending, main, measured_bounds, p1_metrics, reference_ratio, seal_bounds,
+from accept_s006 import MODES, long_spec, schedule, sha, stage, workload_stages
+from s006_driver import (WORKLOADS, stage_modes, stage_rows, Pending, main, measured_bounds, p1_metrics, reference_ratio, seal_bounds,
                         seal_time, verify_report, reference_evidence)
 
 
@@ -89,7 +89,7 @@ class Backend:
 class Driver(unittest.TestCase):
     common = {"run_id": "a" * 32, "sha": "b" * 40, "host": "H1-S", "host_facts_sha256": "0" * 64,
               "target": {"measured_alias": "fake", "remote_root": "/repo", "pg_bin": "/pg"}}
-    seal_spec = {"trials": 8, "schedule": schedule(2), "fresh_clones": True, "reuse_sessions": True,
+    seal_spec = {"trials": 8, "schedule": schedule(2, MODES[1:]), "fresh_clones": True, "reuse_sessions": True,
                  "seal_start": "seal_request", "seal_end": "durable_report_fsynced",
                  "oracle_verification": "outside_timer"}
 
@@ -106,7 +106,7 @@ class Driver(unittest.TestCase):
             def stops(executable_, operation, context):
                 if operation == "trial":
                     trials.append(context)
-                    if len(trials) == len(MODES) + 3:  # in the second pair
+                    if len(trials) == 4 + 3:  # in the second pair
                         raise SystemExit("stopped")
                 return backend(executable_, operation, context)
 
@@ -115,7 +115,7 @@ class Driver(unittest.TestCase):
                     self.assertTrue((root / "timed").exists())
                 return backend(executable_, operation, context)
 
-            spec = {**self.seal_spec, "trials": 1, "schedule": schedule(3)}
+            spec = {**self.seal_spec, "trials": 1, "schedule": schedule(3, MODES[1:])}
             environment = {"TYN_S006_BACKEND": str(executable), "TYN_S006_MARK_DIR": str(root),
                            "TYN_S006_COPY_WAIT_S": "0"}
             with patch.dict(os.environ, environment), patch("s006_driver.run_backend", side_effect=stops):
@@ -125,7 +125,7 @@ class Driver(unittest.TestCase):
             first = {path.parent.name: path.read_bytes() for path in root.glob("P1D-1/*/leg.json")}
             cut = next(path for path in (root / "P1D-1").iterdir() if path.is_dir() and path.name not in first)
             (cut / "leg.part").write_text('{"sess')  # killed while the record of a leg was being written
-            self.assertEqual(len(first), len(MODES) + 2)
+            self.assertEqual(len(first), 4 + 2)
             (root / "copying").touch()  # an old copy mark does not stop the run
             with patch.dict(os.environ, environment), patch("s006_driver.run_backend", side_effect=seen_marks):
                 done = stage("driver", root, self.common, "P1D-1", spec, 10, {}, self.call, resume=True)
@@ -135,8 +135,8 @@ class Driver(unittest.TestCase):
             self.assertEqual([(leg["pair"], leg["mode"]) for leg in done["legs"]],
                              [(pair, mode) for pair, order in enumerate(spec["schedule"], 1) for mode in order])
             kept = [leg["attempt"] for leg in done["legs"]]
-            self.assertEqual(set(kept[:len(MODES)]) - set(first), set(), "the finished pair is not run again")
-            self.assertEqual(set(kept[len(MODES):]) & set(first), set(), "no leg of the part pair is carried over")
+            self.assertEqual(set(kept[:4]) - set(first), set(), "the finished pair is not run again")
+            self.assertEqual(set(kept[4:]) & set(first), set(), "no leg of the part pair is carried over")
             self.assertEqual(len(done["discarded"]), 3, "two legs of the part pair and the interrupted one")
             self.assertEqual({name: (root / "P1D-1" / name / "leg.json").read_bytes() for name in first}, first)
             self.assertEqual(list(root.glob("P1D-1/*/leg.part")), [cut / "leg.part"], "finished legs leave none")
@@ -256,11 +256,11 @@ class Driver(unittest.TestCase):
                 observed = stage("driver", root, self.common, "P1D-8", self.seal_spec, 10, recorded, self.call)
                 stage("driver", root, self.common, "cleanup", {}, 10, recorded, self.call)
             self.assertEqual(pilot["maximum_commits_per_second"], 1100)
-            expected = [(index, mode) for index, order in enumerate(schedule(2), 1) for mode in order]
+            expected = [(index, mode) for index, order in enumerate(self.seal_spec["schedule"], 1) for mode in order]
             self.assertEqual([(leg["pair"], leg["mode"]) for leg in observed["legs"]], expected)
-            self.assertEqual({leg.get("seal_ns") for leg in observed["legs"]}, {None, 400})
+            self.assertEqual({leg.get("seal_ns") for leg in observed["legs"]}, {400})
             prepared = [req for op, req in backend.requests if op == "trial"]
-            self.assertEqual(len({request["attempt"] for request in prepared}), 10)
+            self.assertEqual(len({request["attempt"] for request in prepared}), 8)
             self.assertTrue(all(request["trials"] == 8 and request["reuse_sessions"] for request in prepared))
             cleaned = [req.get("attempt") for op, req in backend.requests if op == "cleanup"]
             self.assertEqual(cleaned, [req["attempt"] for req in prepared] + [None])
@@ -275,7 +275,7 @@ class Driver(unittest.TestCase):
                 executable = root / "backend"
                 executable.touch(mode=0o700)
                 backend = Backend()
-                spec = {**self.seal_spec, "trials": 8 if name == "P1D-8" else 1}
+                spec = {**self.seal_spec, "trials": 8 if name == "P1D-8" else 1, "schedule": schedule(2, stage_modes(name))}
                 with (patch.dict(os.environ, {"TYN_S006_BACKEND": str(executable)}),
                       patch("s006_driver.run_backend", side_effect=backend)):
                     stage("driver", root, self.common, "calibration", {"mode": "off"}, 10, {}, self.call)
@@ -404,6 +404,13 @@ class Driver(unittest.TestCase):
         self.assertEqual(bounds["methods"]["log"]["seal_p95_ns"], [101, 101])
         self.assertEqual(bounds["methods"]["key"]["mean_off"], [1.0, 1.0])
         self.assertEqual(bounds["eight_branches"]["log"]["median_ns"], 2 * 101)
+        wrong = self.analysis_rows()
+        wrong["P1D-8"][0] = {**wrong["P1D-8"][0], "key": {"outcome": "wrong"}}
+        self.assertEqual(measured_bounds(wrong)["eight_branches"]["key"], {"outcome": "wrong"})
+        late = self.analysis_rows()
+        late["P1D-8"][0] = {**late["P1D-8"][0], "key": {"outcome": "censored"}}
+        figures = measured_bounds(late)["eight_branches"]["key"]
+        self.assertEqual((figures["censored"], figures["median_ns"]), (1, 2 * 101 + 2))
         rows["P1D-1"][0]["append"]["outcome"] = "censored"
         partial = measured_bounds(rows)
         self.assertEqual(partial["effects"]["append"], {})
@@ -476,6 +483,39 @@ class Driver(unittest.TestCase):
                 stage_rows(request, root)
             with patch("s006_driver.artifacts"):
                 stage_rows({**request, "sources": dict.fromkeys(inputs, "a" * 32)}, root)
+
+    def test_every_planned_stage_has_the_schedule_the_driver_expects(self):
+        specs = dict(workload_stages(700.0, 100))
+        specs["P1-long"] = long_spec(specs["P1"])
+        for name, spec in specs.items():
+            self.assertEqual(spec["schedule"], schedule(len(spec["schedule"]), stage_modes(name)), name)
+
+    def test_every_stage_starts_through_the_real_driver(self):
+        specs = dict(workload_stages(700.0, 100))
+        specs["P1-long"] = long_spec(specs["P1"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            executable = root / "backend"
+            executable.touch(mode=0o700)
+            backend = Backend()
+
+            def measured(executable_, operation, context):
+                receipt = backend(executable_, operation, context)
+                if operation == "trial":
+                    receipt["load"].update(offered_rate=context.get("offered_rate"), latency_ns=[30, 40],
+                                           committed_rows=2, cpu_ns=80, wal_bytes=40, cpu_end_ns=80)
+                    if "seal" in receipt:
+                        receipt["seal"]["cpu_with_seal_ns"] = 90
+                return receipt
+
+            common = {**self.common, "rehearsal": True}
+            with (patch.dict(os.environ, {"TYN_S006_BACKEND": str(executable), "TYN_S006_UNRELATED_RATE": "1"}),
+                  patch("s006_driver.run_backend", side_effect=measured)):
+                stage("driver", root, self.common, "calibration", {"mode": "off"}, 10, {}, self.call)
+                for name, spec in specs.items():
+                    spec = {**spec, "schedule": spec["schedule"][:1], "reuse_sessions": True, "fresh_clones": True}
+                    done = stage("driver", root, common, name, spec, 10, {}, self.call)
+                    self.assertEqual([leg["mode"] for leg in done["legs"]], spec["schedule"][0], name)
 
     def test_raw_reference_leg_must_match_bound_run(self):
         with tempfile.TemporaryDirectory() as tmp:
