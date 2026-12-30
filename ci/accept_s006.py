@@ -11,8 +11,8 @@ capture leg reports seal_ns from seal request to report fsync on the same
 monotonic clock. Oracle verification determines the outcome after the timer
 ends. The analysis request binds its confidence bounds to the recorded receipts.
 
---pair a|b|c runs calibration and the stages of one host pair: a P1; b P1D-1 and the
-losing cases; c P1D-8. It runs no analysis and always ends inconclusive. --resume
+--pair a|b|c runs calibration and the stages of one host pair: a P1; b P1D-1; c P1D-8 and
+the losing cases. It runs no analysis and always ends inconclusive. --resume
 RUN_ID continues a stopped one: recorded stages and pairs that finished are kept, and
 a larger --seal-pairs extends them. With any size below the plan's it is a rehearsal,
 never judged, and only then may a P1 leg have under 100,000 commits. --join A B C
@@ -77,10 +77,10 @@ def bounds(value, minimum=None):
     return low, high
 
 
-def schedule(pairs):
-    """Every matched block includes all modes. Adjacent blocks reverse their order."""
+def schedule(pairs, modes=MODES):
+    """Every matched block includes all of the modes. Adjacent blocks reverse their order."""
     rng = random.Random(PROFILE_SEED)
-    order = list(MODES)
+    order = list(modes)
     rows = []
     for pair in range(1, pairs + 1):
         if pair % 2:
@@ -95,6 +95,9 @@ def schedule(pairs):
 P1_SECONDS, P1_WARMUP = 120, 30
 
 
+EIGHT_PAIRS = 20
+
+
 def workload_stages(rate, seal_pairs):
     yield "P1", {"profile": "P1", "trials": 1, "touched_keys": 100, "clients_per_trial": 32,
                  "duration_seconds": P1_SECONDS, "warmup_seconds": P1_WARMUP, "checkpoint_at_share": 0.5,
@@ -103,7 +106,10 @@ def workload_stages(rate, seal_pairs):
         yield f"P1D-{trials}", {"profile": "P1D", "trials": trials, "touched_keys": 10_000,
                                 "seal_start": "seal_request", "seal_end": "durable_report_fsynced",
                                 "seal_form": "local", "oracle_verification": "outside_timer",
-                                "batch_start": "submission", "schedule": schedule(seal_pairs)}
+                                "batch_start": "submission",
+                                # Founder's decision: no capture-off legs (off has no seal), and eight branches
+                                # are 20 pairs that are only reported. Looks apply to one branch.
+                                "schedule": schedule(seal_pairs if trials == 1 else EIGHT_PAIRS, MODES[1:])}
     for name, workload in LOSERS.items():
         yield name, {"profile": "P1D", "trials": 1, "schedule": schedule(2), **workload}
 
@@ -148,7 +154,7 @@ def seal(directory):
 
 
 # The founder's host pairs for the first S006. Each runs its own calibration.
-PAIRS = {"a": ("P1",), "b": ("P1D-1", *LOSERS), "c": ("P1D-8",)}
+PAIRS = {"a": ("P1",), "b": ("P1D-1",), "c": ("P1D-8", *LOSERS)}
 # What two pairs' requests may differ in. The offered rate is checked against that pair's own calibration.
 PAIR_OWN = {"run_id", "host_facts_sha256", "target", "pair", "offered_rate"}
 SAME_FOR_ALL = ("step", "sha", "host", "fixture_seed", "measured_versions", "driver_sha256", "rehearsal")
@@ -379,11 +385,12 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
         pilot = stage(driver, directory, common, "calibration", {"mode": "off"}, timeout, report, run, recorded=joined)
         rate = number(pilot["maximum_commits_per_second"], 1) * 0.70
         unusable, ineligible, losing_incomplete, lost, ruled_out = set(), set(), set(), {}, set()
+        eight_wrong = set()
         seen = set()
         for name, spec in workload_stages(rate, seal_pairs):
             if joined and name.startswith("P1D-"):  # each may have stopped at its own look
                 recorded = json.loads((directory / name / "request.json").read_text())["schedule"]
-                spec["schedule"] = schedule(len(recorded))
+                spec["schedule"] = schedule(len(recorded), MODES[1:])
             phase = stage(driver, directory, common, name,
                           {"reuse_sessions": True, "fresh_clones": True, **spec}, timeout, report, run,
                           recorded=joined)
@@ -402,6 +409,12 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
                         losing_incomplete.add(name)
                     continue
                 mode = leg["mode"]
+                if name == "P1D-8":  # only reported, but not optional
+                    if leg["outcome"] == "wrong":
+                        eight_wrong.add(mode)
+                    elif leg["outcome"] != "verified" or leg.get("seal_ns") is None:
+                        raise Stop("unfinished", "P1D-8 is incomplete")
+                    continue
                 if leg["outcome"] != "verified":
                     unusable.add(mode)
                     if leg["outcome"] == "wrong" or name == "P1":
@@ -425,6 +438,10 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
         result = decide(analysis["bounds"], correct, unusable, ineligible, seal_pairs, common.get("host", "H1"),
                         ruled_out)
         result["censored_and_lost"] = lost
+        result["eight_branches"] = {"state": "reported, not judged", "seal_ns": analysis["bounds"].get("eight_branches")}
+        if eight_wrong:
+            result.update(status="mismatch", provisional_decision=None,
+                          reason="a wrong verdict at eight branches: " + ", ".join(sorted(eight_wrong)))
     except Stop as error:
         result.update(status=error.status, reason=str(error))
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError,
@@ -559,21 +576,20 @@ def joined(options):
         if options.driver is None or not options.oracle_evidence:
             raise Stop("inconclusive", "S006 needs the workload driver and independent oracle evidence")
         by_pair, sources = gather([path.resolve(strict=True) for path in options.join], folder)
-        first, measured = by_pair["a"][1], by_pair["b"][1]
+        first, measured = by_pair["a"][1], by_pair["c"][1]
         if first["sha"] != clean_head() or first["host"] != options.host:
             raise Stop("usage", "join on the revision and host type that made the folders")
         driver = options.driver.resolve(strict=True)
         if sha(driver) != first["driver_sha256"]:
             raise Stop("usage", "the workload driver differs from the one that ran")
         oracles = [path.resolve(strict=True) for path in options.oracle_evidence]
-        # Correctness was run on pair b: its host facts are the ones the oracle evidence must carry.
+        # Correctness was run on pair c: its host facts are the ones the oracle evidence must carry.
         common.update({key: first[key] for key in SAME_FOR_ALL if key in first},
                       host_facts_sha256=measured["host_facts_sha256"], sources=sources,
                       pair_host_facts={pair: own["host_facts_sha256"] for pair, (_, own) in by_pair.items()},
                       oracle_sha256=[sha(path) for path in oracles])
         correct, checks = judged_checks(oracles, first["sha"], measured["host_facts_sha256"])
-        seal_pairs = min(len(json.loads((folder / name / "request.json").read_text())["schedule"])
-                         for name in ("P1D-1", "P1D-8"))
+        seal_pairs = len(json.loads((folder / "P1D-1/request.json").read_text())["schedule"])
         stage_common = {key: value for key, value in common.items()
                         if key not in ("sources", "pair_host_facts", "oracle_sha256")}
         result = measure(driver, folder, stage_common, correct, seal_pairs, 18 * 3600, report, sources=sources)

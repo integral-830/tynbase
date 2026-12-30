@@ -401,12 +401,13 @@ class Driver(unittest.TestCase):
         rows = self.analysis_rows()
         self.assertEqual(seal_bounds(list(range(1, 101))), [90, 99])
         bounds = measured_bounds(rows)
-        self.assertEqual(bounds["methods"]["log"]["seal_p95_ns"], [202, 202])
+        self.assertEqual(bounds["methods"]["log"]["seal_p95_ns"], [101, 101])
         self.assertEqual(bounds["methods"]["key"]["mean_off"], [1.0, 1.0])
-        rows["P1D-8"][0]["append"]["outcome"] = "censored"
+        self.assertEqual(bounds["eight_branches"]["log"]["median_ns"], 2 * 101)
+        rows["P1D-1"][0]["append"]["outcome"] = "censored"
         partial = measured_bounds(rows)
         self.assertEqual(partial["effects"]["append"], {})
-        self.assertEqual(partial["methods"]["log"]["seal_p95_ns"], [202, 202])
+        self.assertEqual(partial["methods"]["log"]["seal_p95_ns"], [101, 101])
         rows["P1"][0]["off"]["outcome"] = "censored"
         with self.assertRaisesRegex(Pending, "verified"):
             measured_bounds(rows)
@@ -415,9 +416,9 @@ class Driver(unittest.TestCase):
     def analysis_rows():
         p1 = {mode: {"outcome": "verified", "mean_ns": 40, "p99_ns": 50, "median_ns": 30,
                      "cpu_per_commit": 10, "total_cpu_per_row": 15} for mode in MODES}
-        legs1 = {mode: {"outcome": "verified", "seal_ns": index + 100} for index, mode in enumerate(MODES)}
+        legs1 = {mode: {"outcome": "verified", "seal_ns": index + 100} for index, mode in enumerate(MODES) if index}
         legs8 = {mode: {**leg, "seal_ns": 2 * leg["seal_ns"]} for mode, leg in legs1.items()}
-        return {"P1": [p1] * 30, "P1D-1": [legs1] * 100, "P1D-8": [legs8] * 100}
+        return {"P1": [p1] * 30, "P1D-1": [legs1] * 100, "P1D-8": [legs8] * 20}
 
     @staticmethod
     def reference_pairs(count):

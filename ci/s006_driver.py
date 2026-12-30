@@ -460,11 +460,11 @@ def stage_rows(request, root):
         if stage != "calibration":
             rows = []
             for index, order in enumerate(source["schedule"], 1):
-                chunk = receipt["legs"][(index - 1) * len(MODES):index * len(MODES)]
+                chunk = receipt["legs"][(index - 1) * len(order):index * len(order)]
                 if [(leg["pair"], leg["mode"]) for leg in chunk] != [(index, mode) for mode in order]:
                     raise ValueError("stored pair order differs")
                 rows.append({leg["mode"]: leg for leg in chunk})
-            if len(receipt["legs"]) != len(rows) * len(MODES):
+            if len(receipt["legs"]) != sum(map(len, source["schedule"])):
                 raise ValueError("unexpected timing legs")
             result[stage] = rows
     return result
@@ -476,13 +476,14 @@ def values(rows, mode, name):
 
 def measured_bounds(rows):
     p1 = rows["P1"]
-    p1d = [rows[name] for name in ("P1D-1", "P1D-8")]
-    if (len(p1) != 30 or any(len(block) not in (100, 200, 400) for block in p1d)
-            or any(row[mode]["outcome"] != "verified" for row in p1 for mode in ("off",))
-            or any(row["off"]["outcome"] != "verified" for block in p1d for row in block)):
+    # One branch decides the 2,000 ms limit and the 0.50x ratio. Eight branches are only reported.
+    p1d, eight = [rows["P1D-1"]], rows["P1D-8"]
+    if (len(p1) != 30 or len(p1d[0]) not in (100, 200, 400) or len(eight) != 20
+            or any(row["off"]["outcome"] != "verified" for row in p1)
+            or any(leg["outcome"] != "verified" for row in eight for leg in row.values())):
         raise Pending("complete verified P1 and P1D pairs are required for analysis")
-    unavailable = {mode for block in (p1, *p1d) for row in block for mode in MODES
-                   if row[mode]["outcome"] != "verified"}
+    unavailable = {mode for block in (p1, *p1d) for row in block for mode, leg in row.items()
+                   if leg["outcome"] != "verified"}
     methods = {}
     for mode in ("log", "key"):
         if any(row[mode]["outcome"] != "verified" for row in p1):
@@ -513,7 +514,11 @@ def measured_bounds(rows):
             bootstrap(list(zip(values(block, "log", "seal_ns"), values(block, rival, "seal_ns"), strict=True)),
                       p95_ratio, corrected_looks=True) for block in p1d
         ])
-    return {"methods": methods, "effects": effects}
+    reported = {}
+    for mode in MODES[1:]:
+        seals = values(eight, mode, "seal_ns")
+        reported[mode] = {"median_ns": statistics.median(seals), "interval_ns": bootstrap(seals, statistics.median)}
+    return {"methods": methods, "effects": effects, "eight_branches": reported}
 
 
 def reference_ratio(pairs, count, tail=False):

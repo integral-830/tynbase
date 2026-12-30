@@ -111,14 +111,14 @@ class Runner(unittest.TestCase):
     def test_a_larger_look_extends_the_recorded_pairs_and_nothing_else_may_change(self):
         with tempfile.TemporaryDirectory() as tmp:
             common, driver = {"sha": "a" * 40}, Driver()
-            pair_run("test-only", Path(tmp), common, self.pair_options("c"), 3, {}, run=driver)
-            resumed = self.pair_options("c", resume="x", seal_pairs=200)
+            pair_run("test-only", Path(tmp), common, self.pair_options("b"), 3, {}, run=driver)
+            resumed = self.pair_options("b", resume="x", seal_pairs=200)
             pair_run("test-only", Path(tmp), common, resumed, 3, {}, run=driver)
-            sent = [request for request in driver.requests if request["stage"] == "P1D-8"]
+            sent = [request for request in driver.requests if request["stage"] == "P1D-1"]
             self.assertEqual([len(request["schedule"]) for request in sent], [100, 200])
             self.assertEqual(sent[1]["schedule"][:100], sent[0]["schedule"])
-            self.assertTrue((Path(tmp) / "P1D-8/request-1.json").is_file())
-            result = pair_run("test-only", Path(tmp), common, self.pair_options("c", resume="x"), 3, {}, run=driver)
+            self.assertTrue((Path(tmp) / "P1D-1/request-1.json").is_file())
+            result = pair_run("test-only", Path(tmp), common, self.pair_options("b", resume="x"), 3, {}, run=driver)
             self.assertIn("other settings", result["reason"])
 
     def three_pairs(self, root, **changes):
@@ -141,7 +141,7 @@ class Runner(unittest.TestCase):
             joined = root / "joined"
             joined.mkdir()
             by_pair, sources = gather(folders, joined)
-            self.assertEqual((sources["P1"], sources["P1D-8"], sources["wide_rows"]), ("1" * 32, "3" * 32, "2" * 32))
+            self.assertEqual((sources["P1"], sources["P1D-1"], sources["wide_rows"]), ("1" * 32, "2" * 32, "3" * 32))
             driver, report = Driver(), {}
             common = {"sha": "a" * 40, "host": "H1-8", "host_facts_sha256": "b" * 64, "run_id": "f" * 32,
                       "fixture_seed": 1, "measured_versions": {}, "driver_sha256": "d", "step": "S006"}
@@ -266,9 +266,9 @@ class Runner(unittest.TestCase):
     def test_missing_or_censored_seal_cannot_pass_for_the_selected_method(self):
         for stage, mode, censored, decision, status in (
                 ("P1D-1", "key", True, "switch_to_key_ledger", "inconclusive"),
-                ("P1D-8", "log", False, "switch_to_key_ledger", "match"),
-                ("P1D-8", "key", False, "switch_to_key_ledger", "inconclusive"),
-                ("P1D-8", "summary", False, "continue_without_claim", "match")):
+                ("P1D-1", "log", False, "switch_to_key_ledger", "match"),
+                ("P1D-1", "key", False, "switch_to_key_ledger", "inconclusive"),
+                ("P1D-1", "summary", False, "continue_without_claim", "match")):
             with self.subTest(stage=stage, mode=mode, censored=censored):
                 def vary(sent, result, _directory):
                     if sent["stage"] == stage:
@@ -281,6 +281,22 @@ class Runner(unittest.TestCase):
                 self.assertEqual((result["provisional_decision"], result["status"]), (decision, status))
                 for gate in ("seal_p95_ns",):
                     self.assertEqual(result["selected_gates"][gate], status)
+
+    def test_eight_branches_are_only_reported_but_not_optional(self):
+        for outcome, status in (("wrong", "mismatch"), ("censored", "unfinished")):
+            def vary(sent, result, _directory):
+                if sent["stage"] == "P1D-8":
+                    result["legs"][0].update(outcome=outcome, deadline_ns=1)
+
+            observed, _ = self.measure(Driver(vary))
+            self.assertEqual((observed["status"], observed["provisional_decision"]), (status, None), observed)
+        driver = Driver()
+        observed, _ = self.measure(driver)
+        self.assertEqual(observed["eight_branches"]["state"], "reported, not judged")
+        sent = {request["stage"]: request for request in driver.requests}
+        self.assertEqual((len(sent["P1D-8"]["schedule"]), len(sent["P1D-1"]["schedule"])), (20, 2))
+        self.assertNotIn("off", {mode for order in sent["P1D-1"]["schedule"] + sent["P1D-8"]["schedule"]
+                                 for mode in order})
 
     def test_pending_stage_does_not_become_a_pass(self):
         def vary(sent, result, _directory):
