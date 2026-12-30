@@ -772,11 +772,14 @@ def run_trial(context, directory):
             with ThreadPoolExecutor(max_workers=count) as pool:
                 sealed = list(pool.map(seal, range(count)))
                 # Only after every seal, so no verifier runs while another trial is still timed.
-                reports = list(pool.map(
-                    lambda index: verify_report_on_host(sessions[index][0], pg_bin, sessions[index][2], context,
-                                                        sealed[index][2], starts[index]),
-                    range(count)))
-            sealed = [(at, cpu, report) for (at, cpu, _), report in zip(sealed, reports, strict=True)]
+                def verify(index):
+                    started = time.monotonic()
+                    report = verify_report_on_host(sessions[index][0], pg_bin, sessions[index][2], context,
+                                                   sealed[index][2], starts[index])
+                    return report, round(time.monotonic() - started, 1)
+
+                verified = list(pool.map(verify, range(count)))
+            sealed = [(at, cpu, report) for (at, cpu, _), (report, _) in zip(sealed, verified, strict=True)]
             if any(report is None for _, _, report in sealed):
                 result["seal"] = {"outcome": "wrong"}
             else:
@@ -788,6 +791,8 @@ def run_trial(context, directory):
                                   "seal_clock": clock, "report_clock": clock,
                                   "cpu_with_seal_ns": sum(cpu for _, cpu, _ in sealed),
                                   "reports": [report for _, _, report in sealed]}
+            # How long the independent check of each trial took, its wait included. Outside the seal clock.
+            result["seal"]["verify_seconds"] = [seconds for _, seconds in verified]
         for cell in reversed(cells):
             cell.clean()
         return result

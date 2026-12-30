@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -122,6 +123,8 @@ class Driver(unittest.TestCase):
                     stage("driver", root, self.common, "P1D-1", spec, 10, {}, self.call)
             self.assertFalse((root / "timed").exists())
             first = {path.parent.name: path.read_bytes() for path in root.glob("P1D-1/*/leg.json")}
+            cut = next(path for path in (root / "P1D-1").iterdir() if path.is_dir() and path.name not in first)
+            (cut / "leg.part").write_text('{"sess')  # killed while the record of a leg was being written
             self.assertEqual(len(first), len(MODES) + 2)
             (root / "copying").touch()  # an old copy mark does not stop the run
             with patch.dict(os.environ, environment), patch("s006_driver.run_backend", side_effect=seen_marks):
@@ -136,8 +139,38 @@ class Driver(unittest.TestCase):
             self.assertEqual(set(kept[len(MODES):]) & set(first), set(), "no leg of the part pair is carried over")
             self.assertEqual(len(done["discarded"]), 3, "two legs of the part pair and the interrupted one")
             self.assertEqual({name: (root / "P1D-1" / name / "leg.json").read_bytes() for name in first}, first)
+            self.assertEqual(list(root.glob("P1D-1/*/leg.part")), [cut / "leg.part"], "finished legs leave none")
             with self.assertRaisesRegex(Stop, "other settings"):
                 stage("driver", root, self.common, "P1D-1", {**spec, "trials": 8}, 10, {}, self.call, resume=True)
+
+    def test_a_short_first_look_rehearsal_gets_past_the_first_p1_leg(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            executable = root / "backend"
+            executable.touch(mode=0o700)
+            backend = Backend()
+
+            def short(executable_, operation, context):
+                receipt = backend(executable_, operation, context)
+                if operation == "trial":
+                    receipt["load"].update(offered_rate=context["offered_rate"], latency_ns=[30, 40],
+                                           committed_rows=2, cpu_ns=80, wal_bytes=40, cpu_end_ns=80)
+                    if "seal" in receipt:
+                        receipt["seal"]["cpu_with_seal_ns"] = 90
+                return receipt
+
+            spec = {"trials": 1, "schedule": schedule(1), "fresh_clones": True, "reuse_sessions": True,
+                    "offered_rate": 700, "clients_per_trial": 32}
+            with (patch.dict(os.environ, {"TYN_S006_BACKEND": str(executable)}),
+                  patch("s006_driver.run_backend", side_effect=short)):
+                stage("driver", root, self.common, "calibration", {"mode": "off"}, 10, {}, self.call)
+                marked = {**self.common, "first_look": True, "rehearsal": True}
+                done = stage("driver", root, marked, "P1", spec, 10, {}, self.call)
+                with self.assertRaisesRegex(Stop, "pending|inconclusive"):
+                    (root / "judged").mkdir()
+                    shutil.copytree(root / "calibration", root / "judged" / "calibration")
+                    stage("driver", root / "judged", self.common, "P1", spec, 10, {}, self.call)
+            self.assertEqual([leg["committed"] for leg in done["legs"]], [2] * len(MODES))
 
     def test_coordinator_calls_calibration_paired_seal_and_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:

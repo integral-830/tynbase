@@ -103,12 +103,12 @@ class Runner(unittest.TestCase):
         def short(sent, result, _directory):
             if sent["stage"] == "P1":
                 for leg in result["legs"]:
-                    leg["committed"] = 1  # a rehearsal is too short for a p99, and none is taken
+                    leg["committed"] = 1
 
         driver = Driver(short)
         with tempfile.TemporaryDirectory() as tmp:
-            result = first_look("test-only", Path(tmp), {"sha": "a" * 40, "first_look": True}, options, 3, {},
-                                run=driver)
+            result = first_look("test-only", Path(tmp), {"sha": "a" * 40, "first_look": True, "rehearsal": True},
+                                options, 3, {}, run=driver)
         self.assertEqual((result["status"], result["provisional_decision"]), ("inconclusive", None))
         self.assertIn("not a gate", result["reason"])
         sent = {request["stage"]: request for request in driver.requests}
@@ -116,6 +116,18 @@ class Runner(unittest.TestCase):
         self.assertEqual(sent["P1"]["schedule"], schedule(30)[:10])
         self.assertEqual((sent["P1"]["clients_per_trial"], sent["P1D-8"]["schedule"]), (32, schedule(100)[:2]))
         self.assertTrue(all(request["first_look"] for request in driver.requests))
+
+    def test_only_a_rehearsal_may_have_a_short_p1_leg(self):
+        def short(sent, result, _directory):
+            if sent["stage"] == "P1":
+                result["legs"][0]["committed"] = 99_999
+
+        options = SimpleNamespace(resume=None, stage=["P1"], p1_pairs=1, sample_pairs=1,
+                                  p1_seconds=300, p1_warmup=60)
+        with tempfile.TemporaryDirectory() as tmp:
+            result = first_look("test-only", Path(tmp), {"sha": "a" * 40, "first_look": True}, options, 3, {},
+                                run=Driver(short))
+        self.assertIn("100000 commits", result["reason"])
 
     def test_a_first_look_resumes_its_own_run_from_the_command_line(self):
         head, real, printed = "a" * 40, first_look, io.StringIO()
@@ -148,6 +160,12 @@ class Runner(unittest.TestCase):
                                  "recorded stages are not run again")
                 summary = json.loads((folder / "run.json").read_text())
                 self.assertEqual((summary["first_look"], summary["provisional_decision"]), (True, None))
+                self.assertNotIn("rehearsal", summary)
+                printed.seek(0)
+                printed.truncate()
+                main([*arguments, "--p1-seconds", "30"])
+                shortened = Path(json.loads(printed.getvalue())["results"])
+                self.assertTrue(json.loads((shortened / "run.json").read_text())["rehearsal"])
                 self.assertTrue((folder / "run-1.json").is_file())
                 facts.write_text("tyn-reduced\nanother host\n")
                 self.assertEqual(main([*arguments, "--resume", folder.name]), EXIT["usage"])

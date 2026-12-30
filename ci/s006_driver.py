@@ -106,7 +106,8 @@ def p1_metrics(request, load, seal):
     if number(load["offered_rate"], 1) != request["offered_rate"]:
         raise ValueError("P1 offered rate differed from calibration")
     times = load["latency_ns"]
-    if len(times) < 100_000:
+    # Only a rehearsal, a first look with shortened legs, takes any count. Nothing in it is judged.
+    if len(times) < (1 if request.get("rehearsal") else 100_000):
         raise Pending("P1 needs at least 100000 timed commits")
     ordered = sorted(integer(value, 1) for value in times)
     count = len(ordered)
@@ -326,10 +327,12 @@ def workload(backend, request, directory):
                 leg = run_leg(backend, request, pair, mode, directory, seen)
                 leg["leg_seconds"] = round(time.monotonic() - started, 1)
             # Written last: a folder with leg.json is a finished leg and is not changed again.
-            with (directory / leg["attempt"] / "leg.json").open("x") as stream:
+            part = directory / leg["attempt"] / "leg.part"
+            with part.open("x") as stream:
                 json.dump({"session": session, "leg": leg}, stream)
                 stream.flush()
                 os.fsync(stream.fileno())
+            part.rename(part.with_name("leg.json"))
             legs.append(leg)
     used = {leg["attempt"] for leg in legs}
     # An interrupted leg, or one of a part pair that was run again, stays on disk and is named here.

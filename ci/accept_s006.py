@@ -15,7 +15,8 @@ ends. The analysis request binds its confidence bounds to the recorded receipts.
 P1D sample. It needs no oracle evidence, runs no analysis and always ends
 inconclusive. --resume RUN_ID continues a stopped one: recorded stages and pairs
 that finished in every mode are kept, the rest is run again and listed as discarded.
-It is kept apart from a full run, which starts at pair 1.
+It is kept apart from a full run, which starts at pair 1. With P1 legs shorter than
+the profile's it is marked a rehearsal, and only then may a leg have under 100,000 commits.
 """
 
 import argparse
@@ -198,7 +199,7 @@ def stage(driver, root, common, name, spec, timeout, report, run=run_driver, res
         for leg in actual["legs"]:
             if leg["outcome"] == "censored":
                 number(leg["deadline_ns"], 1)
-            if name == "P1" and leg["outcome"] == "verified" and not spec.get("first_look"):
+            if name == "P1" and leg["outcome"] == "verified" and not {**common, **spec}.get("rehearsal"):
                 if type(leg["committed"]) is not int or leg["committed"] < 100_000:
                     raise Stop("inconclusive", "P1 p99 needs at least 100000 commits per leg")
     summary["status"] = "recorded"
@@ -486,6 +487,8 @@ def main(args):
               "host_facts_sha256": sha(facts_file), "fixture_seed": PROFILE_SEED}
     if options.first_look:
         common["first_look"] = True
+        if options.p1_seconds < 300 or options.p1_warmup < 60:
+            common["rehearsal"] = True
     report = {}
     result = {"status": "unfinished", "provisional_decision": None}
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(EXIT["unfinished"]))

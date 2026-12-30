@@ -172,6 +172,7 @@ class MeasuredBackend(unittest.TestCase):
                     kinds = [call[0] for call in calls if call[0] in ("seal", "verify", "clean")]
                     self.assertEqual(kinds, sorted(kinds, key=("seal", "verify", "clean").index))
                     self.assertEqual(kinds.count("verify"), 8)
+                    self.assertEqual(len(result["seal"]["verify_seconds"]), 8)
 
     def test_ledger_seal_fences_writers_before_committing_marker(self):
         with tempfile.TemporaryDirectory() as tmp:
