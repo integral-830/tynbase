@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Coordinate S006 on a supplied H1-S or H1 pair.
+"""Coordinate S006 on a supplied H1-S, H1-8 or H1 pair.
 
 The load-host driver is invoked as PATH --request request.json --receipt receipt.json.
 It must provision fresh isolated trials, exercise the supplied schedule, and close
@@ -27,7 +27,7 @@ import tomllib
 import uuid
 from pathlib import Path
 
-from accept import EXIT, REDUCED_MARK, REHEARSAL_MARK, ROOT, SMALL, Stop
+from accept import EXIT, REDUCED_MARK, REHEARSAL_MARK, ROOT, SMALL_HOSTS, Stop
 from accept_s002 import clean_head, measured_versions, stop_group
 from accept_s003 import Remote, checked, write
 from host_setup import CPU_LATENCY_CHECK, cpu_latency_is_zero
@@ -278,7 +278,7 @@ def decide(analysis, correct, unusable, ineligible, seal_pairs, host="H1"):
             seal_incomplete = name in ("seal_p95_ns", "seal_previous") and chosen in unusable
             gates[name] = "inconclusive" if interval is None or seal_incomplete else upper(interval, limit)
         # A fixed limit missed on the small host decides nothing; ratios on one host stay final.
-        if host == SMALL and gates["seal_p95_ns"] == "mismatch":
+        if host in SMALL_HOSTS and gates["seal_p95_ns"] == "mismatch":
             gates["seal_p95_ns"] = "inconclusive"
         result.update(selected_gates=gates, status="mismatch" if "mismatch" in gates.values() else
                       "inconclusive" if "inconclusive" in gates.values() else "match")
@@ -373,7 +373,7 @@ def main(args):
                           "latency_held": latency_held()}))
         return 0
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--host", choices=[SMALL, "H1"], required=True)
+    parser.add_argument("--host", choices=[*SMALL_HOSTS, "H1"], required=True)
     parser.add_argument("--host-facts", type=Path, required=True)
     parser.add_argument("--measured", help="SSH alias of the measured host")
     parser.add_argument("--remote-root", help="absolute clean checkout on the measured host")
@@ -384,7 +384,7 @@ def main(args):
     options = parser.parse_args(args)
     try:
         facts = options.host_facts.read_text()
-        if not facts.strip() or REHEARSAL_MARK in facts or (REDUCED_MARK in facts) != (options.host == SMALL):
+        if not facts.strip() or REHEARSAL_MARK in facts or (REDUCED_MARK in facts) != (options.host in SMALL_HOSTS):
             raise ValueError("host facts must describe the claimed host")
         head = clean_head()
     except (OSError, ValueError, RuntimeError):

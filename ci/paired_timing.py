@@ -30,7 +30,7 @@ from pathlib import Path
 
 import accept_s002
 import accept_s003
-from accept import EXIT, ROOT, SMALL, Stop, seal
+from accept import EXIT, ROOT, SMALL_HOSTS, Stop, seal
 from accept_baseline import RESAMPLE_SEED, paired_durations
 
 FAILURES = (OSError, RuntimeError, ValueError, KeyError, TypeError, IndexError,
@@ -127,7 +127,7 @@ def main(args):
     parser = argparse.ArgumentParser(prog="ci/paired_timing.py", allow_abbrev=False, description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("benchmark", choices=sorted(BENCHMARKS))
-    parser.add_argument("--host", choices=["H1", SMALL], required=True)
+    parser.add_argument("--host", choices=["H1", *SMALL_HOSTS], required=True)
     parser.add_argument("--host-facts", type=Path, required=True)
     parser.add_argument("--baseline-binary", required=True, help="the accepted earlier tynbase, on the measured host")
     parser.add_argument("--accepted-baseline", nargs=2, metavar=("SHA", "BINARY_SHA256"), required=True)

@@ -125,6 +125,10 @@ python3 ci/run accept S000 --host H1-S --host-facts ../host-facts.txt
 
 A correctness result is final, and so is a met limit. A missed timing limit is `inconclusive`, never `mismatch`, and is repeated on H1. Nothing measured here counts as measured on H1.
 
+## Small measured host, H1-8
+
+As H1-S, run with `--host H1-8`, for a measured host with 8 vCPU and 64 GiB and one data disk of at least 900 GB. The host facts must report at least 8 vCPU and 60 GiB of Linux-visible RAM. Every result names `H1-8`, and the same rule applies: ratios on one host are final, a missed absolute limit is `inconclusive`.
+
 ## Rehearsal on small hosts
 
 It tries the setup and the whole run on real machines and measures nothing. Any two small amd64 machines on a private network will do, and any spare disk of 10 GB or more. Set up as above, adding `--rehearsal` to the `server` command. A host set up that way is marked and a real run refuses it. Then on the load host, after the three `export` lines of the acceptance run:

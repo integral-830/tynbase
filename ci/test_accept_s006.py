@@ -224,6 +224,8 @@ class Runner(unittest.TestCase):
         evidence["methods"]["log"]["seal_p95_ns"] = [3_000_000_000, 3_100_000_000]
         correct = dict.fromkeys(MODES[1:], True)
         self.assertEqual(decide(evidence, correct, set(), set(), 400)["status"], "mismatch")
+        self.assertEqual(decide(evidence, correct, set(), set(), 400, "H1-8")["status"],
+                         decide(evidence, correct, set(), set(), 400, "H1-S")["status"])
         result = decide(evidence, correct, set(), set(), 400, "H1-S")
         self.assertEqual(result["selected_gates"]["seal_p95_ns"], "inconclusive")
         self.assertEqual(result["status"], "inconclusive")

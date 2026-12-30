@@ -26,6 +26,8 @@ class Runners(unittest.TestCase):
             with self.subTest(cpu=cpu, gib=gib):
                 self.assertEqual(small_host_size(f"CPU(s): {cpu}\nMem: {gib * 2**30} 0 0\n"), expected)
         self.assertFalse(small_host_size("CPU(s): 4\n"))
+        for cpu, gib, expected in ((8, 62, True), (4, 62, False), (8, 32, False)):
+            self.assertEqual(small_host_size(f"CPU(s): {cpu}\nMem: {gib * 2**30} 0 0\n", "H1-8"), expected)
 
     def test_seed_clock_stops_only_after_a_successful_clean_stop(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -53,6 +53,7 @@ import sys
 import uuid
 from pathlib import Path
 
+from accept import SMALL_HOSTS
 from accept_baseline import paired_durations, p95_ratio
 from accept_s006 import DIGEST, FORMAT, LOSERS, MODES, PROFILE_SEED, RIVALS, artifacts, number, schedule, sha
 
@@ -546,7 +547,7 @@ def run_stage(request, directory, executable):
     if (request["format"] != FORMAT or stage != directory.name
             or not re.fullmatch(r"[0-9a-f]{32}", request["run_id"])
             or not re.fullmatch(r"[0-9a-f]{40}", request["sha"])
-            or request["host"] not in ("H1", "H1-S")):
+            or request["host"] not in ("H1", *SMALL_HOSTS)):
         raise ValueError("invalid S006 driver request")
     state = directory.parent / "driver-state.json"
     if state.is_symlink():

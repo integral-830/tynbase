@@ -23,7 +23,7 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from accept import (EXIT, REDUCED_MARK, REHEARSAL_MARK, ROOT, SMALL, Stop, seal, small_host_size,
+from accept import (EXIT, REDUCED_MARK, REHEARSAL_MARK, ROOT, SMALL_HOSTS, Stop, seal, small_host_size,
                     earlier_build_refusal, verify_seed_manifest)
 from accept_s002 import clean_head, measured_versions, release_build, stop_group
 from accept_s003 import TIMINGS, attempt_path, checked, recorded_dataset, seed_path, seed_receipt, write
@@ -490,7 +490,7 @@ def main(args):
     parser = argparse.ArgumentParser(prog="ci/run accept", allow_abbrev=False)
     parser.add_argument("step", choices=["S004", "S005"])
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--host", choices=["H1", SMALL])
+    mode.add_argument("--host", choices=["H1", *SMALL_HOSTS])
     mode.add_argument("--correctness-only", action="store_true", help="any ZFS host with the pinned versions and dataset settings; no timing")
     mode.add_argument("--postgres", action="store_true", help="the checks that need only PostgreSQL; no ZFS")
     parser.add_argument("--host-facts", type=Path)
@@ -527,8 +527,8 @@ def main(args):
             facts = options.host_facts.read_text()
             if not facts.strip() or REHEARSAL_MARK in facts or (options.host == "H1" and REDUCED_MARK in facts):
                 raise ValueError("host facts do not describe the selected measurement host")
-            if options.host == SMALL and (REDUCED_MARK not in facts or not small_host_size(facts)):
-                raise ValueError("H1-S requires reduced setup and measured host resources")
+            if options.host in SMALL_HOSTS and (REDUCED_MARK not in facts or not small_host_size(facts, options.host)):
+                raise ValueError("a small measured host requires reduced setup and measured host resources")
         path = seed_path(options.seed)
         head = clean_head(path)
         verify_seed_manifest(ROOT / path)

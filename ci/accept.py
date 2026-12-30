@@ -40,6 +40,8 @@ LOADS, INJECTIONS = 30, 10
 REDUCED = "H1-reduced"
 # A small measured host that runs the timing checks too. A timing limit it misses decides nothing.
 SMALL = "H1-S"
+# Every measured host smaller than H1 that runs the timing checks: the vCPUs and visible GiB it needs at least.
+SMALL_HOSTS = {SMALL: (4, 30), "H1-8": (8, 60)}
 # What a reduced host leaves out. Each stays owed on H1.
 NOT_MEASURED = {"BM-00.a": "A/A noise", "BM-00.b delay": "detection of the injected 10% slowdown"}
 METRICS = {"commit_p99", "commit_mean", "commit_median", "cpu_per_commit"}
@@ -89,11 +91,12 @@ def seal(folder):
         f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(folder).as_posix()}\n" for p in files))
 
 
-def small_host_size(facts):
-    """H1-S has 32 GiB installed. Linux may reserve some of it at boot."""
+def small_host_size(facts, host=SMALL):
+    """H1-S has 32 GiB installed and H1-8 has 64. Linux may reserve some of it at boot."""
+    least_cpus, least_gib = SMALL_HOSTS[host]
     cpus = re.search(r"^CPU\(s\):[ \t]+([0-9]+)[ \t]*$", facts, re.MULTILINE)
     memory = re.search(r"^Mem:[ \t]+([0-9]+)[ \t]", facts, re.MULTILINE)
-    return bool(cpus and memory and int(cpus[1]) >= 4 and int(memory[1]) >= 30 * 2**30)
+    return bool(cpus and memory and int(cpus[1]) >= least_cpus and int(memory[1]) >= least_gib * 2**30)
 
 
 class Accept:
@@ -245,13 +248,14 @@ class Accept:
         rustc = self.ask("rustc", ["rustc", "-V"]).split()
         stated = facts.read_text(errors="replace") if facts and facts.is_file() else ""
         checks = {
-            "--host must be H1": host in ("H1", SMALL, REDUCED),
+            "--host must be H1": host in ("H1", *SMALL_HOSTS, REDUCED),
             "--host H1 names a full host, and these facts are of a reduced one":
                 not (host == "H1" and REDUCED_MARK in stated),
             "--host H1-reduced needs a host set up with --reduced": host != REDUCED or REDUCED_MARK in stated,
-            "--host H1-S needs a host set up with --reduced": host != SMALL or REDUCED_MARK in stated,
-            "H1-S requires at least 4 vCPU and 30 GiB visible RAM in the measured host facts":
-                host != SMALL or small_host_size(stated),
+            **{f"--host {name} needs a host set up with --reduced": host != name or REDUCED_MARK in stated
+               for name in SMALL_HOSTS},
+            **{f"{name} requires at least {cpus} vCPU and {gib} GiB visible RAM in the measured host facts":
+                   host != name or small_host_size(stated, name) for name, (cpus, gib) in SMALL_HOSTS.items()},
             "--host-facts must name the facts file of the measured host":
                 bool(facts) and facts.is_file() and facts.stat().st_size > 0,
             "the tree has changes": not dirty,
@@ -278,7 +282,7 @@ class Accept:
         }
         self.summary["sha"] = self.sha
         against = [reason for reason, good in checks.items() if not good]
-        if host in ("H1", SMALL):
+        if host in ("H1", *SMALL_HOSTS):
             against.extend(self.cpu_latency())
         if self.dry:  # a rehearsal on real hosts shows here what a real run would refuse
             self.summary["would_refuse"] = against
@@ -368,9 +372,9 @@ class Accept:
         if {"wrong_row", "checksum"} & set(record.get("detected", [])):
             self.kind = "correctness"
             raise Stop("mismatch", what)
-        if self.host != SMALL:
+        if self.host not in SMALL_HOSTS:
             raise Stop("mismatch", what)
-        self.open.append(f"{what}. Not decided on {SMALL}, repeat on H1")
+        self.open.append(f"{what}. Not decided on {self.host}, repeat on H1")
 
     def bm00a(self):
         line, record = self.harness("bm00a", "BM-00", *self.short())
@@ -489,8 +493,8 @@ class Accept:
         elif self.local:
             scope = {"host": "postgres", "scope": "correctness-only", "not_measured": "every timing limit"}
             self.summary.update(scope)
-        elif host == SMALL:
-            scope = {"host": SMALL, "scope": "small-host"}
+        elif host in SMALL_HOSTS:
+            scope = {"host": host, "scope": "small-host"}
             self.summary.update(scope)
         status, problem, started, finished = "match", None, False, False
         found = {"correctness": [], "timing": []}
@@ -657,7 +661,7 @@ def main(arguments, kind=Accept):
     parser = argparse.ArgumentParser(prog="ci/run accept", allow_abbrev=False)
     parser.add_argument("step", choices=[kind.STEP])
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--host", help="H1, H1-S for a small measured host, or H1-reduced for correctness only")
+    mode.add_argument("--host", help="H1, H1-S or H1-8 for a smaller measured host, or H1-reduced for correctness only")
     mode.add_argument("--dry-run", action="store_true")
     if kind.LOCAL_STEPS:
         mode.add_argument("--postgres", action="store_true",

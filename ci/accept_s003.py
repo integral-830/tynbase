@@ -17,7 +17,7 @@ import tomllib
 import uuid
 from pathlib import Path
 
-from accept import (CASES, EXIT, REDUCED_MARK, REHEARSAL_MARK, ROOT, SMALL, Stop, previous_build, seal, small_host_size,
+from accept import (CASES, EXIT, REDUCED_MARK, REHEARSAL_MARK, ROOT, SMALL_HOSTS, Stop, previous_build, seal, small_host_size,
                     verdicts, verify_seed_manifest)
 from accept_baseline import compare
 from accept_s002 import clean_head, dataset_properties, measured_versions, release_build, stop_group
@@ -476,8 +476,8 @@ def preflight(options, remote):
     facts = options.host_facts.read_text()
     if not facts.strip() or REHEARSAL_MARK in facts or (options.host == "H1" and REDUCED_MARK in facts):
         raise ValueError("host facts do not describe the selected measurement host")
-    if options.host == SMALL and (REDUCED_MARK not in facts or not small_host_size(facts)):
-        raise ValueError("H1-S requires reduced setup, at least 4 vCPU and 30 GiB visible RAM")
+    if options.host in SMALL_HOSTS and (REDUCED_MARK not in facts or not small_host_size(facts, options.host)):
+        raise ValueError("a small measured host requires reduced setup and its CPUs and visible RAM")
     seed_path(options.seed)
     sha = clean_head()
     boot_file = Path("/proc/sys/kernel/random/boot_id")
@@ -724,7 +724,7 @@ def main(args):
     parser = argparse.ArgumentParser(prog="ci/run accept", allow_abbrev=False)
     parser.add_argument("step", choices=["S003"])
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--host", choices=["H1", SMALL])
+    mode.add_argument("--host", choices=["H1", *SMALL_HOSTS])
     mode.add_argument("--correctness-only", action="store_true",
                       help="any ZFS host with the pinned versions and dataset settings; no timing")
     mode.add_argument("--postgres", action="store_true", help="the checks that need only PostgreSQL; no ZFS")

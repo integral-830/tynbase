@@ -21,7 +21,7 @@ import tomllib
 import uuid
 from pathlib import Path
 
-from accept import (EXIT, REDUCED_MARK, REHEARSAL_MARK, ROOT, SMALL, Stop, previous_build, seal, small_host_size,
+from accept import (EXIT, REDUCED_MARK, REHEARSAL_MARK, ROOT, SMALL_HOSTS, Stop, previous_build, seal, small_host_size,
                     stock_case, verdicts)
 from accept_baseline import compare
 from device import MIN_BYTES, REDUCED_BYTES
@@ -65,14 +65,14 @@ def measured_versions(pg_bin, host):
     expected = {name: pins[name]["version"] for name in ("python", "zfs", "postgresql")}
     if versions != {**expected, "kernel": pins["kernel"]["release"]}:
         raise ValueError("the measured host must use the pinned kernel, ZFS, Python and PostgreSQL")
-    if host == SMALL and not small_host_size(invoke("lscpu") + "\n" + invoke("free", "-b")):
-        raise ValueError("the live H1-S host needs at least 4 vCPU and 30 GiB visible RAM")
+    if host in SMALL_HOSTS and not small_host_size(invoke("lscpu") + "\n" + invoke("free", "-b"), host):
+        raise ValueError(f"the live {host} host needs at least {SMALL_HOSTS[host][0]} vCPU and {SMALL_HOSTS[host][1]} GiB visible RAM")
     devices = re.findall(r"^\s+(/dev/\S+)\s+ONLINE\s", invoke("sudo", "-n", "zpool", "status", "-LP", "tyn"), re.M)
     if len(devices) != 1:
         raise ValueError("the tyn pool needs one online data disk")
     disk_bytes = int(invoke("lsblk", "-bndo", "SIZE", "-s", devices[0]).splitlines()[-1])
     arc = int(Path("/sys/module/zfs/parameters/zfs_arc_max").read_text())
-    if (host and disk_bytes < (REDUCED_BYTES if host == SMALL else MIN_BYTES)) or arc != arc_bytes():
+    if (host and disk_bytes < (REDUCED_BYTES if host in SMALL_HOSTS else MIN_BYTES)) or arc != arc_bytes():
         raise ValueError("the measured disk or live ZFS cache limit disagrees with host setup")
     return {**versions, "disk_bytes": disk_bytes, "arc_max_bytes": arc,
             "versions_sha256": hashlib.sha256((ROOT / "versions.toml").read_bytes()).hexdigest()}
@@ -569,8 +569,8 @@ def preflight(options):
         cpus, memory = os.cpu_count(), os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
         options.host = f"correctness-only-{cpus}vcpu-{memory // 2**30}GiB"
         return facts, measured_versions(options.pg_bin, None)
-    if options.host == SMALL and (REDUCED_MARK not in facts or not small_host_size(facts)):
-        raise ValueError("H1-S requires reduced setup, at least 4 vCPU and 30 GiB visible RAM")
+    if options.host in SMALL_HOSTS and (REDUCED_MARK not in facts or not small_host_size(facts, options.host)):
+        raise ValueError("a small measured host requires reduced setup and its CPUs and visible RAM")
     if options.host == "H1" and REDUCED_MARK in facts:
         raise ValueError("these facts are for a reduced host")
     return facts, measured_versions(options.pg_bin, options.host)
@@ -588,7 +588,7 @@ def main(args):
     parser = argparse.ArgumentParser(prog="ci/run accept", allow_abbrev=False)
     parser.add_argument("step", choices=["S002"])
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--host", choices=["H1", SMALL])
+    mode.add_argument("--host", choices=["H1", *SMALL_HOSTS])
     mode.add_argument("--correctness-only", action="store_true",
                       help="any ZFS host with the pinned versions and dataset settings; no timing")
     mode.add_argument("--postgres", action="store_true", help="the checks that need only PostgreSQL; no ZFS")

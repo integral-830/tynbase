@@ -96,8 +96,8 @@ class S001(Accept):
         reason = self.second_server()
         self.beside = not reason
         reasons = [reason] if reason else []
-        if host not in ("H1", accept.SMALL):  # the shared preflight also lets a reduced host start, for S000 only
-            reasons.append("S001 has no reduced mode: --host must be H1 or H1-S")
+        if host not in ("H1", *accept.SMALL_HOSTS):  # the shared preflight also lets a reduced host start, for S000 only
+            reasons.append("S001 has no reduced mode: --host must be H1, H1-S or H1-8")
         if self.dry:
             self.summary["would_refuse"] += reasons
             return against
