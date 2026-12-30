@@ -619,7 +619,7 @@ def start_state(request):
 def load(cellspec, request, index, directory, local, parallel):
     stage = request["stage"]
     script = directory / "work.sql"
-    rate = None if stage == "calibration" else request["offered_rate"] / parallel
+    rate = None if stage in ("calibration", "P1D-1", "P1D-8", "hot_key") else request["offered_rate"] / parallel
     pg_bin = load_bin(request)
     seed = load_seed(request, index)
     update_order = counted_update("orders", "status = (coalesce(status, 0) + 1) % 4", "id = :key + (:key >= 10)::integer", 1)
@@ -889,7 +889,7 @@ def verified_build(request, directory):
 def calibration(request, directory):
     request = {**request, "build": prepare_build(request, directory)}
     observations = []
-    for clients in (8, 16, 32):
+    for clients in (8, 1):  # the client counts of the paced stages
         output = directory / str(clients)
         output.mkdir(mode=0o700)
         context = {**request, "attempt": attempt_after(request["run_id"], clients),

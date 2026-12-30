@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import s006_backend
 from accept_s006 import sha
 from s006_driver import TRIAL_LIMIT_S, VERIFIER_WAIT_LIMIT_S, WORKLOAD_LIMIT_S
 from s006_backend import (DATABASE, Pending, attempt_after, verify_on_host, workload_policy, cleanup, ledger_command, measured_cell,
@@ -72,6 +73,31 @@ class MeasuredBackend(unittest.TestCase):
                                       8, 700, ["-T", "360"], 20260926)
             self.assertEqual(command[-3:], ["--rate=700", "--latency-limit=1000", DATABASE])
             self.assertEqual(command[command.index("-T") + 1], "360")
+
+    def test_writes_that_are_not_timed_get_no_rate(self):
+        for stage, paced in (("P1D-1", False), ("P1D-8", False), ("hot_key", False), ("wide_rows", True)):
+            with self.subTest(stage), tempfile.TemporaryDirectory() as tmp:
+                request = {"stage": stage, "touched_keys": 2, "offered_rate": 700}
+                with (patch("s006_backend.load_bin", return_value=Path("/pg")),
+                      patch("s006_backend.load_seed", return_value=1),
+                      patch("s006_backend.run_pgbench", side_effect=lambda command, *_: command)):
+                    command = s006_backend.load(SimpleNamespace(port=1), request, 0, Path(tmp), Path(tmp), 1)
+                self.assertEqual("--rate=700.0" in command, paced)
+
+    def test_calibration_measures_the_client_counts_of_the_paced_stages(self):
+        counts = []
+
+        def trial(context, _):
+            counts.append(context["clients_per_trial"])
+            return {"load": {"outcome": "verified", "latency_ns": [1]}}
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch("s006_backend.prepare_build", return_value={}),
+              patch("s006_backend.run_trial", side_effect=trial),
+              patch("s006_backend.cleanup", return_value={"absence_confirmed": True})):
+            result = s006_backend.calibration({"run_id": "b" * 32}, Path(tmp))
+        self.assertEqual(counts, [8, 1])
+        self.assertEqual([row["clients"] for row in result["samples"]], [8, 1])
 
     def test_trial_uses_fresh_mode_specific_cells_and_seals_all_capture_trials(self):
         leg = "a" * 32

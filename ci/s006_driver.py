@@ -57,6 +57,8 @@ from accept_baseline import paired_durations, p95_ratio
 from accept_s006 import DIGEST, FORMAT, LOSERS, MODES, PROFILE_SEED, RIVALS, artifacts, number, schedule, sha
 
 WORKLOADS = ("P1", "P1D-1", "P1D-8", *LOSERS)
+# Their writes are not timed and the profile gives them no rate.
+UNPACED = ("P1D-1", "P1D-8", "hot_key")
 OUTCOMES = ("verified", "wrong", "censored")
 # One trial call holds the longest workload (900 s), the seal and the longest verifier wait.
 WORKLOAD_LIMIT_S = 900
@@ -242,9 +244,12 @@ def calibration(backend, request, directory):
     samples = result["samples"]
     if result.get("complete") is not True or not samples or result.get("absence_confirmed") is not True:
         raise Pending("uncaptured calibration and teardown need complete evidence")
-    rate = max(integer(row["committed"], 1) * 1_000_000_000 / integer(row["elapsed_ns"], 1)
-               for row in samples)
-    return {"maximum_commits_per_second": rate}
+    # By client count, never the highest sample: a stage's connections cannot carry a rate reached with more.
+    rates = {integer(row["clients"], 1): integer(row["committed"], 1) * 1_000_000_000 / integer(row["elapsed_ns"], 1)
+             for row in samples}
+    if not {8, 1} <= rates.keys():
+        raise Pending("calibration needs the 8-client and the 1-client sample")
+    return {"maximum_commits_per_second": rates[8], "maximum_single_client_commits_per_second": rates[1]}
 
 
 def workload(backend, request, directory):
@@ -254,7 +259,9 @@ def workload(backend, request, directory):
         raise ValueError("the trial schedule or isolation request differed from the profile")
     if request["stage"] == "P1":
         number(request["offered_rate"], 1)
-    elif "offered_rate" not in request:
+    elif request["stage"] in UNPACED:
+        request = {key: value for key, value in request.items() if key != "offered_rate"}
+    elif request["stage"] == "unrelated_writes" or "offered_rate" not in request:
         pilot = directory.parent / "calibration"
         source = pilot / "request.json"
         receipt = json.loads((pilot / "receipt.json").read_text())
@@ -263,7 +270,12 @@ def workload(backend, request, directory):
                 or any(saved[key] != request[key] for key in ("run_id", "sha", "host"))):
             raise Pending("the paired schedule needs the recorded calibration rate")
         artifacts(pilot, receipt["artifacts"])
-        request = {**request, "offered_rate": 0.70 * number(receipt["maximum_commits_per_second"], 1)}
+        # The unrelated-write target is one connection.
+        sample = ("maximum_single_client_commits_per_second" if request["stage"] == "unrelated_writes"
+                  else "maximum_commits_per_second")
+        if sample not in receipt:
+            raise Pending("the calibration record lacks the sample this stage needs")
+        request = {**request, "offered_rate": 0.70 * number(receipt[sample], 1)}
     if request["stage"] in ("P1D-1", "P1D-8") and (
             request["seal_start"], request["seal_end"], request["oracle_verification"]) != (
                 "seal_request", "durable_report_fsynced", "outside_timer"):

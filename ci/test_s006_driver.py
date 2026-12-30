@@ -40,6 +40,11 @@ def report_evidence(root, context, attempt):
 
 
 class Backend:
+    # 1100 commits/s with 8 clients, 900 with 1, and a faster 32 that must not be picked.
+    samples = [{"clients": 8, "committed": 11, "elapsed_ns": 10_000_000},
+               {"clients": 1, "committed": 18, "elapsed_ns": 20_000_000},
+               {"clients": 32, "committed": 50, "elapsed_ns": 10_000_000}]
+
     def __init__(self, bad_clock=False, cleanup=True):
         self.requests = []
         self.bad_clock = bad_clock
@@ -53,8 +58,7 @@ class Backend:
         match operation:
             case "calibration":
                 return {**receipt, "complete": True, "absence_confirmed": True,
-                        "samples": [{"committed": 11, "elapsed_ns": 10_000_000},
-                                    {"committed": 18, "elapsed_ns": 20_000_000}]}
+                        "samples": self.samples}
             case "trial":
                 prepared = {"clock": "boot-1", "clones": [f"{context['attempt']}-{index}"
                                                           for index in range(context["trials"])]}
@@ -113,6 +117,36 @@ class Driver(unittest.TestCase):
             cleaned = [req.get("attempt") for op, req in backend.requests if op == "cleanup"]
             self.assertEqual(cleaned, [req["attempt"] for req in prepared] + [None])
             self.assertTrue(all(record["status"] == "recorded" for record in recorded.values()))
+
+    def test_each_stage_gets_the_rate_its_connections_can_carry(self):
+        expected = {"P1D-1": None, "P1D-8": None, "hot_key": None,
+                    "wide_rows": 770, "unrelated_writes": 630}
+        for name, rate in expected.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                executable = root / "backend"
+                executable.touch(mode=0o700)
+                backend = Backend()
+                spec = {**self.seal_spec, "trials": 8 if name == "P1D-8" else 1}
+                with (patch.dict(os.environ, {"TYN_S006_BACKEND": str(executable)}),
+                      patch("s006_driver.run_backend", side_effect=backend)):
+                    stage("driver", root, self.common, "calibration", {"mode": "off"}, 10, {}, self.call)
+                    stage("driver", root, self.common, name, spec, 10, {}, self.call)
+                sent = [req.get("offered_rate") for op, req in backend.requests if op == "trial"]
+                self.assertEqual(set(sent), {rate})
+
+    def test_calibration_without_a_needed_sample_is_refused(self):
+        for missing in (8, 1):
+            with self.subTest(missing), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                executable = root / "backend"
+                executable.touch(mode=0o700)
+                backend = Backend()
+                backend.samples = [row for row in Backend.samples if row["clients"] != missing]
+                with (patch.dict(os.environ, {"TYN_S006_BACKEND": str(executable)}),
+                      patch("s006_driver.run_backend", side_effect=backend)):
+                    with self.assertRaisesRegex(Stop, "evidence is pending"):
+                        stage("driver", root, self.common, "calibration", {"mode": "off"}, 10, {}, self.call)
 
     def test_bad_seal_clock_still_cleans_the_attempt(self):
         with tempfile.TemporaryDirectory() as tmp:
