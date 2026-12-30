@@ -8,8 +8,8 @@ and must record ownership before creating a resource. Every response
 echoes run_id and, for a leg, attempt. Use status=recorded on success,
 or status=pending when the necessary evidence is unavailable. Operations are:
 
-calibration: sweep capture off to saturation and return complete=true
-and samples of committed and elapsed_ns.
+calibration: run capture off to saturation at 8 clients and at 1 client, and
+return complete=true and samples of clients, committed and elapsed_ns.
 trial: provision fresh, authenticated clones and run the load and seal
 before releasing the sessions. The prepared record includes distinct
 clone identities and the measured host clock ID. The load record includes outcome
@@ -271,11 +271,12 @@ def workload(backend, request, directory):
             raise Pending("the paired schedule needs the recorded calibration rate")
         artifacts(pilot, receipt["artifacts"])
         # The unrelated-write target is one connection.
-        sample = ("maximum_single_client_commits_per_second" if request["stage"] == "unrelated_writes"
-                  else "maximum_commits_per_second")
+        # Unrelated writes get more headroom: calibration has no side load, and one censored leg voids all of S006.
+        sample, share = (("maximum_single_client_commits_per_second", 0.50) if request["stage"] == "unrelated_writes"
+                         else ("maximum_commits_per_second", 0.70))
         if sample not in receipt:
             raise Pending("the calibration record lacks the sample this stage needs")
-        request = {**request, "offered_rate": 0.70 * number(receipt[sample], 1)}
+        request = {**request, "offered_rate": share * number(receipt[sample], 1)}
     if request["stage"] in ("P1D-1", "P1D-8") and (
             request["seal_start"], request["seal_end"], request["oracle_verification"]) != (
                 "seal_request", "durable_report_fsynced", "outside_timer"):

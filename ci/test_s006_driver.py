@@ -120,7 +120,7 @@ class Driver(unittest.TestCase):
 
     def test_each_stage_gets_the_rate_its_connections_can_carry(self):
         expected = {"P1D-1": None, "P1D-8": None, "hot_key": None,
-                    "wide_rows": 770, "unrelated_writes": 630}
+                    "wide_rows": 770, "unrelated_writes": 450}
         for name, rate in expected.items():
             with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)

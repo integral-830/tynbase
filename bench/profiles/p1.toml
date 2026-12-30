@@ -56,7 +56,7 @@ touched_keys = 1
 writes = 100000
 
 [losing_cases.unrelated_writes]
-# The target is one connection: it is offered 0.70 of the 1-client uncaptured maximum, the same in both sides of a pair.
+# The target is one connection: it is offered 0.50 of the 1-client uncaptured maximum, the same in both sides of a pair.
 tested_separately = true
 # Same unrelated load, target workload and selected rate per paired comparison.
 fix_unrelated_rate_before_runs = true
