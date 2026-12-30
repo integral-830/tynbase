@@ -445,7 +445,8 @@ def stage_rows(request, root):
         if (receipt["request_sha256"] != sha(stage_request) or receipt["status"] != "recorded"
                 or receipt["cleanup"] != "complete"
                 or source["stage"] != stage
-                or any(source[key] != request[key] for key in ("run_id", "sha", "host"))):
+                or source["run_id"] != request.get("sources", {}).get(stage, request["run_id"])
+                or any(source[key] != request[key] for key in ("sha", "host"))):
             raise ValueError("analysis stage belongs to another request")
         artifacts(folder, receipt["artifacts"])
         if stage != "calibration":

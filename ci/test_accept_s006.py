@@ -11,10 +11,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from accept import EXIT
+from accept import EXIT, Stop
 from accept_s003 import Remote
 from accept_s006 import (latency_held, measured_host, CHECKS, FORMAT, MODES, RIVALS, ROOT, decide, effect, left_out, main,
-                         measure, first_look, schedule, selection, sha, verdicts, workload_stages)
+                         measure, pair_run, gather, PAIRS, schedule, selection, sha, verdicts, workload_stages)
 
 
 def analysis():
@@ -96,26 +96,74 @@ class Runner(unittest.TestCase):
         p1 = dict(workload_stages(700.0, 100))["P1"]
         self.assertEqual((p1["clients_per_trial"], p1["offered_rate"]), (32, 700.0))
 
-    def test_a_first_look_runs_a_prefix_of_the_schedule_and_never_passes_or_chooses(self):
-        options = SimpleNamespace(resume=None, stage=None, p1_pairs=10, sample_pairs=2,
-                                  p1_seconds=120, p1_warmup=30)
+    def pair_options(self, pair, **changes):
+        return SimpleNamespace(**{"pair": pair, "resume": None, "p1_pairs": 30, "sample_pairs": None,
+                                  "p1_seconds": 120, "p1_warmup": 30, "seal_pairs": 100, **changes})
 
-        def short(sent, result, _directory):
-            if sent["stage"] == "P1":
-                for leg in result["legs"]:
-                    leg["committed"] = 1
+    def test_each_pair_runs_its_own_stages_and_never_judges(self):
+        for pair, stages in PAIRS.items():
+            driver = Driver()
+            with tempfile.TemporaryDirectory() as tmp:
+                result = pair_run("test-only", Path(tmp), {"sha": "a" * 40}, self.pair_options(pair), 3, {}, run=driver)
+            self.assertEqual((result["status"], result["provisional_decision"]), ("inconclusive", None))
+            self.assertEqual([request["stage"] for request in driver.requests], ["calibration", *stages, "cleanup"])
 
-        driver = Driver(short)
+    def test_a_larger_look_extends_the_recorded_pairs_and_nothing_else_may_change(self):
         with tempfile.TemporaryDirectory() as tmp:
-            result = first_look("test-only", Path(tmp), {"sha": "a" * 40, "first_look": True, "rehearsal": True},
-                                options, 3, {}, run=driver)
-        self.assertEqual((result["status"], result["provisional_decision"]), ("inconclusive", None))
-        self.assertIn("not a gate", result["reason"])
-        sent = {request["stage"]: request for request in driver.requests}
-        self.assertEqual(list(sent), ["calibration", "P1", "P1D-1", "P1D-8", "cleanup"])
-        self.assertEqual(sent["P1"]["schedule"], schedule(30)[:10])
-        self.assertEqual((sent["P1"]["clients_per_trial"], sent["P1D-8"]["schedule"]), (32, schedule(100)[:2]))
-        self.assertTrue(all(request["first_look"] for request in driver.requests))
+            common, driver = {"sha": "a" * 40}, Driver()
+            pair_run("test-only", Path(tmp), common, self.pair_options("c"), 3, {}, run=driver)
+            resumed = self.pair_options("c", resume="x", seal_pairs=200)
+            pair_run("test-only", Path(tmp), common, resumed, 3, {}, run=driver)
+            sent = [request for request in driver.requests if request["stage"] == "P1D-8"]
+            self.assertEqual([len(request["schedule"]) for request in sent], [100, 200])
+            self.assertEqual(sent[1]["schedule"][:100], sent[0]["schedule"])
+            self.assertTrue((Path(tmp) / "P1D-8/request-1.json").is_file())
+            result = pair_run("test-only", Path(tmp), common, self.pair_options("c", resume="x"), 3, {}, run=driver)
+            self.assertIn("other settings", result["reason"])
+
+    def three_pairs(self, root, **changes):
+        folders = []
+        for number_, pair in enumerate(PAIRS, 1):
+            folder = root / pair
+            folder.mkdir()
+            common = {"step": "S006", "run_id": str(number_) * 32, "sha": "a" * 40, "host": "H1-8",
+                      "fixture_seed": 1, "measured_versions": {}, "driver_sha256": "d", "pair": pair,
+                      "host_facts_sha256": pair * 64, **changes.get(pair, {})}
+            (folder / "common.json").write_text(json.dumps(common))
+            pair_run("test-only", folder, common, self.pair_options(pair), 3, {}, run=Driver())
+            folders.append(folder)
+        return folders
+
+    def test_join_judges_three_pair_folders_as_one_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folders = self.three_pairs(root)
+            joined = root / "joined"
+            joined.mkdir()
+            by_pair, sources = gather(folders, joined)
+            self.assertEqual((sources["P1"], sources["P1D-8"], sources["wide_rows"]), ("1" * 32, "3" * 32, "2" * 32))
+            driver, report = Driver(), {}
+            common = {"sha": "a" * 40, "host": "H1-8", "host_facts_sha256": "b" * 64, "run_id": "f" * 32,
+                      "fixture_seed": 1, "measured_versions": {}, "driver_sha256": "d", "step": "S006"}
+            result = measure("test-only", joined, common, dict.fromkeys(MODES[1:], True), 100, 3, report,
+                             run=driver, sources=sources)
+            self.assertEqual([request["stage"] for request in driver.requests], ["analysis"], result)
+            self.assertEqual(driver.requests[0]["sources"], sources)
+            self.assertEqual(result["provisional_decision"], "continue_with_claim", result)
+
+    def test_join_refuses_a_difference_or_a_missing_pair(self):
+        for changes, message in (({"c": {"sha": "b" * 40}}, "differ in sha"),
+                                 ({"b": {"rehearsal": True}}, "differ in rehearsal"),
+                                 ({"c": {"pair": "a"}}, "pair a, pair b and pair c")):
+            with tempfile.TemporaryDirectory() as tmp:
+                folders = self.three_pairs(Path(tmp), **changes) if "pair" not in changes.get("c", {}) else None
+                if folders is None:
+                    folders = self.three_pairs(Path(tmp))
+                    (folders[2] / "common.json").write_text((folders[0] / "common.json").read_text())
+                joined = Path(tmp) / "joined"
+                joined.mkdir()
+                with self.assertRaisesRegex(Stop, message):
+                    gather(folders, joined)
 
     def test_a_losing_case_over_900_seconds_is_lost_and_the_run_goes_on(self):
         for mode, deadline, incomplete in (("append", 900 * 10**9, False), ("off", 900 * 10**9, False),
@@ -137,22 +185,20 @@ class Runner(unittest.TestCase):
             if sent["stage"] == "P1":
                 result["legs"][0]["committed"] = 99_999
 
-        options = SimpleNamespace(resume=None, stage=["P1"], p1_pairs=1, sample_pairs=1,
-                                  p1_seconds=120, p1_warmup=30)
+        options = self.pair_options("a", p1_pairs=1)
         with tempfile.TemporaryDirectory() as tmp:
-            result = first_look("test-only", Path(tmp), {"sha": "a" * 40, "first_look": True}, options, 3, {},
-                                run=Driver(short))
+            result = pair_run("test-only", Path(tmp), {"sha": "a" * 40}, options, 3, {}, run=Driver(short))
         self.assertIn("100000 commits", result["reason"])
 
-    def test_a_first_look_resumes_its_own_run_from_the_command_line(self):
-        head, real, printed = "a" * 40, first_look, io.StringIO()
+    def test_a_pair_resumes_its_own_run_from_the_command_line(self):
+        head, real, printed = "a" * 40, pair_run, io.StringIO()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             facts, driver = root / "facts.txt", root / "driver"
             facts.write_text("tyn-reduced\n")
             driver.touch(mode=0o700)
             arguments = ["--host", "H1-8", "--host-facts", str(facts), "--measured", "m", "--remote-root", "/repo",
-                         "--driver", str(driver), "--first-look"]
+                         "--driver", str(driver), "--pair", "a"]
             pins = {"python": {"version": platform.python_version()}}
             fake = Driver()
             with (patch("accept_s006.ROOT", root), patch("accept_s006.clean_head", return_value=head),
@@ -165,7 +211,7 @@ class Runner(unittest.TestCase):
                   patch("accept_s006.latency_held", return_value=True),
                   patch("accept_s006.measured_host", return_value={"boot": "2" * 32, "sha": head, "versions": {},
                                                                   "latency_held": True}),
-                  patch("accept_s006.first_look", side_effect=lambda *a: real(*a, run=fake)),
+                  patch("accept_s006.pair_run", side_effect=lambda *a: real(*a, run=fake)),
                   redirect_stdout(printed), redirect_stderr(io.StringIO())):
                 self.assertEqual(main(arguments), EXIT["inconclusive"])
                 folder = Path(json.loads(printed.getvalue())["results"])
@@ -174,7 +220,7 @@ class Runner(unittest.TestCase):
                 self.assertEqual([sent["stage"] for sent in fake.requests[ran:]], ["cleanup", "cleanup"],
                                  "recorded stages are not run again")
                 summary = json.loads((folder / "run.json").read_text())
-                self.assertEqual((summary["first_look"], summary["provisional_decision"]), (True, None))
+                self.assertEqual((summary["pair"], summary["provisional_decision"]), ("a", None))
                 self.assertNotIn("rehearsal", summary)
                 printed.seek(0)
                 printed.truncate()

@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from accept import Stop
 from accept_s006 import MODES, schedule, sha, stage
-from s006_driver import (Pending, main, measured_bounds, p1_metrics, reference_ratio, seal_bounds,
+from s006_driver import (WORKLOADS, stage_rows, Pending, main, measured_bounds, p1_metrics, reference_ratio, seal_bounds,
                         seal_time, verify_report, reference_evidence)
 
 
@@ -166,7 +166,7 @@ class Driver(unittest.TestCase):
                     receipt.pop("seal", None)
             return receipt
 
-        marked = {**self.common, "first_look": True, "rehearsal": True}
+        marked = {**self.common, "rehearsal": True}
         spec = {"trials": 1, "schedule": schedule(pairs), "fresh_clones": True, "reuse_sessions": True,
                 "offered_rate": 700, "clients_per_trial": 32}
         with (patch.dict(os.environ, {"TYN_S006_BACKEND": str(executable), **(environment or {})}),
@@ -203,7 +203,7 @@ class Driver(unittest.TestCase):
         with self.assertRaisesRegex(Stop, "evidence is pending"):
             self.p1(lambda *_: False, environment={"TYN_S006_STOP_AT": "1"})
 
-    def test_a_short_first_look_rehearsal_gets_past_the_first_p1_leg(self):
+    def test_a_short_rehearsal_gets_past_the_first_p1_leg(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             executable = root / "backend"
@@ -224,7 +224,7 @@ class Driver(unittest.TestCase):
             with (patch.dict(os.environ, {"TYN_S006_BACKEND": str(executable)}),
                   patch("s006_driver.run_backend", side_effect=short)):
                 stage("driver", root, self.common, "calibration", {"mode": "off"}, 10, {}, self.call)
-                marked = {**self.common, "first_look": True, "rehearsal": True}
+                marked = {**self.common, "rehearsal": True}
                 done = stage("driver", root, marked, "P1", spec, 10, {}, self.call)
                 with self.assertRaisesRegex(Stop, "pending|inconclusive"):
                     (root / "judged").mkdir()
@@ -445,6 +445,25 @@ class Driver(unittest.TestCase):
                 done = stage("driver", root, common, "analysis", spec, 10, {}, self.call)
             self.assertEqual(backend.requests, [])
             self.assertEqual(sorted(done["bounds"]["methods"]["log"]), ["cpu_off", "mean_off", "p99_off", "seal_p95_ns"])
+
+    def test_analysis_takes_a_stage_of_another_pair_only_when_named(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inputs = {}
+            for name in ("calibration", *WORKLOADS):
+                folder = root / name
+                folder.mkdir()
+                source = {"stage": name, "run_id": "a" * 32, "sha": "s", "host": "H1-8", "schedule": []}
+                (folder / "request.json").write_text(json.dumps(source))
+                (folder / "receipt.json").write_text(json.dumps(
+                    {"request_sha256": sha(folder / "request.json"), "status": "recorded", "cleanup": "complete",
+                     "artifacts": {}, "legs": []}))
+                inputs[name] = sha(folder / "receipt.json")
+            request = {"inputs": inputs, "run_id": "f" * 32, "sha": "s", "host": "H1-8"}
+            with self.assertRaisesRegex(ValueError, "another request"):
+                stage_rows(request, root)
+            with patch("s006_driver.artifacts"):
+                stage_rows({**request, "sources": dict.fromkeys(inputs, "a" * 32)}, root)
 
     def test_raw_reference_leg_must_match_bound_run(self):
         with tempfile.TemporaryDirectory() as tmp:

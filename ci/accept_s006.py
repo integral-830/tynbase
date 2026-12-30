@@ -11,12 +11,14 @@ capture leg reports seal_ns from seal request to report fsync on the same
 monotonic clock. Oracle verification determines the outcome after the timer
 ends. The analysis request binds its confidence bounds to the recorded receipts.
 
---first-look runs calibration, the first pairs of the fixed P1 schedule and a short
-P1D sample. It needs no oracle evidence, runs no analysis and always ends
-inconclusive. --resume RUN_ID continues a stopped one: recorded stages and pairs
-that finished in every mode are kept, the rest is run again and listed as discarded.
-It is kept apart from a full run, which starts at pair 1. With P1 legs shorter than
-the profile's it is marked a rehearsal, and only then may a leg have under 100,000 commits.
+--pair a|b|c runs calibration and the stages of one host pair: a P1; b P1D-1 and the
+losing cases; c P1D-8. It runs no analysis and always ends inconclusive. --resume
+RUN_ID continues a stopped one: recorded stages and pairs that finished are kept, and
+a larger --seal-pairs extends them. With any size below the plan's it is a rehearsal,
+never judged, and only then may a P1 leg have under 100,000 commits. --join A B C
+copies the three folders into one, refuses any difference between them and judges it.
+TYN_S006_STOP_AT, in unix seconds, starts no leg after that time. Exit status 5 means
+the first pair of a stage was broken.
 """
 
 import argparse
@@ -27,6 +29,7 @@ import os
 import platform
 import random
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -144,6 +147,12 @@ def seal(directory):
     (directory / "SHA256SUMS").write_text("".join(files), encoding="utf-8")
 
 
+# The founder's host pairs for the first S006. Each runs its own calibration.
+PAIRS = {"a": ("P1",), "b": ("P1D-1", *LOSERS), "c": ("P1D-8",)}
+# What two pairs' requests may differ in. The offered rate is checked against that pair's own calibration.
+PAIR_OWN = {"run_id", "host_facts_sha256", "target", "pair", "offered_rate"}
+SAME_FOR_ALL = ("step", "sha", "host", "fixture_seed", "measured_versions", "driver_sha256", "rehearsal")
+
 # The exit status of a run that stopped because the first pair of a stage was broken.
 BROKEN, BROKEN_EXIT = "broken first pair", 5
 
@@ -156,16 +165,29 @@ def set_aside(path):
     path.rename(kept)
 
 
-def stage(driver, root, common, name, spec, timeout, report, run=run_driver, resume=False):
+def stage(driver, root, common, name, spec, timeout, report, run=run_driver, resume=False, recorded=False):
     directory = root / name
-    directory.mkdir(mode=0o700, exist_ok=resume)
+    directory.mkdir(mode=0o700, exist_ok=resume or recorded)
     request = directory / "request.json"
     receipt = directory / "receipt.json"
-    wanted = {"format": FORMAT, **common, "stage": name, **spec}
-    if not request.exists():
+    wanted = json.loads(json.dumps({"format": FORMAT, **common, "stage": name, **spec}))
+    if recorded:  # joined from another pair's folder: read and checked, never run
+        had = json.loads(request.read_text())
+        apart = {key for key in {*had, *wanted} if had.get(key) != wanted.get(key)}
+        if apart - PAIR_OWN or json.loads(receipt.read_text())["status"] != "recorded":
+            raise Stop("usage", f"{name} was not recorded with these settings")
+    elif not request.exists():
         write(request, wanted)
-    elif json.loads(request.read_text()) != json.loads(json.dumps(wanted)):
-        raise Stop("usage", f"{name} was started with other settings")
+    elif (had := json.loads(request.read_text())) != wanted:
+        short = had.get("schedule", [])
+        if not (resume and short and {**had, "schedule": wanted.get("schedule")} == wanted
+                and wanted["schedule"][:len(short)] == short):
+            raise Stop("usage", f"{name} was started with other settings")
+        # The next look of the seal pairs: the recorded pairs are kept by the driver.
+        set_aside(request)
+        if receipt.exists():
+            set_aside(receipt)
+        write(request, wanted)
     request_sha = sha(request)
     summary = {"status": "unfinished", "request_sha256": request_sha}
     report[name] = summary
@@ -178,7 +200,7 @@ def stage(driver, root, common, name, spec, timeout, report, run=run_driver, res
             set_aside(receipt)
     elif resume and name == "calibration" and any(path != request for path in directory.iterdir()):
         raise Stop("usage", "calibration did not finish: start a new run")
-    code = 0 if done else run(driver, request, receipt, timeout, directory)
+    code = 0 if done or recorded else run(driver, request, receipt, timeout, directory)
     summary["exit_code"] = code
     if code != 0:
         raise Stop("unfinished", f"{name} driver failed")
@@ -345,18 +367,23 @@ def decide(analysis, correct, unusable, ineligible, seal_pairs, host="H1"):
     return result
 
 
-def measure(driver, directory, common, correct, seal_pairs, timeout, report, run=run_driver):
+def measure(driver, directory, common, correct, seal_pairs, timeout, report, run=run_driver, sources=None):
     attempted = False
     result = {"status": "unfinished", "provisional_decision": None}
     try:
-        attempted = True
-        pilot = stage(driver, directory, common, "calibration", {"mode": "off"}, timeout, report, run)
+        joined = sources is not None
+        attempted = not joined
+        pilot = stage(driver, directory, common, "calibration", {"mode": "off"}, timeout, report, run, recorded=joined)
         rate = number(pilot["maximum_commits_per_second"], 1) * 0.70
         unusable, ineligible, losing_incomplete, lost = set(), set(), set(), {}
         seen = set()
         for name, spec in workload_stages(rate, seal_pairs):
+            if joined and name.startswith("P1D-"):  # each may have stopped at its own look
+                recorded = json.loads((directory / name / "request.json").read_text())["schedule"]
+                spec["schedule"] = schedule(len(recorded))
             phase = stage(driver, directory, common, name,
-                          {"reuse_sessions": True, "fresh_clones": True, **spec}, timeout, report, run)
+                          {"reuse_sessions": True, "fresh_clones": True, **spec}, timeout, report, run,
+                          recorded=joined)
             for leg in phase["legs"]:
                 if leg["attempt"] in seen:
                     raise ValueError("trial reused across phases")
@@ -389,7 +416,7 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
                           "load_pairs": LOAD_PAIRS, "seal_pairs": seal_pairs,
                           "trial_concurrency": [1, 8], "bootstrap_resamples": 10_000,
                           "effect_units": "paired original units", "separate_concurrency_bounds": True,
-                          "no_speed_evidence": sorted(unusable)},
+                          "no_speed_evidence": sorted(unusable), **({"sources": sources} if joined else {})},
                          timeout, report, run)
         result = decide(analysis["bounds"], correct, unusable, ineligible, seal_pairs, common.get("host", "H1"))
         result["censored_and_lost"] = {name: sorted(set(modes)) for name, modes in lost.items()}
@@ -422,11 +449,10 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
 
 LOSER_LIMIT_NS = 900 * 10**9
 
-FIRST_LOOK = "first look: not a gate, no verdict, no choice of method"
 
 
-def first_look(driver, directory, common, options, timeout, report, run=run_driver):
-    """The first pairs of the fixed P1 schedule and a short P1D sample. It never passes and never chooses."""
+def pair_run(driver, directory, common, options, timeout, report, run=run_driver):
+    """The stages of one host pair. It records and never judges: --join does."""
     result = {"status": "unfinished", "provisional_decision": None}
     resume = bool(options.resume)
 
@@ -437,14 +463,14 @@ def first_look(driver, directory, common, options, timeout, report, run=run_driv
         if resume:  # reclaim whatever a killed session left on the measured host
             step("cleanup", {}, 120)
         rate = number(step("calibration", {"mode": "off"})["maximum_commits_per_second"], 1) * 0.70
-        specs = dict(workload_stages(rate, 100))
+        specs = dict(workload_stages(rate, options.seal_pairs))
         specs["P1"].update(schedule=specs["P1"]["schedule"][:options.p1_pairs],
                            duration_seconds=options.p1_seconds, warmup_seconds=options.p1_warmup)
-        for name in options.stage or ("P1", "P1D-1", "P1D-8"):
-            if name != "P1":
+        for name in PAIRS[options.pair]:
+            if options.sample_pairs and name.startswith("P1D-"):
                 specs[name]["schedule"] = specs[name]["schedule"][:options.sample_pairs]
-            step(name, {"reuse_sessions": True, "fresh_clones": True, "first_look": True, **specs[name]})
-        result.update(status="inconclusive", reason=FIRST_LOOK)
+            step(name, {"reuse_sessions": True, "fresh_clones": True, **specs[name]})
+        result.update(status="inconclusive", reason=f"pair {options.pair} recorded: judged only by --join")
     except Stop as error:
         result.update(status=error.status, reason=str(error))
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError,
@@ -459,6 +485,30 @@ def first_look(driver, directory, common, options, timeout, report, run=run_driv
     return result
 
 
+def gather(folders, directory):
+    """Copy the stages of the three pair folders into one. Anything that differs between them is refused."""
+    commons = [json.loads((folder / "common.json").read_text()) for folder in folders]
+    by_pair = {common.get("pair"): (folder, common) for folder, common in zip(folders, commons)}
+    if set(by_pair) != set(PAIRS):
+        raise Stop("usage", "--join takes the folders of pair a, pair b and pair c")
+    differ = [key for key in SAME_FOR_ALL if len({json.dumps(common.get(key), sort_keys=True) for common in commons}) > 1]
+    if differ:
+        raise Stop("usage", "the pairs differ in " + ", ".join(differ))
+    sources = {}
+    for pair, names in PAIRS.items():
+        folder, common = by_pair[pair]
+        pilot = json.loads((folder / "calibration/receipt.json").read_text())
+        rate = number(pilot["maximum_commits_per_second"], 1) * 0.70
+        for name in names:
+            request = json.loads((folder / name / "request.json").read_text())
+            if request.get("offered_rate", rate) != rate:
+                raise Stop("usage", f"{name} was not offered its own pair's rate")
+        for name in (*names, *(("calibration",) if pair == "a" else ())):
+            shutil.copytree(folder / name, directory / name, symlinks=True)
+            sources[name] = common["run_id"]
+    return by_pair, sources
+
+
 def latency_held():
     """True when this host holds the zero CPU wake-up latency request that timing runs need."""
     done = subprocess.run(CPU_LATENCY_CHECK, capture_output=True, text=True, timeout=10)
@@ -469,6 +519,72 @@ def measured_host(remote, pg_bin, host="H1"):
     # Remote.helper runs accept_s003.py, which has no _host mode.
     return json.loads(checked(*remote.command("target/pins/python/bin/python3", "-B", "ci/accept_s006.py",
                                               "_host", pg_bin, host), timeout=30))
+
+
+def judged_checks(oracles, head, facts_sha):
+    """The K verdicts of the first oracle file and, per file, the ledger it judged and what it left open."""
+    checks, correct = [], None
+    for path in oracles:
+        found, pending, failed = verdicts(path, head, facts_sha)
+        correct = found if correct is None else correct
+        checks.append((json.loads(path.read_text()).get("choice"), pending, failed, left_out(path)))
+    return correct, checks
+
+
+def apply_checks(result, checks):
+    decision = result.get("provisional_decision")
+    wanted = "key" if decision == "switch_to_key_ledger" else "log"
+    choice, pending, failed, not_run = next((item for item in checks if item[0] == wanted), checks[0])
+    pending, failed = bind_choice(decision, choice, pending, failed)
+    result.update(pending_checks=pending, failed_checks=failed, not_run_checks=not_run)
+    if failed and result["status"] in ("match", "inconclusive"):
+        result.update(status="mismatch", reason="an independent S006 check failed")
+    if pending and result["status"] == "match":
+        result.update(status="inconclusive", reason="independent S006 checks remain pending")
+
+
+def joined(options):
+    """Judge the three pair folders as one S006 run, on the revision that made them."""
+    run_id = uuid.uuid4().hex
+    folder = ROOT / "bench/results/S006" / run_id
+    report, common = {}, {"step": "S006", "run_id": run_id}
+    result = {"status": "unfinished", "provisional_decision": None}
+    try:
+        folder.mkdir(parents=True, mode=0o700)
+        if options.driver is None or not options.oracle_evidence:
+            raise Stop("inconclusive", "S006 needs the workload driver and independent oracle evidence")
+        by_pair, sources = gather([path.resolve(strict=True) for path in options.join], folder)
+        first, measured = by_pair["a"][1], by_pair["b"][1]
+        if first["sha"] != clean_head() or first["host"] != options.host:
+            raise Stop("usage", "join on the revision and host type that made the folders")
+        driver = options.driver.resolve(strict=True)
+        if sha(driver) != first["driver_sha256"]:
+            raise Stop("usage", "the workload driver differs from the one that ran")
+        oracles = [path.resolve(strict=True) for path in options.oracle_evidence]
+        # Correctness was run on pair b: its host facts are the ones the oracle evidence must carry.
+        common.update({key: first[key] for key in SAME_FOR_ALL if key in first},
+                      host_facts_sha256=measured["host_facts_sha256"], sources=sources,
+                      pair_host_facts={pair: own["host_facts_sha256"] for pair, (_, own) in by_pair.items()},
+                      oracle_sha256=[sha(path) for path in oracles])
+        correct, checks = judged_checks(oracles, first["sha"], measured["host_facts_sha256"])
+        seal_pairs = min(len(json.loads((folder / name / "request.json").read_text())["schedule"])
+                         for name in ("P1D-1", "P1D-8"))
+        stage_common = {key: value for key, value in common.items()
+                        if key not in ("sources", "pair_host_facts", "oracle_sha256")}
+        result = measure(driver, folder, stage_common, correct, seal_pairs, 18 * 3600, report, sources=sources)
+        apply_checks(result, checks)
+        if first.get("rehearsal"):
+            result.update(status="inconclusive", reason="a rehearsal is never judged", provisional_decision=None)
+    except Stop as error:
+        result = {"status": error.status, "reason": str(error), "provisional_decision": None}
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, shutil.Error) as error:
+        result = {"status": "unfinished", "reason": f"S006 incomplete ({type(error).__name__})",
+                  "provisional_decision": None}
+    summary = folder / "run.json"
+    write(summary, {**common, **result, "stages": report})
+    seal(folder)
+    print(json.dumps({"status": result["status"], "host": options.host, "results": str(folder)}))
+    return EXIT[result["status"]]
 
 
 def main(args):
@@ -484,25 +600,29 @@ def main(args):
     parser.add_argument("--remote-root", help="absolute clean checkout on the measured host")
     parser.add_argument("--pg-bin", default="/usr/lib/postgresql/18/bin")
     parser.add_argument("--driver", type=Path, help="operator-supplied S006 workload and statistics executable")
-    parser.add_argument("--oracle-evidence", type=Path, help="independent case receipts from this host and revision")
-    parser.add_argument("--seal-pairs", type=int, choices=(100, 200, 400), default=100)
-    parser.add_argument("--first-look", action="store_true", help=FIRST_LOOK)
-    parser.add_argument("--stage", action="append", choices=["P1", "P1D-1", "P1D-8"], help="first look only")
-    parser.add_argument("--p1-pairs", type=int, default=10, help="first look only")
-    parser.add_argument("--sample-pairs", type=int, default=2, help="P1D pairs, first look only")
-    parser.add_argument("--p1-seconds", type=int, default=P1_SECONDS, help="shorten for a rehearsal, first look only")
-    parser.add_argument("--p1-warmup", type=int, default=P1_WARMUP, help="first look only")
-    parser.add_argument("--resume", help="run id of a stopped first look: its finished pairs are kept")
+    parser.add_argument("--oracle-evidence", type=Path, action="append",
+                        help="independent case receipts from this host and revision; once per ledger")
+    parser.add_argument("--seal-pairs", type=int, choices=(100, 200, 400), default=100,
+                        help="the look; with --resume a larger one extends the recorded pairs")
+    parser.add_argument("--pair", choices=PAIRS, help="run the stages of one host pair")
+    parser.add_argument("--join", type=Path, nargs=3, help="judge the folders of the three pairs as one run")
+    parser.add_argument("--p1-pairs", type=int, default=LOAD_PAIRS, help="fewer only in a rehearsal of --pair")
+    parser.add_argument("--sample-pairs", type=int, help="P1D pairs of a rehearsal of --pair")
+    parser.add_argument("--p1-seconds", type=int, default=P1_SECONDS, help="shorter only in a rehearsal of --pair")
+    parser.add_argument("--p1-warmup", type=int, default=P1_WARMUP, help="shorter only in a rehearsal of --pair")
+    parser.add_argument("--resume", help="run id of a stopped --pair run: its finished pairs are kept")
     options = parser.parse_args(args)
-    changed = [name for name in ("stage", "p1_pairs", "sample_pairs", "p1_seconds", "p1_warmup", "resume")
+    changed = [name for name in ("p1_pairs", "sample_pairs", "p1_seconds", "p1_warmup", "resume")
                if getattr(options, name) != parser.get_default(name)]
-    if changed and not options.first_look:
-        parser.error("these options belong to --first-look: " + ", ".join(changed))
-    if not (1 <= options.p1_pairs <= LOAD_PAIRS and 1 <= options.sample_pairs <= 100
+    if changed and not options.pair:
+        parser.error("these options belong to --pair: " + ", ".join(changed))
+    if not (1 <= options.p1_pairs <= LOAD_PAIRS and 1 <= (options.sample_pairs or 1) <= 100
             and options.p1_seconds > 0 and options.p1_warmup >= 0):
-        parser.error("a first look takes 1 to 30 P1 pairs, 1 to 100 sample pairs and positive durations")
+        parser.error("a rehearsal takes 1 to 30 P1 pairs, 1 to 100 sample pairs and positive durations")
     if options.resume and not re.fullmatch(r"[0-9a-f]{32}", options.resume):
         parser.error("--resume takes a run id")
+    if options.join:
+        return joined(options)
     try:
         facts = options.host_facts.read_text()
         if not facts.strip() or REHEARSAL_MARK in facts or (REDUCED_MARK in facts) != (options.host in SMALL_HOSTS):
@@ -525,15 +645,16 @@ def main(args):
         facts_file.write_text(facts)
     common = {"step": "S006", "run_id": run_id, "sha": head, "host": options.host,
               "host_facts_sha256": sha(facts_file), "fixture_seed": PROFILE_SEED}
-    if options.first_look:
-        common["first_look"] = True
-        if options.p1_seconds < P1_SECONDS or options.p1_warmup < P1_WARMUP:
+    if options.pair:
+        common["pair"] = options.pair
+        if (options.sample_pairs or options.p1_pairs < LOAD_PAIRS or options.p1_seconds < P1_SECONDS
+                or options.p1_warmup < P1_WARMUP):
             common["rehearsal"] = True
     report = {}
     result = {"status": "unfinished", "provisional_decision": None}
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(EXIT["unfinished"]))
     try:
-        if options.driver is None or (options.oracle_evidence is None and not options.first_look):
+        if options.driver is None or (options.oracle_evidence is None and not options.pair):
             raise Stop("inconclusive", "S006 needs the measured workload driver and independent oracle evidence")
         if not options.measured or not options.remote_root or not Path(options.remote_root).is_absolute():
             raise Stop("usage", "provide the separate measured host alias and its absolute checkout")
@@ -552,28 +673,22 @@ def main(args):
             raise Stop("usage", "the workload driver must be executable")
         common.update(measured_versions=measured["versions"], driver_sha256=sha(driver))
         target = {"measured_alias": options.measured, "remote_root": str(options.remote_root), "pg_bin": options.pg_bin}
-        oracle = None
-        if options.first_look:
+        oracles = []
+        if options.pair:
             saved = folder / "common.json"
             if not options.resume:
                 write(saved, common)
             elif json.loads(saved.read_text()) != common:
                 raise Stop("usage", "the revision, host, versions or driver differ from the stopped run")
-            result = first_look(driver, folder, {**common, "target": target}, options, 18 * 3600, report)
+            result = pair_run(driver, folder, {**common, "target": target}, options, 16 * 3600, report)
         else:
-            oracle = options.oracle_evidence.resolve(strict=True)
-            common["oracle_sha256"] = sha(oracle)
-            correct, pending, failed = verdicts(oracle, head, common["host_facts_sha256"])
+            oracles = [path.resolve(strict=True) for path in options.oracle_evidence]
+            common["oracle_sha256"] = [sha(path) for path in oracles]
+            correct, checks = judged_checks(oracles, head, common["host_facts_sha256"])
             result = measure(driver, folder, {**common, "target": target}, correct, options.seal_pairs, 18 * 3600, report)
-            pending, failed = bind_choice(result.get("provisional_decision"),
-                                          json.loads(oracle.read_text()).get("choice"), pending, failed)
-            result.update(pending_checks=pending, failed_checks=failed, not_run_checks=left_out(oracle))
-            if failed and result["status"] in ("match", "inconclusive"):
-                result.update(status="mismatch", reason="an independent S006 check failed")
-            if pending and result["status"] == "match":
-                result.update(status="inconclusive", reason="independent S006 checks remain pending")
+            apply_checks(result, checks)
         if (clean_head() != head or sha(driver) != common["driver_sha256"]
-                or (oracle and sha(oracle) != common["oracle_sha256"])
+                or (oracles and [sha(path) for path in oracles] != common["oracle_sha256"])
                 or measured_host(remote, options.pg_bin, options.host) != measured or not latency_held()):
             raise Stop("mismatch", "a host, the revision, driver or oracle evidence changed")
     except Stop as error:
