@@ -31,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from contextlib import ExitStack, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -914,7 +915,8 @@ def calibration(request, directory):
     for clients in (8, 1):  # the client counts the rates are measured with
         output = directory / str(clients)
         output.mkdir(mode=0o700)
-        context = {**request, "attempt": attempt_after(request["run_id"], clients),
+        # "pair" in the request names a host pair; for a trial it is the number of the leg pair, which seeds the load.
+        context = {**request, "pair": 0, "attempt": attempt_after(request["run_id"], clients),
                    "trials": 1, "mode": "off", "clients_per_trial": clients,
                    "artifact_dir": str(output)}
         result = run_trial(context, output)["load"]
@@ -1084,7 +1086,9 @@ def main(args):
         print(json.dumps(receipt, allow_nan=False))
         return 0
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-        print(f"S006 backend unfinished ({type(error).__name__})", file=sys.stderr)
+        # The message and the frames go to the private log of the load host, never to a receipt.
+        print(f"S006 backend unfinished ({type(error).__name__}: {error})", file=sys.stderr)
+        traceback.print_exc(file=sys.stderr)
         return 4
 
 

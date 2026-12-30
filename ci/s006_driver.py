@@ -423,7 +423,7 @@ def run_backend(executable, operation, request):
 
     previous = signal.signal(signal.SIGTERM, interrupted)
     try:
-        stdout, _ = process.communicate(json.dumps(request), timeout=timeout)
+        stdout, stderr = process.communicate(json.dumps(request), timeout=timeout)
     except BaseException:
         # The backend owns its local SSH tunnels and load children. Do not let any survive a timeout.
         try:
@@ -434,6 +434,7 @@ def run_backend(executable, operation, request):
         raise
     finally:
         signal.signal(signal.SIGTERM, previous)
+    sys.stderr.write(stderr)  # this process's output is the stage's private.log
     if process.returncode != 0:
         raise ValueError(f"the {operation} backend command exited {process.returncode}")
     return json.loads(stdout)
