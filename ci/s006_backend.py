@@ -631,7 +631,7 @@ def load(cellspec, request, index, directory, local, parallel):
         script.write_text("\\set key random(1, 100)\n" + update_order)
         duration = request.get("duration_seconds", 60)
         warmup = request.get("warmup_seconds", 15)
-        clients = request.get("clients_per_trial", 8)
+        clients = request.get("clients_per_trial", 32)
         command = pgbench_command(pg_bin, local, cellspec.port, script, directory, clients, rate,
                                   ["-T", str(duration + warmup)], seed)
         return run_pgbench(command, directory, cellspec, duration, warmup, request.get("checkpoint_at_share"))

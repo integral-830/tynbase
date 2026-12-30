@@ -13,7 +13,7 @@ from unittest.mock import patch
 from accept import EXIT
 from accept_s003 import Remote
 from accept_s006 import (latency_held, measured_host, CHECKS, FORMAT, MODES, RIVALS, ROOT, decide, effect, left_out, main,
-                         measure, schedule, selection, sha, verdicts)
+                         measure, schedule, selection, sha, verdicts, workload_stages)
 
 
 def analysis():
@@ -89,6 +89,11 @@ class Runner(unittest.TestCase):
         for before, after in zip(planned[::2], planned[1::2], strict=True):
             self.assertEqual(set(before), set(MODES))
             self.assertEqual(before, after[::-1])
+
+    def test_p1_runs_32_clients_at_the_rate_it_is_given(self):
+        # The rate stays 70 % of the 8-client calibration (test_s006_driver), so the load does not change.
+        p1 = dict(workload_stages(700.0, 100))["P1"]
+        self.assertEqual((p1["clients_per_trial"], p1["offered_rate"]), (32, 700.0))
 
     def test_measurements_cover_all_modes_and_keep_the_attempt_identity(self):
         driver = Driver()

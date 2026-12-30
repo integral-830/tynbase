@@ -82,7 +82,7 @@ def schedule(pairs):
 
 
 def workload_stages(rate, seal_pairs):
-    yield "P1", {"profile": "P1", "trials": 1, "touched_keys": 100, "clients_per_trial": 8,
+    yield "P1", {"profile": "P1", "trials": 1, "touched_keys": 100, "clients_per_trial": 32,
                  "duration_seconds": 300, "warmup_seconds": 60, "checkpoint_at_share": 0.5,
                  "offered_rate": rate, "schedule": schedule(LOAD_PAIRS)}
     for trials in (1, 8):
