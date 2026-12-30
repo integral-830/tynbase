@@ -98,7 +98,7 @@ class Runner(unittest.TestCase):
 
     def test_a_first_look_runs_a_prefix_of_the_schedule_and_never_passes_or_chooses(self):
         options = SimpleNamespace(resume=None, stage=None, p1_pairs=10, sample_pairs=2,
-                                  p1_seconds=300, p1_warmup=60)
+                                  p1_seconds=120, p1_warmup=30)
 
         def short(sent, result, _directory):
             if sent["stage"] == "P1":
@@ -123,7 +123,7 @@ class Runner(unittest.TestCase):
                 result["legs"][0]["committed"] = 99_999
 
         options = SimpleNamespace(resume=None, stage=["P1"], p1_pairs=1, sample_pairs=1,
-                                  p1_seconds=300, p1_warmup=60)
+                                  p1_seconds=120, p1_warmup=30)
         with tempfile.TemporaryDirectory() as tmp:
             result = first_look("test-only", Path(tmp), {"sha": "a" * 40, "first_look": True}, options, 3, {},
                                 run=Driver(short))

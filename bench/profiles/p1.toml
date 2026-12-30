@@ -27,7 +27,9 @@ rate_requires_calibration = true
 # P1 offers this fraction of the uncaptured maximum, measured with 8 clients and offered with 32. It may be limited by latency and not by the server.
 # P1D writes are not timed and have no rate.
 rate_per_second_source = "uncaptured_saturation_calibration"
-duration_seconds = 300
+# Founder's decision for the first S006, 30 December 2026: 120 s measured after 30 s warm-up.
+duration_seconds = 120
+warmup_seconds = 30
 minimum_commits_per_p99_run = 100000
 pairs = [10, 30]
 skip_initial_look_if_calibration_half_width_over_percent = 1

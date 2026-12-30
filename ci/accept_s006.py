@@ -88,9 +88,13 @@ def schedule(pairs):
     return rows
 
 
+# Founder's decision for the first S006, 30 December 2026: 120 s measured after 30 s warm-up, not 300 after 60.
+P1_SECONDS, P1_WARMUP = 120, 30
+
+
 def workload_stages(rate, seal_pairs):
     yield "P1", {"profile": "P1", "trials": 1, "touched_keys": 100, "clients_per_trial": 32,
-                 "duration_seconds": 300, "warmup_seconds": 60, "checkpoint_at_share": 0.5,
+                 "duration_seconds": P1_SECONDS, "warmup_seconds": P1_WARMUP, "checkpoint_at_share": 0.5,
                  "offered_rate": rate, "schedule": schedule(LOAD_PAIRS)}
     for trials in (1, 8):
         yield f"P1D-{trials}", {"profile": "P1D", "trials": trials, "touched_keys": 10_000,
@@ -450,8 +454,8 @@ def main(args):
     parser.add_argument("--stage", action="append", choices=["P1", "P1D-1", "P1D-8"], help="first look only")
     parser.add_argument("--p1-pairs", type=int, default=10, help="first look only")
     parser.add_argument("--sample-pairs", type=int, default=2, help="P1D pairs, first look only")
-    parser.add_argument("--p1-seconds", type=int, default=300, help="shorten for a rehearsal, first look only")
-    parser.add_argument("--p1-warmup", type=int, default=60, help="first look only")
+    parser.add_argument("--p1-seconds", type=int, default=P1_SECONDS, help="shorten for a rehearsal, first look only")
+    parser.add_argument("--p1-warmup", type=int, default=P1_WARMUP, help="first look only")
     parser.add_argument("--resume", help="run id of a stopped first look: its finished pairs are kept")
     options = parser.parse_args(args)
     changed = [name for name in ("stage", "p1_pairs", "sample_pairs", "p1_seconds", "p1_warmup", "resume")
@@ -487,7 +491,7 @@ def main(args):
               "host_facts_sha256": sha(facts_file), "fixture_seed": PROFILE_SEED}
     if options.first_look:
         common["first_look"] = True
-        if options.p1_seconds < 300 or options.p1_warmup < 60:
+        if options.p1_seconds < P1_SECONDS or options.p1_warmup < P1_WARMUP:
             common["rehearsal"] = True
     report = {}
     result = {"status": "unfinished", "provisional_decision": None}
