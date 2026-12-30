@@ -16,7 +16,8 @@ the losing cases. It runs no analysis and always ends inconclusive. --resume
 RUN_ID continues a stopped one: recorded stages and pairs that finished are kept, and
 a larger --seal-pairs extends them. With any size below the plan's it is a rehearsal,
 never judged, and only then may a P1 leg have under 100,000 commits. --join A B C
-copies the three folders into one, refuses any difference between them and judges it.
+copies the three folders into one, refuses any difference between them and judges it,
+with --host-facts naming the facts of the pair that ran correctness.
 TYN_S006_STOP_AT, in unix seconds, starts no leg after that time. Exit status 5 means
 the first pair of a stage was broken.
 """
@@ -645,19 +646,20 @@ def joined(options):
         if options.driver is None or not options.oracle_evidence:
             raise Stop("inconclusive", "S006 needs the workload driver and independent oracle evidence")
         by_pair, sources = gather([path.resolve(strict=True) for path in options.join], folder)
-        first, measured = by_pair["a"][1], by_pair["c"][1]
+        first = by_pair["a"][1]
+        # Correctness runs on a fourth pair: --host-facts is that pair's file, which the oracle files carry.
+        correctness = sha(options.host_facts.resolve(strict=True))
         if first["sha"] != clean_head() or first["host"] != options.host:
             raise Stop("usage", "join on the revision and host type that made the folders")
         driver = options.driver.resolve(strict=True)
         if sha(driver) != first["driver_sha256"]:
             raise Stop("usage", "the workload driver differs from the one that ran")
         oracles = [path.resolve(strict=True) for path in options.oracle_evidence]
-        # Correctness was run on pair c: its host facts are the ones the oracle evidence must carry.
         common.update({key: first[key] for key in SAME_FOR_ALL if key in first},
-                      host_facts_sha256=measured["host_facts_sha256"], sources=sources,
+                      host_facts_sha256=correctness, sources=sources,
                       pair_host_facts={pair: own["host_facts_sha256"] for pair, (_, own) in by_pair.items()},
                       oracle_sha256=[sha(path) for path in oracles])
-        correct, checks = judged_checks(oracles, first["sha"], measured["host_facts_sha256"])
+        correct, checks = judged_checks(oracles, first["sha"], correctness)
         seal_pairs = len(json.loads((folder / "P1D-1/request.json").read_text())["schedule"])
         stage_common = {key: value for key, value in common.items()
                         if key not in ("sources", "pair_host_facts", "oracle_sha256")}
