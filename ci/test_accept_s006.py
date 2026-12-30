@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from accept import EXIT, Stop
 from accept_s003 import Remote
-from accept_s006 import (judged_checks, latency_held, measured_host, CHECKS, FORMAT, MODES, RIVALS, ROOT, decide, effect, left_out, main,
+from accept_s006 import (judged_checks, apply_checks, latency_held, measured_host, CHECKS, FORMAT, MODES, RIVALS, ROOT, decide, effect, left_out, main,
                          measure, pair_run, gather, PAIRS, schedule, selection, sha, verdicts, workload_stages)
 
 
@@ -181,7 +181,7 @@ class Runner(unittest.TestCase):
                 self.assertIn("losing-case evidence is incomplete", observed["reason"])
             else:
                 self.assertEqual(observed["censored_and_lost"], {"wide_rows": {
-                    mode: "lost, over 900 s" if deadline >= 900 * 10**9 else "lost, skipped requests"}})
+                    mode: "lost, over 900 s" if deadline >= 900 * 10**9 else "lost, could not hold the rate"}})
 
     def test_a_mode_that_could_not_hold_the_rate_is_never_chosen(self):
         for ruled, decision in ((["log"], "switch_to_key_ledger"), (["log", "key"], "stop"), (["off"], None)):
@@ -308,7 +308,7 @@ class Runner(unittest.TestCase):
         observed, _ = self.measure(Driver(vary))
         self.assertEqual(observed["eligible"], {"log": True, "key": True}, observed)
         self.assertEqual(observed["censored_and_lost"]["unrelated_writes"],
-                         dict.fromkeys(("log", "key"), "lost, skipped requests"))
+                         dict.fromkeys(("log", "key"), "lost, could not hold the rate"))
 
     def test_a_pair_that_did_not_end_as_recorded_is_not_joined(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -316,7 +316,7 @@ class Runner(unittest.TestCase):
             (folders[1] / "run.json").write_text('{"status": "mismatch", "reason": "a host changed"}')
             joined = Path(tmp) / "joined"
             joined.mkdir()
-            with self.assertRaisesRegex(Stop, "pair b did not end as recorded"):
+            with self.assertRaisesRegex(Stop, "pair b did not end as recorded: a host changed"):
                 gather(folders, joined)
 
     def test_a_method_is_correct_only_if_every_oracle_file_says_so(self):
@@ -327,6 +327,10 @@ class Runner(unittest.TestCase):
             path.write_text("{}")
             correct, _ = judged_checks([path, path], "a", "b")
         self.assertEqual(correct, {"log": False, "key": None})
+        result = {"status": "match", "provisional_decision": "continue_with_claim"}
+        apply_checks(result, [("log", [], [], [])], correct)
+        self.assertEqual((result["status"], result["provisional_decision"], result["reason"]),
+                         ("mismatch", None, "a wrong K verdict: log"))
 
     def test_pending_stage_does_not_become_a_pass(self):
         def vary(sent, result, _directory):
@@ -360,7 +364,8 @@ class Runner(unittest.TestCase):
     def test_losing_case_with_censored_leg_cannot_pass(self):
         def vary(sent, result, _directory):
             if sent["stage"] == "wide_rows":
-                result["legs"][0].update(outcome="censored", deadline_ns=1000000000)
+                next(leg for leg in result["legs"] if leg["mode"] == "off").update(outcome="censored",
+                                                                                 deadline_ns=1000000000)
         observed, report = self.measure(Driver(vary))
         self.assertEqual(observed["status"], "inconclusive")
         self.assertIsNone(observed["provisional_decision"])

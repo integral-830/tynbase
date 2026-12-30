@@ -396,7 +396,10 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
                           recorded=joined)
             if name in LOSERS:  # it lost that case only; the run goes on
                 for mode in phase.get("ruled_out", []):
-                    lost.setdefault(name, {})[mode] = "lost, skipped requests"
+                    if mode == "off":  # no baseline for this case
+                        losing_incomplete.add(name)
+                    else:
+                        lost.setdefault(name, {})[mode] = "lost, could not hold the rate"
             else:
                 ruled_out.update(phase.get("ruled_out", []))
             for leg in phase["legs"]:
@@ -408,7 +411,7 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
                     # has lost that case. It is reported, and the run goes on.
                     over = leg["outcome"] == "censored" and leg["deadline_ns"] >= LOSER_LIMIT_NS
                     if over or (leg["outcome"] == "censored" and leg["mode"] != "off"):
-                        lost.setdefault(name, {})[leg["mode"]] = "lost, over 900 s" if over else "lost, skipped requests"
+                        lost.setdefault(name, {})[leg["mode"]] = "lost, over 900 s" if over else "lost, could not hold the rate"
                     elif leg["outcome"] != "verified":
                         losing_incomplete.add(name)
                     continue
@@ -530,7 +533,7 @@ def gather(folders, directory):
         # The pair's own final checks (hosts, latency hold, driver) must have held.
         ended = json.loads((folder / "run.json").read_text())
         if ended.get("status") != "inconclusive" or ended.get("reason") != pair_recorded(pair):
-            raise Stop("usage", f"the run of pair {pair} did not end as recorded")
+            raise Stop("usage", f"the run of pair {pair} did not end as recorded: {ended.get('reason')}")
         pilot = json.loads((folder / "calibration/receipt.json").read_text())
         rate = number(pilot["maximum_commits_per_second"], 1) * 0.70
         for name in names:
@@ -568,12 +571,15 @@ def judged_checks(oracles, head, facts_sha):
     return correct, checks
 
 
-def apply_checks(result, checks):
+def apply_checks(result, checks, correct):
     decision = result.get("provisional_decision")
     wanted = "key" if decision == "switch_to_key_ledger" else "log"
     choice, pending, failed, not_run = next((item for item in checks if item[0] == wanted), checks[0])
     pending, failed = bind_choice(decision, choice, pending, failed)
     result.update(pending_checks=pending, failed_checks=failed, not_run_checks=not_run)
+    if wrong := sorted(mode for mode, value in correct.items() if value is False):
+        result.update(status="mismatch", provisional_decision=None,
+                      reason="a wrong K verdict: " + ", ".join(wrong))
     if failed and result["status"] in ("match", "inconclusive"):
         result.update(status="mismatch", reason="an independent S006 check failed")
     if pending and result["status"] == "match":
@@ -608,7 +614,7 @@ def joined(options):
         stage_common = {key: value for key, value in common.items()
                         if key not in ("sources", "pair_host_facts", "oracle_sha256")}
         result = measure(driver, folder, stage_common, correct, seal_pairs, 18 * 3600, report, sources=sources)
-        apply_checks(result, checks)
+        apply_checks(result, checks, correct)
         if first.get("rehearsal"):
             result.update(status="inconclusive", reason="a rehearsal is never judged", provisional_decision=None)
     except Stop as error:
@@ -722,7 +728,7 @@ def main(args):
             common["oracle_sha256"] = [sha(path) for path in oracles]
             correct, checks = judged_checks(oracles, head, common["host_facts_sha256"])
             result = measure(driver, folder, {**common, "target": target}, correct, options.seal_pairs, 18 * 3600, report)
-            apply_checks(result, checks)
+            apply_checks(result, checks, correct)
         if (clean_head() != head or sha(driver) != common["driver_sha256"]
                 or (oracles and [sha(path) for path in oracles] != common["oracle_sha256"])
                 or measured_host(remote, options.pg_bin, options.host) != measured or not latency_held()):
