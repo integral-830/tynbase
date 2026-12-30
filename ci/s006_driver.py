@@ -272,16 +272,22 @@ def run_leg(backend, request, pair, mode, directory, seen):
                 reports = sealed["reports"]
                 if len(reports) != request["trials"]:
                     raise Pending("a trial report is missing")
+                leg["verify_seconds"] = sealed.get("verify_seconds")
                 for index, report in enumerate(reports):
                     if (report["run_id"] != request["run_id"]
                             or clones[index].rsplit("/", 1)[-1] != report["attempt"]):
                         raise Pending("a durable report identifies another trial")
                     if verify_report(report, output / str(index), context) != "match":
                         raise ValueError("a verified leg has an independent mismatch")
+                    evidence = output / str(index) / "report.json"
+                    leg["report_bytes"] = leg.get("report_bytes", 0) + evidence.stat().st_size
+                    if mode == "log":
+                        leg["report_frames"] = (leg.get("report_frames", 0)
+                                                + len(json.loads(evidence.read_text())["frames"]))
         if leg["outcome"] == "verified":
             if request["stage"] in P1_STAGES:
                 if sealed is not None:
-                    seal_time(sealed, output, prepared["clock"], request["trials"])
+                    leg["seal_ns"] = seal_time(sealed, output, prepared["clock"], request["trials"])
                 leg.update(p1_metrics(request, load, sealed))
             elif sealed is not None and "seal_end" in request:
                 leg["seal_ns"] = seal_time(sealed, output, prepared["clock"], request["trials"])

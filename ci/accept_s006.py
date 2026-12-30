@@ -645,15 +645,17 @@ def pair_run(driver, directory, common, options, timeout, report, run=run_driver
         for name in PAIRS[options.pair]:
             if name == "P1-seal":
                 specs[name]["schedule"] = specs[name]["schedule"][:options.p1_pairs]
-            if options.sample_pairs and name.startswith("P1D-"):
+            if options.sample_pairs and not name.startswith("P1"):
                 specs[name]["schedule"] = specs[name]["schedule"][:options.sample_pairs]
             phase = step(name, {"reuse_sessions": True, "fresh_clones": True, **specs[name]})
             if look := phase.get("seal_look"):
                 result["seal_look"] = look  # before the servers go: --resume with --seal-pairs of "next"
             if name == "P1":
                 p1 = phase["legs"]
-            if name == "P1-seal" and dearer_log(p1, phase["legs"]):
+            # A rehearsal runs the long legs whatever the figures say: a trial has to reach every stage.
+            if name == "P1-seal" and (common.get("rehearsal") or dearer_log(p1, phase["legs"])):
                 extra = long_spec(specs["P1"])
+                extra["schedule"] = extra["schedule"][:options.p1_pairs]
                 if options.p1_seconds < P1_SECONDS or options.p1_warmup < P1_WARMUP:  # rehearsal
                     extra.update(duration_seconds=options.p1_seconds, warmup_seconds=options.p1_warmup)
                 try:

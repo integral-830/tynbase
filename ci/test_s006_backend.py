@@ -86,19 +86,19 @@ class MeasuredBackend(unittest.TestCase):
                 self.assertEqual("--rate=700.0" in command, paced)
 
     def test_a_timed_p1_leg_is_not_sealed_and_a_losing_case_seal_ends_as_lost(self):
-        def trial(stage, mode, command=None, stamped=None):
+        def trial(stage, mode, command=None, stamped=None,
+                  diagnostics=b"tynbase: evidence read incomplete: over the reader's limit\n"):
             def answer(name, _expected, timeout=None):
                 if name == "seal":
                     self.assertIsNotNone(command, f"{stage} {mode} was sealed")
                     raise command
                 return {"cpu_ns": 2000}
 
-            process = SimpleNamespace(communicate=lambda timeout: (b"", b"tynbase: evidence read incomplete: "
-                                                                         b"over the reader's limit\n"))
+            process = SimpleNamespace(communicate=lambda timeout: (b"", diagnostics))
             cell = SimpleNamespace(identity="a" * 32, clock="boot", port=50123, command_response=answer,
                                    process=process, clean=lambda: None)
             context = {"run_id": "b" * 32, "attempt": "a" * 32, "mode": mode, "trials": 1, "stage": stage,
-                       "touched_keys": 2, "offered_rate": 700}
+                       "touched_keys": 2, "offered_rate": 700, "build": {"seeds": {}}}
             with (tempfile.TemporaryDirectory() as tmp,
                   patch("s006_backend.remote", return_value=(object(), Path("/pg"))),
                   patch("s006_backend.start_cell", return_value=(cell, "tyn/workers/x")),
@@ -117,6 +117,21 @@ class MeasuredBackend(unittest.TestCase):
             seal = trial(stage, mode, command, stamped)["seal"]
             self.assertEqual(seal["outcome"], "lost")
             self.assertIn(reason, seal["reason"])
+        slow = b"tynbase: evidence read incomplete\n"
+        with patch("s006_backend.PRODUCT_SEAL_SECONDS", 0):
+            seal = trial("wide_rows", "log", RuntimeError("exited"), diagnostics=slow)["seal"]
+        self.assertIn("own 0 s limit", seal["reason"])
+        with self.assertRaisesRegex(RuntimeError, "exited"):  # the same words before the limit are a fault
+            trial("wide_rows", "log", RuntimeError("exited"), diagnostics=slow)
+        for stage, outcome in (("wide_rows", "unchecked"), ("P1D-1", None)):
+            no_answer = patch("s006_backend.verify_report_on_host", side_effect=s006_backend.NoAnswer("no answer"))
+            sealed = {"clock": "boot", "seal_ns": 100, "fsynced_ns": 200, "helper_cpu_ns": 1}
+            with no_answer, patch("s006_backend.read_report", return_value={}):
+                if outcome is None:
+                    with self.assertRaises(s006_backend.NoAnswer):
+                        trial(stage, "key", stamped=sealed)
+                else:
+                    self.assertEqual(trial(stage, "key", stamped=sealed)["seal"]["outcome"], outcome)
         with self.assertRaisesRegex(RuntimeError, "exited early"):  # outside a losing case it is a fault
             trial("P1D-1", "log", RuntimeError("measurement cell exited early"))
 

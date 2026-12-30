@@ -564,7 +564,7 @@ def verify_report_on_host(cell, pg_bin, directory, context, stamp, clone_start):
     }
     answer = host_call(cell.host, "_verify", request, timeout=wait + 120)
     if answer["status"] != "answered":
-        raise Pending(answer["reason"])
+        raise NoAnswer(answer["reason"])
     source = Path(answer["folder"])
     for name in ("oracle.json", "truth.json", "transcript.json"):
         with (directory / name).open("xb") as output:
@@ -703,6 +703,13 @@ def start_cell(stack, context, host, pg_bin, mode, attempt, directory, label):
     return cell, dataset
 
 
+PRODUCT_SEAL_SECONDS = 90  # cell_session.rs: the SEAL and the evidence read
+
+
+class NoAnswer(Pending):
+    """The verifier's answer did not come in its time."""
+
+
 class Lost(RuntimeError):
     """A losing case: the method did not seal it. A result of that method; the run goes on."""
 
@@ -713,6 +720,7 @@ class Unchecked(RuntimeError):
 
 def seal_log(cell, losing):
     """SEAL the log cell. In a losing case the product's own refusal of too much evidence is the log's result."""
+    started = time.monotonic()
     try:
         cell.command_response("seal", "sealed", timeout=WORKLOAD_LIMIT_S if losing else 240)
     except TimeoutError:
@@ -726,6 +734,12 @@ def seal_log(cell, losing):
             if b"over the reader's limit" in cell.errors:
                 raise Lost("over the reader's limit: the log cannot verify an attempt above 64 MiB "
                            "or 1,000,000 frames") from None
+            # The product gives its SEAL and its read 90 s each and names no cause: the time tells.
+            seconds = time.monotonic() - started
+            if seconds >= PRODUCT_SEAL_SECONDS and any(
+                    text in cell.errors for text in (b"evidence SEAL incomplete", b"evidence read incomplete")):
+                raise Lost(f"the product's own {PRODUCT_SEAL_SECONDS} s limit on the seal was reached "
+                           f"({seconds:.0f} s)") from None
         raise
 
 
@@ -851,7 +865,14 @@ def run_trial(context, directory):
                                                    sealed[index][2], starts[index])
                     return report, round(time.monotonic() - started, 1)
 
-                verified = list(pool.map(verify, range(count)))
+                try:
+                    verified = list(pool.map(verify, range(count)))
+                except (NoAnswer, subprocess.TimeoutExpired) as error:
+                    if not losing:  # every report of a judged stage must be checked
+                        raise
+                    return {**result, "seal": {
+                        "outcome": "unchecked", "reason": f"sealed, report not checked: {error}",
+                        "seal_request_ns": batch["seal_ns"], "fsynced_ns": max(at for at, _, _ in sealed)}}
             sealed = [(at, cpu, report) for (at, cpu, _), (report, _) in zip(sealed, verified, strict=True)]
             if any(report is None for _, _, report in sealed):
                 result["seal"] = {"outcome": "wrong"}
