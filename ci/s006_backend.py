@@ -915,8 +915,7 @@ def calibration(request, directory):
     for clients in (8, 1):  # the client counts the rates are measured with
         output = directory / str(clients)
         output.mkdir(mode=0o700)
-        # "pair" in the request names a host pair; for a trial it is the number of the leg pair, which seeds the load.
-        context = {**request, "pair": 0, "attempt": attempt_after(request["run_id"], clients),
+        context = {**request, "attempt": attempt_after(request["run_id"], clients),
                    "trials": 1, "mode": "off", "clients_per_trial": clients,
                    "artifact_dir": str(output)}
         result = run_trial(context, output)["load"]

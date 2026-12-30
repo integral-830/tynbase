@@ -137,7 +137,7 @@ class Runner(unittest.TestCase):
             folder = root / pair
             folder.mkdir()
             common = {"step": "S006", "run_id": str(number_) * 32, "sha": "a" * 40, "host": "H1-8",
-                      "fixture_seed": 1, "measured_versions": {}, "driver_sha256": "d", "pair": pair,
+                      "fixture_seed": 1, "measured_versions": {}, "driver_sha256": "d", "host_pair": pair,
                       "host_facts_sha256": pair * 64, **changes.get(pair, {})}
             (folder / "common.json").write_text(json.dumps(common))
             (folder / "host-facts.txt").write_text("tyn-reduced\n")
@@ -166,9 +166,9 @@ class Runner(unittest.TestCase):
     def test_join_refuses_a_difference_or_a_missing_pair(self):
         for changes, message in (({"c": {"sha": "b" * 40}}, "differ in sha"),
                                  ({"b": {"rehearsal": True}}, "differ in rehearsal"),
-                                 ({"c": {"pair": "a"}}, "pair a, pair b and pair c")):
+                                 ({"c": {"host_pair": "a"}}, "pair a, pair b and pair c")):
             with tempfile.TemporaryDirectory() as tmp:
-                folders = self.three_pairs(Path(tmp), **changes) if "pair" not in changes.get("c", {}) else None
+                folders = self.three_pairs(Path(tmp), **changes) if "host_pair" not in changes.get("c", {}) else None
                 if folders is None:
                     folders = self.three_pairs(Path(tmp))
                     (folders[2] / "common.json").write_text((folders[0] / "common.json").read_text())
@@ -245,7 +245,7 @@ class Runner(unittest.TestCase):
                 self.assertEqual([sent["stage"] for sent in fake.requests[ran:]], ["cleanup", "cleanup"],
                                  "recorded stages are not run again")
                 summary = json.loads((folder / "run.json").read_text())
-                self.assertEqual((summary["pair"], summary["provisional_decision"]), ("a", None))
+                self.assertEqual((summary["host_pair"], summary["provisional_decision"]), ("a", None))
                 self.assertNotIn("rehearsal", summary)
                 printed.seek(0)
                 printed.truncate()

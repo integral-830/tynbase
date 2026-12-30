@@ -182,7 +182,7 @@ PG_VERSION_COMMAND = "/usr/lib/postgresql/18/bin/postgres --version"
 # The founder's host pairs for the first S006. Each runs its own calibration.
 PAIRS = {"a": ("P1",), "b": ("P1D-1",), "c": (*LOSERS, "P1D-8")}
 # What two pairs' requests may differ in. The offered rate is checked against that pair's own calibration.
-PAIR_OWN = {"run_id", "host_facts_sha256", "target", "pair", "offered_rate"}
+PAIR_OWN = {"run_id", "host_facts_sha256", "target", "host_pair", "offered_rate"}
 SAME_FOR_ALL = ("step", "sha", "host", "fixture_seed", "measured_versions", "driver_sha256", "rehearsal")
 
 # The exit status of a run that stopped because the first pair of a stage was broken.
@@ -655,7 +655,7 @@ def pair_run(driver, directory, common, options, timeout, report, run=run_driver
 def gather(folders, directory):
     """Copy the stages of the three pair folders into one. Anything that differs between them is refused."""
     commons = [json.loads((folder / "common.json").read_text()) for folder in folders]
-    by_pair = {common.get("pair"): (folder, common) for folder, common in zip(folders, commons)}
+    by_pair = {common.get("host_pair"): (folder, common) for folder, common in zip(folders, commons)}
     if set(by_pair) != set(PAIRS):
         raise Stop("usage", "--join takes the folders of pair a, pair b and pair c")
     differ = [key for key in SAME_FOR_ALL if len({json.dumps(common.get(key), sort_keys=True) for common in commons}) > 1]
@@ -836,7 +836,7 @@ def main(args):
     common = {"step": "S006", "run_id": run_id, "sha": head, "host": options.host,
               "host_facts_sha256": sha(facts_file), "fixture_seed": PROFILE_SEED}
     if options.pair:
-        common["pair"] = options.pair
+        common["host_pair"] = options.pair  # not "pair": in a trial that is the number of the leg pair
         if (options.sample_pairs or options.p1_pairs < LOAD_PAIRS or options.p1_seconds < P1_SECONDS
                 or options.p1_warmup < P1_WARMUP):
             common["rehearsal"] = True

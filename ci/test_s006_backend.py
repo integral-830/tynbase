@@ -100,7 +100,7 @@ class MeasuredBackend(unittest.TestCase):
               patch("s006_backend.prepare_build", return_value={}),
               patch("s006_backend.run_trial", side_effect=trial),
               patch("s006_backend.cleanup", return_value={"absence_confirmed": True})):
-            result = s006_backend.calibration({"run_id": "b" * 32, "stage": "calibration", "pair": "a"}, Path(tmp))
+            result = s006_backend.calibration({"run_id": "b" * 32, "stage": "calibration", "host_pair": "a"}, Path(tmp))
         self.assertEqual(counts, [8, 1])
         self.assertEqual([row["clients"] for row in result["samples"]], [8, 1])
 

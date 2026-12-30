@@ -2,7 +2,7 @@
 
 import io
 from types import SimpleNamespace
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import json
 import os
 import shutil
@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import accept_s006
+import s006_backend
 from accept import ROOT as REPO, Stop
 from test_accept_s006 import facts_text
 from accept_s006 import CHECKS, PAIRS, pair_run, main as accept_main, RIVALS, MODES, long_spec, schedule, sha, stage, workload_stages
@@ -136,7 +137,7 @@ def made_up_pairs(root, facts=None, choice="log", head="a" * 40):
             (folder / "host-facts.txt").write_text(facts_text(mark=f"tyn-reduced {pair}"))
             common = {"step": "S006", "run_id": str(number_) * 32, "sha": head, "host": "H1-8",
                       "host_facts_sha256": sha(folder / "host-facts.txt"), "fixture_seed": 20260926,
-                      "measured_versions": {}, "driver_sha256": sha(driver), "pair": pair}
+                      "measured_versions": {}, "driver_sha256": sha(driver), "host_pair": pair}
             (folder / "common.json").write_text(json.dumps(common))
             options = SimpleNamespace(pair=pair, resume=None, p1_pairs=30, sample_pairs=None, p1_seconds=120,
                                       p1_warmup=30, seal_pairs=100, measured="m", remote_root="/r",
@@ -617,6 +618,51 @@ class Driver(unittest.TestCase):
                 path.unlink()
                 self.assertNotEqual(made.join()["status"], "match", path)
                 path.write_bytes(held)
+
+    def test_every_stage_reaches_its_pgbench_command_through_the_real_trial_and_load(self):
+        """The requests are the ones the real runner and driver make; only the hosts and process starts are fake."""
+        seen = {}
+        answer = Backend.__call__
+
+        def record(backend, executable, operation, context):
+            if operation in ("trial", "calibration"):
+                stage = context["stage"]
+                seen.setdefault((stage, context.get("mode")), (operation, context))
+            return answer(backend, executable, operation, context)
+
+        class Reached(Exception):
+            pass
+
+        def started(command, *_):
+            raise Reached(command)
+
+        cell = SimpleNamespace(port=50000, identity="a" * 32, clock="boot-1",
+                               command_response=lambda *_: {"cpu_ns": 0})
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(Backend, "__call__", record):
+                made_up_pairs(root)
+            operation, context = seen[("P1", "log")]
+            seen[("P1-long", "log")] = (operation, {**context, "stage": "P1-long"})  # same request, longer schedule
+            self.assertEqual({stage for stage, _ in seen},
+                             {"calibration", "P1", "P1-long", "P1D-1", "P1D-8", "wide_rows", "hot_key",
+                              "unrelated_writes"})
+            alive = SimpleNamespace(poll=lambda: None, terminate=lambda: None, wait=lambda timeout=None: 0)
+            fakes = {"remote": lambda _: (None, Path("/pg")), "start_cell": lambda *_: (cell, "dataset"),
+                     "ledger": lambda *_, **__: {}, "host_call": lambda *_, **__: {},
+                     "tunnel": lambda *_: nullcontext(), "prepare_build": lambda *_: {},
+                     "load_bin": lambda _: Path("/pg"), "run_pgbench": started}
+            with patch.multiple("s006_backend", **fakes), patch("subprocess.Popen", return_value=alive), \
+                    patch.dict(os.environ, {"TYN_S006_UNRELATED_RATE": "1"}):
+                for number_, ((stage, mode), (operation, context)) in enumerate(sorted(seen.items(), key=str)):
+                    output = root / f"real-{number_}"
+                    output.mkdir()
+                    with self.assertRaises(Reached, msg=(stage, mode)) as reached:
+                        if operation == "calibration":
+                            s006_backend.calibration(context, output)
+                        else:
+                            s006_backend.run_trial(context, output)
+                    self.assertEqual(reached.exception.args[0][0], Path("/pg/pgbench"), (stage, mode))
 
     def test_complete_pair_folders_can_name_the_key_ledger(self):
         with tempfile.TemporaryDirectory() as tmp:
