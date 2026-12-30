@@ -44,10 +44,10 @@ gates (candidate) or undo (previous build), so "gates/BM-01.c" and "undo/BM-01.c
 receipts. A bare NAME does not count. The receipt is DIR/FOLDER/NAME/receipt.json,
 its sha256 is the designated one, and it says itself {"gate": NAME, "sha",
 "host_facts_sha256", "attempt", "status", "artifacts": {raw file: sha256}}. gates: G04,
-BM-01.c, BM-02.a, BM-04.a. gates/BM-04.a is judged on the absolute limit, from its artifact
+BM-01.c, BM-04.a (BM-02.a is judged in the join, not here). gates/BM-04.a is judged on the absolute limit, from its artifact
 samples.json {"client_ready_ns": [200 starts]}, and says "absolute_limit_ms": 1500 and
 "relative": "not applicable". undo: rollback (also "remaining": [] for what the rollback left
-behind), fixture, C0, BM-01.c, BM-02.a, BM-04.a, and for choice key also key-seed
+behind), fixture, C0, BM-01.c (no timing gate: not applicable at the first S006), and for choice key also key-seed
 (candidate sha). Previous-build K01 and K02 are `drive undo K01 --build PREVIOUS_SHA`.
 The K verdicts of the chosen method are judged; accept_s006 ignores both checks when the
 measured decision is another choice.
@@ -100,8 +100,10 @@ SCRIPT_WRITES = [check.load(case.lower())["runs"][0]["script_writes"] for case i
 # The declared checks that no step runs. Only these two may be declared, each with its evidence folder.
 NOT_RUN = json.loads((ROOT / "tests/cases/S006/expected.json").read_text())["not_run"]
 NOT_RUN_FOLDERS = {"G09": "rowbranch", "R6": "r6"}
-PRIOR = ("G04", "BM-01.c", "BM-02.a", "BM-04.a")
-UNDO = ("rollback", "fixture", "C0", "BM-01.c", "BM-02.a", "BM-04.a")
+# Founder, 30 December 2026, first S006 only: no earlier build was accepted with these timings, so their undo is not
+# applicable, and BM-02.a of this build is judged in the join from pair a's P1, against the same limit.
+PRIOR = ("G04", "BM-01.c", "BM-04.a")
+UNDO = ("rollback", "fixture", "C0", "BM-01.c")
 STARTS, START_LIMIT_NS = 200, 1_500_000_000  # BM-04.a, the absolute limit
 NCASES, GCASES = ROOT / "fixtures/ncases", ROOT / "fixtures/gcases"
 # scenario: (script, tables whose rows are saved)
