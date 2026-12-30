@@ -42,6 +42,7 @@ end_ns and state=committed.
 """
 
 import argparse
+import contextlib
 import json
 import os
 import random
@@ -50,6 +51,7 @@ import re
 import statistics
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -192,6 +194,36 @@ def verify_report(result, directory, request):
     return transcript["status"]
 
 
+@contextlib.contextmanager
+def marks():
+    """For the script that copies results: `timed` exists during a leg, and no leg starts while `copying` exists.
+
+    TYN_S006_MARK_DIR names the folder. A copy mark older than the wait is taken as a silent copier.
+    """
+    name = os.environ.get("TYN_S006_MARK_DIR")
+    if not name:
+        yield
+        return
+    folder = Path(name)
+    until = time.monotonic() + float(os.environ.get("TYN_S006_COPY_WAIT_S", "600"))
+    while (folder / "copying").exists() and time.monotonic() < until:
+        time.sleep(1)
+    (folder / "timed").touch()
+    try:
+        yield
+    finally:
+        (folder / "timed").unlink(missing_ok=True)
+
+
+def finished_pairs(directory):
+    """Pairs that one earlier session finished in every mode. A part of a pair is never carried over."""
+    sessions = {}
+    for path in sorted(directory.glob("*/leg.json")):
+        saved = json.loads(path.read_text())
+        sessions.setdefault((saved["leg"]["pair"], saved["session"]), {})[saved["leg"]["mode"]] = saved["leg"]
+    return {pair: legs for (pair, _), legs in sessions.items() if set(legs) == set(MODES)}
+
+
 def run_leg(backend, request, pair, mode, directory, seen):
     attempt = uuid.uuid4().hex
     output = directory / attempt
@@ -283,8 +315,26 @@ def workload(backend, request, directory):
                 "seal_request", "durable_report_fsynced", "outside_timer"):
         raise ValueError("the seal clock does not match the BM-03 contract")
     seen = set()
-    return {"legs": [run_leg(backend, request, pair, mode, directory, seen)
-                     for pair, order in enumerate(plan, 1) for mode in order]}
+    done, session, legs = finished_pairs(directory), uuid.uuid4().hex, []
+    for pair, order in enumerate(plan, 1):
+        if pair in done:
+            legs.extend(done[pair][mode] for mode in order)
+            continue
+        for mode in order:
+            with marks():
+                started = time.monotonic()
+                leg = run_leg(backend, request, pair, mode, directory, seen)
+                leg["leg_seconds"] = round(time.monotonic() - started, 1)
+            # Written last: a folder with leg.json is a finished leg and is not changed again.
+            with (directory / leg["attempt"] / "leg.json").open("x") as stream:
+                json.dump({"session": session, "leg": leg}, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            legs.append(leg)
+    used = {leg["attempt"] for leg in legs}
+    # An interrupted leg, or one of a part pair that was run again, stays on disk and is named here.
+    discarded = sorted(path.name for path in directory.iterdir() if path.is_dir() and path.name not in used)
+    return {"legs": legs, "discarded": discarded}
 
 
 def run_backend(executable, operation, request):

@@ -10,6 +10,12 @@ committed counts and censored legs include their deadlines. A verified P1D
 capture leg reports seal_ns from seal request to report fsync on the same
 monotonic clock. Oracle verification determines the outcome after the timer
 ends. The analysis request binds its confidence bounds to the recorded receipts.
+
+--first-look runs calibration, the first pairs of the fixed P1 schedule and a short
+P1D sample. It needs no oracle evidence, runs no analysis and always ends
+inconclusive. --resume RUN_ID continues a stopped one: recorded stages and pairs
+that finished in every mode are kept, the rest is run again and listed as discarded.
+It is kept apart from a full run, which starts at pair 1.
 """
 
 import argparse
@@ -95,7 +101,7 @@ def workload_stages(rate, seal_pairs):
 
 
 def run_driver(driver, request, receipt, seconds, directory):
-    with (directory / "private.log").open("wb") as log:
+    with (directory / "private.log").open("ab") as log:
         process = subprocess.Popen([driver, "--request", request, "--receipt", receipt], cwd=ROOT,
                                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                    start_new_session=True)
@@ -133,16 +139,37 @@ def seal(directory):
     (directory / "SHA256SUMS").write_text("".join(files), encoding="utf-8")
 
 
-def stage(driver, root, common, name, spec, timeout, report, run=run_driver):
+def set_aside(path):
+    """Keep an earlier attempt's file under a new name. Nothing is overwritten."""
+    number_ = 1
+    while (kept := path.with_name(f"{path.stem}-{number_}{path.suffix}")).exists():
+        number_ += 1
+    path.rename(kept)
+
+
+def stage(driver, root, common, name, spec, timeout, report, run=run_driver, resume=False):
     directory = root / name
-    directory.mkdir(mode=0o700)
+    directory.mkdir(mode=0o700, exist_ok=resume)
     request = directory / "request.json"
     receipt = directory / "receipt.json"
-    write(request, {"format": FORMAT, **common, "stage": name, **spec})
+    wanted = {"format": FORMAT, **common, "stage": name, **spec}
+    if not request.exists():
+        write(request, wanted)
+    elif json.loads(request.read_text()) != json.loads(json.dumps(wanted)):
+        raise Stop("usage", f"{name} was started with other settings")
     request_sha = sha(request)
     summary = {"status": "unfinished", "request_sha256": request_sha}
     report[name] = summary
-    code = run(driver, request, receipt, timeout, directory)
+    done = False
+    if receipt.exists():
+        done = name != "cleanup" and json.loads(receipt.read_text())["status"] == "recorded"
+        if not done:
+            if name == "calibration":
+                raise Stop("usage", "calibration did not finish: start a new run")
+            set_aside(receipt)
+    elif resume and name == "calibration" and any(path != request for path in directory.iterdir()):
+        raise Stop("usage", "calibration did not finish: start a new run")
+    code = 0 if done else run(driver, request, receipt, timeout, directory)
     summary["exit_code"] = code
     if code != 0:
         raise Stop("unfinished", f"{name} driver failed")
@@ -171,7 +198,7 @@ def stage(driver, root, common, name, spec, timeout, report, run=run_driver):
         for leg in actual["legs"]:
             if leg["outcome"] == "censored":
                 number(leg["deadline_ns"], 1)
-            if name == "P1" and leg["outcome"] == "verified":
+            if name == "P1" and leg["outcome"] == "verified" and not spec.get("first_look"):
                 if type(leg["committed"]) is not int or leg["committed"] < 100_000:
                     raise Stop("inconclusive", "P1 p99 needs at least 100000 commits per leg")
     summary["status"] = "recorded"
@@ -354,6 +381,43 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
     return result
 
 
+FIRST_LOOK = "first look: not a gate, no verdict, no choice of method"
+
+
+def first_look(driver, directory, common, options, timeout, report, run=run_driver):
+    """The first pairs of the fixed P1 schedule and a short P1D sample. It never passes and never chooses."""
+    result = {"status": "unfinished", "provisional_decision": None}
+    resume = bool(options.resume)
+
+    def step(name, spec, limit=timeout):
+        return stage(driver, directory, common, name, spec, limit, report, run, resume)
+
+    try:
+        if resume:  # reclaim whatever a killed session left on the measured host
+            step("cleanup", {}, 120)
+        rate = number(step("calibration", {"mode": "off"})["maximum_commits_per_second"], 1) * 0.70
+        specs = dict(workload_stages(rate, 100))
+        specs["P1"].update(schedule=specs["P1"]["schedule"][:options.p1_pairs],
+                           duration_seconds=options.p1_seconds, warmup_seconds=options.p1_warmup)
+        for name in options.stage or ("P1", "P1D-1", "P1D-8"):
+            if name != "P1":
+                specs[name]["schedule"] = specs[name]["schedule"][:options.sample_pairs]
+            step(name, {"reuse_sessions": True, "fresh_clones": True, "first_look": True, **specs[name]})
+        result.update(status="inconclusive", reason=FIRST_LOOK)
+    except Stop as error:
+        result.update(status=error.status, reason=str(error))
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError,
+            SystemExit, KeyboardInterrupt) as error:
+        result.update(reason=f"measurement incomplete ({type(error).__name__})")
+    finally:
+        try:
+            step("cleanup", {}, 120)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, Stop,
+                subprocess.SubprocessError, SystemExit, KeyboardInterrupt):
+            result.update(status="unfinished", reason="measured-host cleanup not confirmed")
+    return result
+
+
 def latency_held():
     """True when this host holds the zero CPU wake-up latency request that timing runs need."""
     done = subprocess.run(CPU_LATENCY_CHECK, capture_output=True, text=True, timeout=10)
@@ -381,7 +445,23 @@ def main(args):
     parser.add_argument("--driver", type=Path, help="operator-supplied S006 workload and statistics executable")
     parser.add_argument("--oracle-evidence", type=Path, help="independent case receipts from this host and revision")
     parser.add_argument("--seal-pairs", type=int, choices=(100, 200, 400), default=100)
+    parser.add_argument("--first-look", action="store_true", help=FIRST_LOOK)
+    parser.add_argument("--stage", action="append", choices=["P1", "P1D-1", "P1D-8"], help="first look only")
+    parser.add_argument("--p1-pairs", type=int, default=10, help="first look only")
+    parser.add_argument("--sample-pairs", type=int, default=2, help="P1D pairs, first look only")
+    parser.add_argument("--p1-seconds", type=int, default=300, help="shorten for a rehearsal, first look only")
+    parser.add_argument("--p1-warmup", type=int, default=60, help="first look only")
+    parser.add_argument("--resume", help="run id of a stopped first look: its finished pairs are kept")
     options = parser.parse_args(args)
+    changed = [name for name in ("stage", "p1_pairs", "sample_pairs", "p1_seconds", "p1_warmup", "resume")
+               if getattr(options, name) != parser.get_default(name)]
+    if changed and not options.first_look:
+        parser.error("these options belong to --first-look: " + ", ".join(changed))
+    if not (1 <= options.p1_pairs <= LOAD_PAIRS and 1 <= options.sample_pairs <= 100
+            and options.p1_seconds > 0 and options.p1_warmup >= 0):
+        parser.error("a first look takes 1 to 30 P1 pairs, 1 to 100 sample pairs and positive durations")
+    if options.resume and not re.fullmatch(r"[0-9a-f]{32}", options.resume):
+        parser.error("--resume takes a run id")
     try:
         facts = options.host_facts.read_text()
         if not facts.strip() or REHEARSAL_MARK in facts or (REDUCED_MARK in facts) != (options.host in SMALL_HOSTS):
@@ -390,18 +470,27 @@ def main(args):
     except (OSError, ValueError, RuntimeError):
         print("S006: invalid host facts or checkout", file=sys.stderr)
         return EXIT["usage"]
-    run_id = uuid.uuid4().hex
+    run_id = options.resume or uuid.uuid4().hex
     folder = ROOT / "bench/results/S006" / run_id
-    folder.mkdir(parents=True, mode=0o700)
     facts_file = folder / "host-facts.txt"
-    facts_file.write_text(facts)
+    if options.resume:
+        if not (folder / "common.json").is_file() or facts_file.read_text() != facts:
+            print("S006: nothing to resume here with these host facts", file=sys.stderr)
+            return EXIT["usage"]
+        if (folder / "run.json").exists():
+            set_aside(folder / "run.json")
+    else:
+        folder.mkdir(parents=True, mode=0o700)
+        facts_file.write_text(facts)
     common = {"step": "S006", "run_id": run_id, "sha": head, "host": options.host,
               "host_facts_sha256": sha(facts_file), "fixture_seed": PROFILE_SEED}
+    if options.first_look:
+        common["first_look"] = True
     report = {}
     result = {"status": "unfinished", "provisional_decision": None}
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(EXIT["unfinished"]))
     try:
-        if options.driver is None or options.oracle_evidence is None:
+        if options.driver is None or (options.oracle_evidence is None and not options.first_look):
             raise Stop("inconclusive", "S006 needs the measured workload driver and independent oracle evidence")
         if not options.measured or not options.remote_root or not Path(options.remote_root).is_absolute():
             raise Stop("usage", "provide the separate measured host alias and its absolute checkout")
@@ -418,21 +507,30 @@ def main(args):
         driver = options.driver.resolve(strict=True)
         if not driver.is_file() or not os.access(driver, os.X_OK):
             raise Stop("usage", "the workload driver must be executable")
-        oracle = options.oracle_evidence.resolve(strict=True)
-        common.update(measured_versions=measured["versions"], driver_sha256=sha(driver),
-                      oracle_sha256=sha(oracle))
-        correct, pending, failed = verdicts(oracle, head, common["host_facts_sha256"])
+        common.update(measured_versions=measured["versions"], driver_sha256=sha(driver))
         target = {"measured_alias": options.measured, "remote_root": str(options.remote_root), "pg_bin": options.pg_bin}
-        result = measure(driver, folder, {**common, "target": target}, correct, options.seal_pairs, 18 * 3600, report)
-        pending, failed = bind_choice(result.get("provisional_decision"),
-                                      json.loads(oracle.read_text()).get("choice"), pending, failed)
-        result.update(pending_checks=pending, failed_checks=failed, not_run_checks=left_out(oracle))
-        if failed and result["status"] in ("match", "inconclusive"):
-            result.update(status="mismatch", reason="an independent S006 check failed")
-        if pending and result["status"] == "match":
-            result.update(status="inconclusive", reason="independent S006 checks remain pending")
+        oracle = None
+        if options.first_look:
+            saved = folder / "common.json"
+            if not options.resume:
+                write(saved, common)
+            elif json.loads(saved.read_text()) != common:
+                raise Stop("usage", "the revision, host, versions or driver differ from the stopped run")
+            result = first_look(driver, folder, {**common, "target": target}, options, 18 * 3600, report)
+        else:
+            oracle = options.oracle_evidence.resolve(strict=True)
+            common["oracle_sha256"] = sha(oracle)
+            correct, pending, failed = verdicts(oracle, head, common["host_facts_sha256"])
+            result = measure(driver, folder, {**common, "target": target}, correct, options.seal_pairs, 18 * 3600, report)
+            pending, failed = bind_choice(result.get("provisional_decision"),
+                                          json.loads(oracle.read_text()).get("choice"), pending, failed)
+            result.update(pending_checks=pending, failed_checks=failed, not_run_checks=left_out(oracle))
+            if failed and result["status"] in ("match", "inconclusive"):
+                result.update(status="mismatch", reason="an independent S006 check failed")
+            if pending and result["status"] == "match":
+                result.update(status="inconclusive", reason="independent S006 checks remain pending")
         if (clean_head() != head or sha(driver) != common["driver_sha256"]
-                or sha(oracle) != common["oracle_sha256"]
+                or (oracle and sha(oracle) != common["oracle_sha256"])
                 or measured_host(remote, options.pg_bin, options.host) != measured or not latency_held()):
             raise Stop("mismatch", "a host, the revision, driver or oracle evidence changed")
     except Stop as error:

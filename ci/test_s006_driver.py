@@ -95,6 +95,50 @@ class Driver(unittest.TestCase):
     def call(self, _driver, request, receipt, _timeout, _directory):
         return main(["--request", str(request), "--receipt", str(receipt)])
 
+    def test_a_stopped_stage_keeps_finished_pairs_and_redoes_the_part_pair(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            executable = root / "backend"
+            executable.touch(mode=0o700)
+            backend, trials = Backend(), []
+
+            def stops(executable_, operation, context):
+                if operation == "trial":
+                    trials.append(context)
+                    if len(trials) == len(MODES) + 3:  # in the second pair
+                        raise SystemExit("stopped")
+                return backend(executable_, operation, context)
+
+            def seen_marks(executable_, operation, context):
+                if operation == "trial":
+                    self.assertTrue((root / "timed").exists())
+                return backend(executable_, operation, context)
+
+            spec = {**self.seal_spec, "trials": 1, "schedule": schedule(3)}
+            environment = {"TYN_S006_BACKEND": str(executable), "TYN_S006_MARK_DIR": str(root),
+                           "TYN_S006_COPY_WAIT_S": "0"}
+            with patch.dict(os.environ, environment), patch("s006_driver.run_backend", side_effect=stops):
+                with self.assertRaises(SystemExit):
+                    stage("driver", root, self.common, "P1D-1", spec, 10, {}, self.call)
+            self.assertFalse((root / "timed").exists())
+            first = {path.parent.name: path.read_bytes() for path in root.glob("P1D-1/*/leg.json")}
+            self.assertEqual(len(first), len(MODES) + 2)
+            (root / "copying").touch()  # an old copy mark does not stop the run
+            with patch.dict(os.environ, environment), patch("s006_driver.run_backend", side_effect=seen_marks):
+                done = stage("driver", root, self.common, "P1D-1", spec, 10, {}, self.call, resume=True)
+                ran = len(backend.requests)
+                again = stage("driver", root, self.common, "P1D-1", spec, 10, {}, self.call, resume=True)
+            self.assertEqual((again, len(backend.requests)), (done, ran), "a recorded stage is not run again")
+            self.assertEqual([(leg["pair"], leg["mode"]) for leg in done["legs"]],
+                             [(pair, mode) for pair, order in enumerate(spec["schedule"], 1) for mode in order])
+            kept = [leg["attempt"] for leg in done["legs"]]
+            self.assertEqual(set(kept[:len(MODES)]) - set(first), set(), "the finished pair is not run again")
+            self.assertEqual(set(kept[len(MODES):]) & set(first), set(), "no leg of the part pair is carried over")
+            self.assertEqual(len(done["discarded"]), 3, "two legs of the part pair and the interrupted one")
+            self.assertEqual({name: (root / "P1D-1" / name / "leg.json").read_bytes() for name in first}, first)
+            with self.assertRaisesRegex(Stop, "other settings"):
+                stage("driver", root, self.common, "P1D-1", {**spec, "trials": 8}, 10, {}, self.call, resume=True)
+
     def test_coordinator_calls_calibration_paired_seal_and_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

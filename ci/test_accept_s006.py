@@ -2,6 +2,7 @@
 
 import json
 import io
+import platform
 import subprocess
 import tempfile
 from contextlib import redirect_stderr, redirect_stdout
@@ -13,7 +14,7 @@ from unittest.mock import patch
 from accept import EXIT
 from accept_s003 import Remote
 from accept_s006 import (latency_held, measured_host, CHECKS, FORMAT, MODES, RIVALS, ROOT, decide, effect, left_out, main,
-                         measure, schedule, selection, sha, verdicts, workload_stages)
+                         measure, first_look, schedule, selection, sha, verdicts, workload_stages)
 
 
 def analysis():
@@ -94,6 +95,64 @@ class Runner(unittest.TestCase):
         # The rate stays 70 % of the 8-client calibration (test_s006_driver), so the load does not change.
         p1 = dict(workload_stages(700.0, 100))["P1"]
         self.assertEqual((p1["clients_per_trial"], p1["offered_rate"]), (32, 700.0))
+
+    def test_a_first_look_runs_a_prefix_of_the_schedule_and_never_passes_or_chooses(self):
+        options = SimpleNamespace(resume=None, stage=None, p1_pairs=10, sample_pairs=2,
+                                  p1_seconds=300, p1_warmup=60)
+
+        def short(sent, result, _directory):
+            if sent["stage"] == "P1":
+                for leg in result["legs"]:
+                    leg["committed"] = 1  # a rehearsal is too short for a p99, and none is taken
+
+        driver = Driver(short)
+        with tempfile.TemporaryDirectory() as tmp:
+            result = first_look("test-only", Path(tmp), {"sha": "a" * 40, "first_look": True}, options, 3, {},
+                                run=driver)
+        self.assertEqual((result["status"], result["provisional_decision"]), ("inconclusive", None))
+        self.assertIn("not a gate", result["reason"])
+        sent = {request["stage"]: request for request in driver.requests}
+        self.assertEqual(list(sent), ["calibration", "P1", "P1D-1", "P1D-8", "cleanup"])
+        self.assertEqual(sent["P1"]["schedule"], schedule(30)[:10])
+        self.assertEqual((sent["P1"]["clients_per_trial"], sent["P1D-8"]["schedule"]), (32, schedule(100)[:2]))
+        self.assertTrue(all(request["first_look"] for request in driver.requests))
+
+    def test_a_first_look_resumes_its_own_run_from_the_command_line(self):
+        head, real, printed = "a" * 40, first_look, io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            facts, driver = root / "facts.txt", root / "driver"
+            facts.write_text("tyn-reduced\n")
+            driver.touch(mode=0o700)
+            arguments = ["--host", "H1-8", "--host-facts", str(facts), "--measured", "m", "--remote-root", "/repo",
+                         "--driver", str(driver), "--first-look"]
+            pins = {"python": {"version": platform.python_version()}}
+            fake = Driver()
+            with (patch("accept_s006.ROOT", root), patch("accept_s006.clean_head", return_value=head),
+                  patch("accept_s006.platform.system", return_value="Linux"),
+                  patch("accept_s006.tomllib.loads", return_value=pins),
+                  patch("accept_s006.Path.read_text", autospec=True, side_effect=lambda path, *a, **k:
+                        "" if path.name == "versions.toml" else
+                        "11111111-1111-1111-1111-111111111111" if path.name == "boot_id" else
+                        path.read_bytes().decode()),
+                  patch("accept_s006.latency_held", return_value=True),
+                  patch("accept_s006.measured_host", return_value={"boot": "2" * 32, "sha": head, "versions": {},
+                                                                  "latency_held": True}),
+                  patch("accept_s006.first_look", side_effect=lambda *a: real(*a, run=fake)),
+                  redirect_stdout(printed), redirect_stderr(io.StringIO())):
+                self.assertEqual(main(arguments), EXIT["inconclusive"])
+                folder = Path(json.loads(printed.getvalue())["results"])
+                ran = len(fake.requests)
+                self.assertEqual(main([*arguments, "--resume", folder.name]), EXIT["inconclusive"])
+                self.assertEqual([sent["stage"] for sent in fake.requests[ran:]], ["cleanup", "cleanup"],
+                                 "recorded stages are not run again")
+                summary = json.loads((folder / "run.json").read_text())
+                self.assertEqual((summary["first_look"], summary["provisional_decision"]), (True, None))
+                self.assertTrue((folder / "run-1.json").is_file())
+                facts.write_text("tyn-reduced\nanother host\n")
+                self.assertEqual(main([*arguments, "--resume", folder.name]), EXIT["usage"])
+                with self.assertRaises(SystemExit):
+                    main([*arguments[:-1], "--p1-pairs", "3"])
 
     def test_measurements_cover_all_modes_and_keep_the_attempt_identity(self):
         driver = Driver()
