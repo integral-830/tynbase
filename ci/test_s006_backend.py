@@ -99,6 +99,25 @@ class MeasuredBackend(unittest.TestCase):
         self.assertEqual(counts, [8, 1])
         self.assertEqual([row["clients"] for row in result["samples"]], [8, 1])
 
+    def test_the_load_tunnel_starts_a_session_so_the_server_does_not_hold_replies(self):
+        started = []
+
+        def popen(command, **options):
+            started.append((command, options))
+            return SimpleNamespace(stdin=SimpleNamespace(close=lambda: None), poll=lambda: 0)
+
+        cell = SimpleNamespace(port=1, socket=Path("/remote"),
+                               host=SimpleNamespace(settings=SimpleNamespace(measured="measured")))
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(Path, "is_socket", return_value=True),
+              patch("s006_backend.subprocess.Popen", side_effect=popen)):
+            with s006_backend.tunnel(cell, Path(tmp)):
+                pass
+        command, options = started[0]
+        self.assertNotIn("-N", command)
+        self.assertEqual(command[-3:], ["--", "measured", "cat"])
+        self.assertEqual(options["stdin"], s006_backend.subprocess.PIPE)
+
     def test_trial_uses_fresh_mode_specific_cells_and_seals_all_capture_trials(self):
         leg = "a" * 32
         for mode in ("off", "log", "key", "append", "summary"):

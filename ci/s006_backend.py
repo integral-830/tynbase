@@ -161,10 +161,13 @@ class Measurement(CellRun):
 def tunnel(cell, local):
     socket = local / f".s.PGSQL.{cell.port}"
     destination = cell.socket / socket.name
-    command = ["ssh", "-T", "-N", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+    # A remote command, not -N: OpenSSH's server turns Nagle off (TCP_NODELAY) only when a session starts one
+    # (session.c do_exec_no_pty). Without it, replies wait up to 40 ms for the client's delayed ACK. `cat` ends
+    # with the connection.
+    command = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
                "-o", "ExitOnForwardFailure=yes", "-o", "StreamLocalBindUnlink=no",
-               "-L", f"{socket}:{destination}", "--", cell.host.settings.measured]
-    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+               "-L", f"{socket}:{destination}", "--", cell.host.settings.measured, "cat"]
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL)
     try:
         until = time.monotonic() + 10
@@ -174,6 +177,7 @@ def tunnel(cell, local):
             time.sleep(0.02)
         yield
     finally:
+        process.stdin.close()
         if process.poll() is None:
             process.terminate()
             try:
