@@ -356,7 +356,7 @@ class Receipts(unittest.TestCase):
         self.assertEqual(checked(choice="key"), ["pending", "pending"])
         for slow_starts, status, wanted_result in (
                 (3, "match", "match"), (4, "match", "pending"), (17, "match", "pending"),
-                (18, "match", "mismatch"), (18, "inconclusive", "mismatch"), (0, "inconclusive", "pending")):
+                (18, "match", "mismatch"), (18, "inconclusive", "mismatch"), (0, "inconclusive", "pending"), (0, "mismatch", "mismatch")):
             start_gate(fast[slow_starts:] + [slow] * slow_starts, status)
             self.assertEqual(checked()[0], wanted_result, (slow_starts, status))
         for wrong in ({"relative": "match"}, {"absolute_limit_ms": 2000}):

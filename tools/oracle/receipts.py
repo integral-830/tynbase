@@ -427,7 +427,7 @@ def starts(folder, receipt):
     if not (isinstance(times, list) and len(times) == STARTS and all(type(t) is int and t > 0 for t in times)):
         return "pending"
     ordered = sorted(times, reverse=True)
-    if ordered[17] > START_LIMIT_NS:  # the 18th largest
+    if ordered[17] > START_LIMIT_NS or receipt.get("status") == "mismatch":  # the 18th largest, or a failed start check
         return "mismatch"
     return "match" if ordered[3] <= START_LIMIT_NS and receipt.get("status") == "match" else "pending"
 
