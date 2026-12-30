@@ -717,11 +717,19 @@ def run_trial(context, directory):
             clones.append(dataset)
             sessions.append((cell, scratch, output, local, scratch_start))
 
-        with ThreadPoolExecutor(max_workers=count) as pool:
-            loads = list(pool.map(
-                lambda index: load(sessions[index][0], context, index, sessions[index][2], sessions[index][3], count),
-                range(count),
-            ))
+        try:
+            with ThreadPoolExecutor(max_workers=count) as pool:
+                loads = list(pool.map(
+                    lambda index: load(sessions[index][0], context, index, sessions[index][2], sessions[index][3],
+                                       count),
+                    range(count),
+                ))
+        except subprocess.TimeoutExpired:
+            if context["stage"] not in ("wide_rows", "hot_key", "unrelated_writes"):
+                raise
+            # A losing case over its limit is a result of that method: the stage goes on.
+            return {"prepared": {"clock": sessions[0][0].clock, "clones": clones},
+                    "load": {"outcome": "censored", "deadline_ns": word_time(WORKLOAD_LIMIT_S)}}
         for (_, _, output, _, _), sample in zip(sessions, loads, strict=True):
             private_json(output / "load.json", {key: value for key, value in sample.items() if key != "latency_ns"})
 

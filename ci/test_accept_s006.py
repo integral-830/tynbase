@@ -178,7 +178,19 @@ class Runner(unittest.TestCase):
             if incomplete:
                 self.assertIn("losing-case evidence is incomplete", observed["reason"])
             else:
-                self.assertEqual(observed["censored_and_lost"], {"wide_rows": [mode]})
+                self.assertEqual(observed["censored_and_lost"], {"wide_rows": {
+                    mode: "lost, over 900 s" if deadline >= 900 * 10**9 else "lost, skipped requests"}})
+
+    def test_a_mode_that_could_not_hold_the_rate_is_never_chosen(self):
+        for ruled, decision in ((["log"], "switch_to_key_ledger"), (["log", "key"], "stop"), (["off"], None)):
+            def vary(sent, result, _directory):
+                if sent["stage"] == "P1":
+                    result["ruled_out"] = ruled
+
+            observed, _ = self.measure(Driver(vary))
+            self.assertEqual(observed["provisional_decision"], decision, observed)
+            if decision:
+                self.assertEqual(observed["reasons"]["log"], {"P1": "could not hold the offered rate"})
 
     def test_only_a_rehearsal_may_have_a_short_p1_leg(self):
         def short(sent, result, _directory):

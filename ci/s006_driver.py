@@ -337,7 +337,12 @@ def workload(backend, request, directory):
                     raise Pending("the time limit of this server pair is reached")
                 with marks():
                     started = time.monotonic()
-                    leg = run_leg(backend, request, pair, mode, directory, seen)
+                    try:
+                        leg = run_leg(backend, request, pair, mode, directory, seen)
+                    except (Pending, OSError, ValueError, KeyError, TypeError) as error:
+                        if pair == 1:  # a missing file or oracle answer, or a broken sample
+                            raise Broken(f"the first pair is broken in {mode}: {error}") from error
+                        raise
                     leg["leg_seconds"] = round(time.monotonic() - started, 1)
                 # Written last: a folder with leg.json is a finished leg and is not changed again.
                 keep(directory / leg["attempt"] / "leg.json", leg)
@@ -354,8 +359,10 @@ def workload(backend, request, directory):
             if not again:
                 done[pair] = measured
         if pair == 1:
+            # Never because a capture mode is slow: that is its own result, not a fault of the run.
             broken = sorted({leg["mode"] for leg in done[1] if leg["outcome"] == "wrong"
-                             or (leg["outcome"] != "verified" and request["stage"] in ("P1", "P1D-1", "P1D-8"))})
+                             or (leg["mode"] == "off" and leg["outcome"] != "verified"
+                                 and request["stage"] in ("P1", "P1D-1", "P1D-8"))})
             if broken:
                 raise Broken("the first pair is broken in " + ", ".join(broken))
         legs.extend(done[pair])
@@ -363,7 +370,8 @@ def workload(backend, request, directory):
     # An interrupted leg, or one of a pair that was not finished, stays on disk and is named here.
     discarded = sorted(path.name for path in directory.iterdir()
                        if path.is_dir() and path != pairs and path.name not in used)
-    return {"legs": legs, "rerun": [record for record in tries if not record["accepted"]], "discarded": discarded}
+    return {"legs": legs, "rerun": [record for record in tries if not record["accepted"]], "discarded": discarded,
+            "ruled_out": [mode for mode in MODES if skipped[mode] >= 2]}
 
 
 def skips(legs, mode):
@@ -470,7 +478,7 @@ def measured_bounds(rows):
     p1 = rows["P1"]
     p1d = [rows[name] for name in ("P1D-1", "P1D-8")]
     if (len(p1) != 30 or any(len(block) not in (100, 200, 400) for block in p1d)
-            or any(row[mode]["outcome"] != "verified" for row in p1 for mode in ("off", "log"))
+            or any(row[mode]["outcome"] != "verified" for row in p1 for mode in ("off",))
             or any(row["off"]["outcome"] != "verified" for block in p1d for row in block)):
         raise Pending("complete verified P1 and P1D pairs are required for analysis")
     unavailable = {mode for block in (p1, *p1d) for row in block for mode in MODES

@@ -329,11 +329,14 @@ NOT_JUDGED = {**_not_judged("not applicable: no previous build", "mean_previous"
 WHY = {"mismatch": "over the limit", "inconclusive": "not shown to be within the limit"}
 
 
-def decide(analysis, correct, unusable, ineligible, seal_pairs, host="H1"):
+def decide(analysis, correct, unusable, ineligible, seal_pairs, host="H1", ruled_out=()):
     metrics = analysis["methods"]
     eligible, reasons = {}, {}
     for method in ("log", "key"):
         m = metrics[method]
+        if method in ruled_out:
+            eligible[method], reasons[method] = False, {"P1": "could not hold the offered rate"}
+            continue
         if not m:
             eligible[method], reasons[method] = False, {"P1": "a leg of it was not verified"}
             continue
@@ -375,7 +378,7 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
         attempted = not joined
         pilot = stage(driver, directory, common, "calibration", {"mode": "off"}, timeout, report, run, recorded=joined)
         rate = number(pilot["maximum_commits_per_second"], 1) * 0.70
-        unusable, ineligible, losing_incomplete, lost = set(), set(), set(), {}
+        unusable, ineligible, losing_incomplete, lost, ruled_out = set(), set(), set(), {}, set()
         seen = set()
         for name, spec in workload_stages(rate, seal_pairs):
             if joined and name.startswith("P1D-"):  # each may have stopped at its own look
@@ -384,6 +387,7 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
             phase = stage(driver, directory, common, name,
                           {"reuse_sessions": True, "fresh_clones": True, **spec}, timeout, report, run,
                           recorded=joined)
+            ruled_out.update(phase.get("ruled_out", []))
             for leg in phase["legs"]:
                 if leg["attempt"] in seen:
                     raise ValueError("trial reused across phases")
@@ -391,9 +395,9 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
                 if name in LOSERS:
                     # Founder's decision: a method over the time limit, or one that skips on its own account,
                     # has lost that case. It is reported, and the run goes on.
-                    if leg["outcome"] == "censored" and (leg["deadline_ns"] >= LOSER_LIMIT_NS
-                                                         or leg["mode"] not in ("off", "log")):
-                        lost.setdefault(name, []).append(leg["mode"])
+                    over = leg["outcome"] == "censored" and leg["deadline_ns"] >= LOSER_LIMIT_NS
+                    if over or (leg["outcome"] == "censored" and leg["mode"] not in ("off", "log")):
+                        lost.setdefault(name, {})[leg["mode"]] = "lost, over 900 s" if over else "lost, skipped requests"
                     elif leg["outcome"] != "verified":
                         losing_incomplete.add(name)
                     continue
@@ -407,7 +411,7 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
                         unusable.add(mode)
                     else:
                         number(seal_ns, 0)
-        if "off" in unusable:
+        if "off" in unusable | ruled_out:
             raise Stop("inconclusive", "the matched capture-off comparison is incomplete")
         if losing_incomplete:
             raise Stop("inconclusive", "losing-case evidence is incomplete: " + ", ".join(sorted(losing_incomplete)))
@@ -418,8 +422,9 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
                           "effect_units": "paired original units", "separate_concurrency_bounds": True,
                           "no_speed_evidence": sorted(unusable), **({"sources": sources} if joined else {})},
                          timeout, report, run)
-        result = decide(analysis["bounds"], correct, unusable, ineligible, seal_pairs, common.get("host", "H1"))
-        result["censored_and_lost"] = {name: sorted(set(modes)) for name, modes in lost.items()}
+        result = decide(analysis["bounds"], correct, unusable, ineligible, seal_pairs, common.get("host", "H1"),
+                        ruled_out)
+        result["censored_and_lost"] = lost
     except Stop as error:
         result.update(status=error.status, reason=str(error))
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError,

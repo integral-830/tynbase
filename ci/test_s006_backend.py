@@ -1,6 +1,7 @@
 """Pure tests for the production S006 adapter. No SSH or database is started."""
 
 import json
+import subprocess
 import tempfile
 import unittest
 from contextlib import nullcontext
@@ -173,6 +174,24 @@ class MeasuredBackend(unittest.TestCase):
                     self.assertEqual(kinds, sorted(kinds, key=("seal", "verify", "clean").index))
                     self.assertEqual(kinds.count("verify"), 8)
                     self.assertEqual(len(result["seal"]["verify_seconds"]), 8)
+
+    def test_a_losing_case_past_its_limit_is_censored_and_any_other_stage_fails(self):
+        cell = SimpleNamespace(identity="a" * 32, clock="boot", port=50123, clean=lambda: None,
+                               command_response=lambda *_: {"cpu_ns": 1})
+        for stage, raises in (("wide_rows", False), ("P1", True)):
+            with tempfile.TemporaryDirectory() as tmp:
+                context = {"attempt": "a" * 32, "mode": "off", "trials": 1, "stage": stage, "run_id": "b" * 32}
+                with (patch("s006_backend.remote", return_value=(object(), Path("/pg"))),
+                      patch("s006_backend.start_cell", return_value=(cell, "tyn/workers/x")),
+                      patch("s006_backend.tunnel", side_effect=lambda *_: nullcontext()),
+                      patch("s006_backend.host_call", return_value={}),
+                      patch("s006_backend.load", side_effect=subprocess.TimeoutExpired("pgbench", 900))):
+                    if raises:
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            run_trial(context, Path(tmp))
+                    else:
+                        self.assertEqual(run_trial(context, Path(tmp))["load"],
+                                         {"outcome": "censored", "deadline_ns": 900 * 10**9})
 
     def test_ledger_seal_fences_writers_before_committing_marker(self):
         with tempfile.TemporaryDirectory() as tmp:

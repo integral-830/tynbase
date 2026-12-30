@@ -189,6 +189,17 @@ class Driver(unittest.TestCase):
         self.assertEqual([leg["outcome"] for leg in done["legs"] if leg["mode"] == "key"],
                          ["verified", "censored", "censored"])
 
+    def test_a_slow_capture_mode_never_makes_the_first_pair_broken(self):
+        for slow in ("summary", "log"):
+            done, _ = self.p1(lambda pair, mode, attempt: mode == slow)
+            self.assertEqual(done["ruled_out"], [slow])
+
+    def test_two_skipped_attempts_rule_a_mode_out_even_when_its_kept_legs_are_good(self):
+        done, _ = self.p1(lambda pair, mode, attempt: (pair, mode, attempt) in
+                          ((2, "log", 1), (3, "log", 1), (3, "key", 1)))
+        self.assertEqual(done["ruled_out"], ["log"])
+        self.assertEqual({leg["outcome"] for leg in done["legs"]}, {"verified"})
+
     def test_no_more_than_two_reruns_in_a_stage(self):
         done, _ = self.p1(lambda pair, mode, attempt: attempt == 1 and (pair, mode) in
                           ((2, "log"), (3, "key"), (4, "append")), pairs=4)
@@ -196,8 +207,8 @@ class Driver(unittest.TestCase):
         self.assertEqual([leg["mode"] for leg in done["legs"] if leg["outcome"] == "censored"], ["append"])
 
     def test_a_broken_first_pair_stops_the_stage_with_its_own_message(self):
-        with self.assertRaisesRegex(Stop, "broken first pair: P1, the first pair is broken in log"):
-            self.p1(lambda pair, mode, attempt: (pair, mode) == (1, "log"))
+        with self.assertRaisesRegex(Stop, "broken first pair: P1, the first pair is broken in off"):
+            self.p1(lambda pair, mode, attempt: (pair, mode) == (1, "off"))
 
     def test_no_leg_starts_after_the_time_limit(self):
         with self.assertRaisesRegex(Stop, "evidence is pending"):
@@ -226,7 +237,7 @@ class Driver(unittest.TestCase):
                 stage("driver", root, self.common, "calibration", {"mode": "off"}, 10, {}, self.call)
                 marked = {**self.common, "rehearsal": True}
                 done = stage("driver", root, marked, "P1", spec, 10, {}, self.call)
-                with self.assertRaisesRegex(Stop, "pending|inconclusive"):
+                with self.assertRaisesRegex(Stop, "pending|inconclusive|broken first pair"):
                     (root / "judged").mkdir()
                     shutil.copytree(root / "calibration", root / "judged" / "calibration")
                     stage("driver", root / "judged", self.common, "P1", spec, 10, {}, self.call)
@@ -293,7 +304,7 @@ class Driver(unittest.TestCase):
             backend = Backend(bad_clock=True)
             with (patch.dict(os.environ, {"TYN_S006_BACKEND": str(executable)}),
                   patch("s006_driver.run_backend", side_effect=backend)):
-                with self.assertRaisesRegex(Stop, "evidence is unfinished"):
+                with self.assertRaisesRegex(Stop, "broken first pair"):
                     stage("driver", root, self.common, "P1D-8", {**self.seal_spec, "offered_rate": 770}, 10, {}, self.call)
                 op, context = backend.requests[-1]
                 self.assertEqual(op, "cleanup")
