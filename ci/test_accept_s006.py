@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from accept import EXIT, Stop
 from accept_s003 import Remote
-from accept_s006 import (branch_starts, judged_checks, apply_checks, latency_held, measured_host, CHECKS, FORMAT, MODES, RIVALS, ROOT, decide, effect, left_out, main,
+from accept_s006 import (artifacts, branch_starts, judged_checks, apply_checks, latency_held, measured_host, CHECKS, FORMAT, MODES, RIVALS, ROOT, decide, effect, left_out, main,
                          measure, pair_run, gather, PAIRS, schedule, selection, sha, verdicts, workload_stages)
 
 
@@ -66,11 +66,6 @@ class Driver:
 
 
 class Runner(unittest.TestCase):
-    def setUp(self):
-        starts = patch("accept_s006.branch_starts")
-        self.starts = starts.start()
-        self.addCleanup(starts.stop)
-
     def measure(self, driver):
         with tempfile.TemporaryDirectory() as tmp, patch("accept_s006.LOAD_PAIRS", 2):
             report = {}
@@ -381,26 +376,49 @@ class Runner(unittest.TestCase):
         observed, _ = self.measure(Driver(vary))
         self.assertFalse(observed["eligible"]["log"], observed)
 
-    def test_branch_starts_are_judged_on_the_absolute_limit_alone(self):
-        options = SimpleNamespace(measured="m", remote_root="/r", pg_bin="/pg", host="H1-8", seed="s003")
-        common = {"run_id": "f" * 32, "sha": "a" * 40, "host": "H1-8", "host_facts_sha256": "b" * 64}
+    def test_branch_starts_write_the_gate_receipt_on_the_absolute_limit_alone(self):
+        options = SimpleNamespace(measured="m", remote_root="/r", pg_bin="/pg", host="H1-8", seed="s006-log")
         for slow, status in ((0, "match"), (10, "inconclusive"), (200, "mismatch")):
             times = iter([2_000_000_000] * slow + [1_000_000_000] * (200 - slow))
             with tempfile.TemporaryDirectory() as tmp, patch("accept_s006.Remote.helper"), \
                     patch("accept_s006.run_once", side_effect=lambda *_: ({"client_ready_ns": next(times)}, [])):
-                branch_starts(options, Path(tmp), common)
-                result = json.loads((Path(tmp) / "BM-04.a/result.json").read_text())
-                samples = json.loads((Path(tmp) / "BM-04.a/samples.json").read_text())
-            self.assertEqual((result["status"], result["absolute_limit_ms"], len(samples["client_ready_ns"])),
-                             (status, 1500, 200))
-            self.assertIn("not applicable", result["relative"])
+                root = Path(tmp)
+                facts = root / "facts.txt"
+                facts.write_text("tyn-reduced\n")
+                branch_starts(options, root / "kcases", facts, "a" * 40)
+                gate = root / "kcases/gates/BM-04.a"
+                receipt = json.loads((gate / "receipt.json").read_text())
+                artifacts(gate, receipt["artifacts"])
+                self.assertEqual(len(json.loads((gate / "samples.json").read_text())["client_ready_ns"]), 200)
+                self.assertEqual((receipt["status"], receipt["absolute_limit_ms"], receipt["relative"],
+                                  receipt["host_facts_sha256"]), (status, 1500, "not applicable", sha(facts)))
 
-    def test_only_pair_b_times_the_branch_starts(self):
-        for pair in PAIRS:
-            self.starts.reset_mock()
-            with tempfile.TemporaryDirectory() as tmp:
-                pair_run("test-only", Path(tmp), {"sha": "a" * 40}, self.pair_options(pair), 3, {}, run=Driver())
-            self.assertEqual(self.starts.called, pair == "b")
+    def test_a_failed_branch_start_is_not_measured_and_leaves_no_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("accept_s006.clean_head", return_value="a" * 40), \
+                patch("accept_s006.Remote.helper", side_effect=RuntimeError("no seed")), \
+                redirect_stderr(io.StringIO()):
+            facts = Path(tmp) / "facts.txt"
+            facts.write_text("tyn-reduced\n")
+            code = main(["--host", "H1-8", "--host-facts", str(facts), "--measured", "m", "--remote-root", "/r",
+                         "--branch-starts", tmp])
+            self.assertEqual(code, EXIT["unfinished"])
+            self.assertEqual(json.loads((Path(tmp) / "BM-04.a-not-measured.json").read_text())["state"],
+                             "not measured")
+            self.assertFalse((Path(tmp) / "gates/BM-04.a/receipt.json").exists())
+
+    def test_a_match_needs_commit_p99_of_the_chosen_method_inside_the_limit(self):
+        correct = dict.fromkeys(MODES[1:], True)
+        for interval, status in (([1.0, 1.04], "match"), ([1.04, 1.06], "inconclusive"),
+                                 ([1.06, 1.07], "inconclusive"), (None, "inconclusive")):
+            evidence = analysis()
+            for method in ("log", "key"):
+                evidence["methods"][method] = {**evidence["methods"][method], "p99_off": interval or [1, 1]}
+            if interval is None:
+                for method in ("log", "key"):
+                    del evidence["methods"][method]["p99_off"]
+                    evidence["methods"][method]["p99_off"] = [1, 1]
+            result = decide(evidence, correct, {"log", "key"} if interval is None else set(), set(), 400)
+            self.assertNotEqual(result["status"] == "match", status != "match", (interval, result))
 
     def test_pending_stage_does_not_become_a_pass(self):
         def vary(sent, result, _directory):
@@ -481,7 +499,7 @@ class Runner(unittest.TestCase):
         correct = dict.fromkeys(MODES[1:], True)
         self.assertEqual(decide(evidence, {**correct, "log": None}, set(), set(), 400)["status"], "inconclusive")
         result = decide(evidence, correct, set(), set(), 400)
-        self.assertEqual(list(result["selected_gates"]), ["seal_p95_ns"])
+        self.assertEqual(sorted(result["selected_gates"]), ["commit_p99", "seal_p95_ns"])
         self.assertTrue(result["not_judged"]["batch_r2"]["state"].startswith("moved to S018"))
         self.assertTrue(result["not_judged"]["mean_previous"]["state"].startswith("not applicable"))
 

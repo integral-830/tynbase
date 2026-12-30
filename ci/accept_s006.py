@@ -11,13 +11,14 @@ capture leg reports seal_ns from seal request to report fsync on the same
 monotonic clock. Oracle verification determines the outcome after the timer
 ends. The analysis request binds its confidence bounds to the recorded receipts.
 
---pair a|b|c runs calibration and the stages of one host pair: a P1; b P1D-1; c P1D-8 and
-the losing cases. It runs no analysis and always ends inconclusive. --resume
+--pair a|b|c runs calibration and the stages of one host pair: a P1; b P1D-1; c the losing
+cases, then P1D-8. It runs no analysis and always ends inconclusive. --resume
 RUN_ID continues a stopped one: recorded stages and pairs that finished are kept, and
 a larger --seal-pairs extends them. With any size below the plan's it is a rehearsal,
 never judged, and only then may a P1 leg have under 100,000 commits. --join A B C
 copies the three folders into one, refuses any difference between them and judges it,
 with --host-facts naming the facts of the pair that ran correctness.
+--branch-starts ROOT only times BM-04.a on the correctness host. BM-02.a is judged in --join.
 TYN_S006_STOP_AT, in unix seconds, starts no leg after that time. Exit status 5 means
 the first pair of a stage was broken.
 """
@@ -177,7 +178,7 @@ def seal(directory):
 
 
 # The founder's host pairs for the first S006. Each runs its own calibration.
-PAIRS = {"a": ("P1",), "b": ("P1D-1",), "c": ("P1D-8", *LOSERS)}
+PAIRS = {"a": ("P1",), "b": ("P1D-1",), "c": (*LOSERS, "P1D-8")}
 # What two pairs' requests may differ in. The offered rate is checked against that pair's own calibration.
 PAIR_OWN = {"run_id", "host_facts_sha256", "target", "pair", "offered_rate"}
 SAME_FOR_ALL = ("step", "sha", "host", "fixture_seed", "measured_versions", "driver_sha256", "rehearsal")
@@ -398,6 +399,10 @@ def decide(analysis, correct, unusable, ineligible, seal_pairs, host="H1", ruled
         # A fixed limit missed on the small host decides nothing; ratios on one host stay final.
         if host in SMALL_HOSTS and gates["seal_p95_ns"] == "mismatch":
             gates["seal_p95_ns"] = "inconclusive"
+        # BM-02.a: commit p99 of the chosen method against capture off, judged here from pair a's P1.
+        interval = metrics[chosen].get("p99_off")
+        gates["commit_p99"] = ("inconclusive" if interval is None or chosen in unusable | set(ineligible)
+                               else upper(interval, COMMIT_P99_LIMIT))
         result.update(selected_gates=gates, status="mismatch" if "mismatch" in gates.values() else
                       "inconclusive" if "inconclusive" in gates.values() else "match")
     return result
@@ -522,34 +527,35 @@ def measure(driver, directory, common, correct, seal_pairs, timeout, report, run
 
 
 LOSER_LIMIT_NS = 900 * 10**9
+COMMIT_P99_LIMIT = 1.05
 
 
 
-def branch_starts(options, folder, common):
-    """BM-04.a once: 200 branch starts, judged on the absolute limit alone (founder's decision for the first
-    S006). The timer is S003's, unchanged."""
-    target = folder / "BM-04.a"
-    if (target / "result.json").is_file():
+def branch_starts(options, root, facts, head):
+    """BM-04.a once, on the host whose correctness is judged: 200 branch starts against the absolute limit alone
+    (founder's decision for the first S006), written as the gate receipt the judge reads. The timer is S003's."""
+    target = root / "gates" / "BM-04.a"
+    if (target / "receipt.json").is_file():
         return
     if target.exists():  # stopped half way: kept, and measured again from the first start
         set_aside(target)
-    target.mkdir(mode=0o700)
+    target.mkdir(mode=0o700, parents=True)
     remote = Remote(SimpleNamespace(measured=options.measured, remote_root=options.remote_root, database="tyn_orders",
                                     pg_bin=options.pg_bin, seed=options.seed))
     remote.attempts_path = target / "attempts.json"
     remote_dir = Path(f"/tmp/tyn-s003-{uuid.uuid4().hex}")
-    remote.helper("_prepare", remote_dir, options.pg_bin, options.host, options.seed, common["sha"], timeout=660)
+    remote.helper("_prepare", remote_dir, options.pg_bin, options.host, options.seed, head, timeout=660)
     samples = [run_once(remote, remote_dir, remote_dir / "noop.sql", "bm04a")[0]["client_ready_ns"]
                for _ in range(STARTS)]
     write(target / "samples.json", {"client_ready_ns": samples})
+    (target / "host-facts.txt").write_bytes(facts.read_bytes())
     found = ranks(samples)
-    write(target / "result.json", {
-        "benchmark": "BM-04.a", **{key: common[key] for key in ("run_id", "sha", "host", "host_facts_sha256")},
+    write(target / "receipt.json", {
+        "gate": "BM-04.a", "attempt": uuid.uuid4().hex, "sha": head, "host_facts_sha256": sha(facts),
         "status": ("match" if found["upper_ns"] <= START_LIMIT_NS else
                    "mismatch" if found["lower_ns"] > START_LIMIT_NS else "inconclusive"),
-        "absolute_limit_ms": START_LIMIT_NS // 1_000_000,
-        "relative": "not applicable at the first S006: no previous build", **found})
-    seal(target)
+        "absolute_limit_ms": START_LIMIT_NS // 1_000_000, "relative": "not applicable",
+        "artifacts": {name: sha(target / name) for name in ("samples.json", "host-facts.txt")}})
 
 
 def pair_recorded(pair):
@@ -571,8 +577,6 @@ def pair_run(driver, directory, common, options, timeout, report, run=run_driver
         specs = dict(workload_stages(rate, options.seal_pairs))
         specs["P1"].update(schedule=specs["P1"]["schedule"][:options.p1_pairs],
                            duration_seconds=options.p1_seconds, warmup_seconds=options.p1_warmup)
-        if options.pair == "b":
-            branch_starts(options, directory, common)
         for name in PAIRS[options.pair]:
             if options.sample_pairs and name.startswith("P1D-"):
                 specs[name]["schedule"] = specs[name]["schedule"][:options.sample_pairs]
@@ -625,8 +629,6 @@ def gather(folders, directory):
             request = json.loads((folder / name / "request.json").read_text())
             if request.get("offered_rate", rate) != rate:
                 raise Stop("usage", f"{name} was not offered its own pair's rate")
-        if pair == "b" and (folder / "BM-04.a").is_dir():
-            shutil.copytree(folder / "BM-04.a", directory / "BM-04.a", symlinks=True)
         extra = ("calibration", *(("P1-long",) if (folder / "P1-long").is_dir() else ())) if pair == "a" else ()
         for name in (*names, *extra):
             shutil.copytree(folder / name, directory / name, symlinks=True)
@@ -701,7 +703,8 @@ def joined(options):
         seal_pairs = len(json.loads((folder / "P1D-1/request.json").read_text())["schedule"])
         stage_common = {key: value for key, value in common.items()
                         if key not in ("sources", "pair_host_facts", "oracle_sha256")}
-        result = measure(driver, folder, stage_common, correct, seal_pairs, 18 * 3600, report, sources=sources)
+        result = measure(driver, folder, stage_common, correct, seal_pairs, 18 * 3600, report, run=run_driver,
+                         sources=sources)
         apply_checks(result, checks, correct)
         if first.get("rehearsal"):
             result.update(status="inconclusive", reason="a rehearsal is never judged", provisional_decision=None)
@@ -729,7 +732,9 @@ def main(args):
     parser.add_argument("--measured", help="SSH alias of the measured host")
     parser.add_argument("--remote-root", help="absolute clean checkout on the measured host")
     parser.add_argument("--pg-bin", default="/usr/lib/postgresql/18/bin")
-    parser.add_argument("--seed", default="s003", help="the measured seed of pair b's branch starts (BM-04.a)")
+    parser.add_argument("--seed", default="s006-log", help="the measured seed of --branch-starts")
+    parser.add_argument("--branch-starts", type=Path, metavar="ROOT",
+                        help="only time BM-04.a and write ROOT/gates/BM-04.a, before the judge's receipts are built")
     parser.add_argument("--driver", type=Path, help="operator-supplied S006 workload and statistics executable")
     parser.add_argument("--oracle-evidence", type=Path, action="append",
                         help="independent case receipts from this host and revision; once per ledger")
@@ -754,6 +759,20 @@ def main(args):
         parser.error("--resume takes a run id")
     if options.join:
         return joined(options)
+    if options.branch_starts:
+        # Its own command: whatever goes wrong is recorded as not measured and costs nothing else.
+        try:
+            if not options.measured or not options.remote_root:
+                raise ValueError("provide the measured host alias and its checkout")
+            branch_starts(options, options.branch_starts, options.host_facts, clean_head())
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, Stop, subprocess.SubprocessError,
+                SystemExit, KeyboardInterrupt) as error:
+            options.branch_starts.mkdir(parents=True, exist_ok=True)
+            write(options.branch_starts / "BM-04.a-not-measured.json",
+                  {"state": "not measured", "reason": f"{type(error).__name__}: {error}"})
+            print(f"BM-04.a not measured ({type(error).__name__})", file=sys.stderr)
+            return EXIT["unfinished"]
+        return 0
     try:
         facts = options.host_facts.read_text()
         if not facts.strip() or REHEARSAL_MARK in facts or (REDUCED_MARK in facts) != (options.host in SMALL_HOSTS):
