@@ -92,6 +92,10 @@ def attempt_after(leg, index):
     return hashlib.sha256(f"{leg}/{index}".encode()).hexdigest()[:32]
 
 
+class DeadlineExpired(TimeoutError):
+    """A measured operation reached its own deadline."""
+
+
 class Measurement(CellRun):
     def __init__(self, host, pg_bin, mode, attempt, log, binary):
         self.identity = identity(attempt)
@@ -139,6 +143,8 @@ class Measurement(CellRun):
         while b"\n" not in self.pending:
             remaining = until - time.monotonic()
             if remaining <= 0 or not select.select([self.process.stdout], [], [], remaining)[0]:
+                if name == "seal":
+                    raise DeadlineExpired("measurement seal deadline expired")
                 raise TimeoutError("measurement cell response is missing")
             block = os.read(self.process.stdout.fileno(), 4096)
             if not block:
@@ -196,7 +202,9 @@ def pgbench_samples(paths, first_ns, last_ns, throttled):
             if len(fields) != (7 if throttled else 6):
                 raise ValueError("incomplete pgbench transaction log")
             at = int(fields[4]) * 1_000_000_000 + int(fields[5]) * 1000
-            if fields[2] in ("skipped", "failed"):
+            if fields[2] == "failed":
+                raise ValueError("pgbench transaction failed")
+            if fields[2] == "skipped":
                 # These rows carry no end-to-end latency for recovering the planned arrival.
                 unavailable += 1
                 continue
@@ -205,6 +213,8 @@ def pgbench_samples(paths, first_ns, last_ns, throttled):
                 raise ValueError("invalid pgbench latency and scheduling lag")
             if first_ns <= at - latency_ns < last_ns:
                 values.append(max(1, latency_ns))
+    if not values and not unavailable:
+        raise ValueError("no measured pgbench transactions")
     return values, unavailable
 
 
@@ -256,7 +266,11 @@ def run_pgbench(command, directory, cell, duration=None, warmup=0, checkpoint_at
                 wait_until(process, start + warmup + duration * checkpoint_at)
                 cell.command_response("checkpoint", "checkpoint")
             limit = duration + warmup + 20 if duration is not None else WORKLOAD_LIMIT_S
-            if process.wait(timeout=max(1, limit - (time.monotonic() - start))):
+            try:
+                status = process.wait(timeout=max(1, limit - (time.monotonic() - start)))
+            except subprocess.TimeoutExpired as error:
+                raise DeadlineExpired("pgbench exceeded its workload deadline") from error
+            if status:
                 raise RuntimeError("pgbench did not finish")
             after = cell.command_response("stats", "stats")
         finally:
@@ -399,12 +413,16 @@ def ledger_command(request):
     except subprocess.TimeoutExpired:
         if "seal_seconds" not in request:
             raise
-        return {"status": "over_time"}
+        if host_binding(dataset.split("/", 1)[0]) != (boot, guid):
+            raise ValueError("measured host clock or pool changed at seal")
+        return {"status": "over_time", "clock": boot}
     if output.returncode:
         if output.returncode == 3 and (work / "report.json").is_file():
             bind_report(work, attempt, mode)
             if action == "seal" and "seal_seconds" in request and reader_limit(work / "report.json", mode):
-                return {"status": "read_limit"}
+                if host_binding(dataset.split("/", 1)[0]) != (boot, guid):
+                    raise ValueError("measured host clock or pool changed at seal")
+                return {"status": "read_limit", "clock": boot}
             if action == "read":
                 return {"status": "incomplete", "reason": "the reader published an incomplete report"}
         if action == "read":
@@ -532,7 +550,7 @@ def verify_on_host(request):
     return {"status": "answered", "folder": str(source)}
 
 
-def read_report(cell, directory, context, seconds=90):
+def read_report(cell, directory, context, seconds=90, *, refused=False):
     """Copy the durable report and its publication binding to the load host."""
     path = directory / "report.json"
     command = cell.host.command("cat", "--", cell.socket.parent / "report.json")
@@ -547,7 +565,11 @@ def read_report(cell, directory, context, seconds=90):
                                  "report_sha256": stamp["report_sha256"]}:
         raise ValueError("the copied report is not the one this attempt published")
     publish_once(directory / "report-binding.json", published)
-    verify_capture(path, cell.identity, context["mode"])
+    if refused:
+        if not reader_limit(path, context["mode"]):
+            raise ValueError("the copied report does not confirm the reader limit")
+    else:
+        verify_capture(path, cell.identity, context["mode"])
     return stamp
 
 
@@ -685,7 +707,7 @@ def load(cellspec, request, index, directory, local, parallel):
     side_script.write_text("\\set key random(1, 100)\n"
                            + counted_update("s006_unrelated", "status = (coalesce(status, 0) + 1) % 4", "id = :key", 1))
     side_command = pgbench_command(pg_bin, local, cellspec.port, side_script, side, 1, float(unrelated_rate),
-                                   ["-T", "900"], seed + 1)
+                                   ["-T", str(WORKLOAD_LIMIT_S)], seed + 1)
     with (side / "pgbench.log").open("xb") as log:
         side_process = subprocess.Popen(side_command, stdout=log, stderr=subprocess.STDOUT)
         try:
@@ -693,6 +715,11 @@ def load(cellspec, request, index, directory, local, parallel):
             if side_process.poll() is not None:
                 raise ValueError("the unrelated workload ended before the measured trial")
             return result
+        except DeadlineExpired:
+            # The side workload can finish normally at the same deadline.
+            if side_process.poll() not in (None, 0):
+                raise ValueError("the unrelated workload failed during the measured trial")
+            raise
         finally:
             if side_process.poll() is None:
                 side_process.terminate()
@@ -714,9 +741,6 @@ def start_cell(stack, context, host, pg_bin, mode, attempt, directory, label):
     return cell, dataset
 
 
-PRODUCT_SEAL_SECONDS = 90  # cell_session.rs: the SEAL and the evidence read
-
-
 class NoAnswer(Pending):
     """The verifier's answer did not come in its time."""
 
@@ -731,10 +755,9 @@ class Unchecked(RuntimeError):
 
 def seal_log(cell, losing):
     """SEAL the log cell. In a losing case the product's own refusal of too much evidence is the log's result."""
-    started = time.monotonic()
     try:
         cell.command_response("seal", "sealed", timeout=WORKLOAD_LIMIT_S if losing else 240)
-    except TimeoutError:
+    except DeadlineExpired:
         if losing:
             raise Lost(f"its seal was not finished within {WORKLOAD_LIMIT_S} s") from None
         raise
@@ -742,15 +765,10 @@ def seal_log(cell, losing):
         if losing:
             _, cell.errors = cell.process.communicate(timeout=60)
             cell.drained = True
-            if b"over the reader's limit" in cell.errors:
+            if any(line.endswith(b"evidence read incomplete: over the reader's limit")
+                   for line in cell.errors.splitlines()):
                 raise Lost("over the reader's limit: the log cannot verify an attempt above 64 MiB "
                            "or 1,000,000 frames") from None
-            # The product gives its SEAL and its read 90 s each and names no cause: the time tells.
-            seconds = time.monotonic() - started
-            if seconds >= PRODUCT_SEAL_SECONDS and any(
-                    text in cell.errors for text in (b"evidence SEAL incomplete", b"evidence read incomplete")):
-                raise Lost(f"the product's own {PRODUCT_SEAL_SECONDS} s limit on the seal was reached "
-                           f"({seconds:.0f} s)") from None
         raise
 
 
@@ -803,8 +821,8 @@ def run_trial(context, directory):
                                        count),
                     range(count),
                 ))
-        except subprocess.TimeoutExpired:
-            if context["stage"] not in ("wide_rows", "hot_key", "unrelated_writes"):
+        except DeadlineExpired:
+            if context["stage"] not in LOSERS:
                 raise
             # A losing case over its limit is a result of that method: the stage goes on.
             return {"prepared": {"clock": sessions[0][0].clock, "clones": clones},
@@ -814,19 +832,18 @@ def run_trial(context, directory):
 
         latencies = [value for sample in loads for value in sample["latency_ns"]]
         skipped = sum(sample["skipped"] for sample in loads)
-        if not latencies or skipped:
+        if skipped:
             return {"prepared": {"clock": sessions[0][0].clock, "clones": clones},
                     "load": {"outcome": "censored", "deadline_ns": word_time(1)}}
         observed = {"outcome": "verified", "latency_ns": latencies, "committed_rows": len(latencies),
                     "offered_rate": context.get("offered_rate"),
                     **{key: sum(sample[key] for sample in loads) for key in ("cpu_ns", "wal_bytes")}}
-        if context["stage"] not in ("calibration", "P1", "P1-long", "wide_rows"):
-            required = (100_000 if context["stage"] == "hot_key"
+        if context["stage"] not in ("calibration", "P1", "P1-long"):
+            required = (1 if context["stage"] == "wide_rows" else 100_000 if context["stage"] == "hot_key"
                         else context["clients_per_trial"] * context["transactions_per_client"]
                         if context["stage"] == "P1-seal" else context.get("touched_keys", 10_000))
             if any(len(sample["latency_ns"]) != required for sample in loads):
-                return {"prepared": {"clock": sessions[0][0].clock, "clones": clones},
-                        "load": {"outcome": "censored", "deadline_ns": word_time(900)}}
+                raise ValueError("unexpected transaction count in the pgbench logs")
 
         losing = context["stage"] in LOSERS
 
@@ -840,10 +857,13 @@ def run_trial(context, directory):
                 if losing:
                     extra["seal_seconds"] = WORKLOAD_LIMIT_S
                 stamped = ledger(cell, pg_bin, mode, "seal", **extra)
-                if losing and stamped.get("status") == "read_limit":
+                if losing and stamped.get("status") in ("read_limit", "over_time"):
+                    if stamped["clock"] != cell.clock or stamped["clock"] != batch["clock"]:
+                        raise ValueError("reader result spans different measured clocks")
+                    if stamped["status"] == "over_time":
+                        raise Lost(f"its seal was not finished within {WORKLOAD_LIMIT_S} s")
+                    read_report(cell, output, context, refused=True)
                     raise Lost("ledger result exceeded the read limit")
-                if stamped.get("status") == "over_time":
-                    raise Lost(f"its seal was not finished within {WORKLOAD_LIMIT_S} s")
             if (stamped["clock"] != cell.clock or stamped["clock"] != batch["clock"]
                     or not batch["seal_ns"] <= stamped["seal_ns"] < stamped["fsynced_ns"]):
                 raise ValueError("incomplete or inconsistent measured seal timing")

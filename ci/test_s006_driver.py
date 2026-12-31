@@ -158,6 +158,7 @@ def made_up_pairs(root, facts=None, choice="log", head="a" * 40):
             ended = pair_run("driver", folder, {**common, "target": Driver.common["target"]}, options, 10, {},
                              run=call)
             (folder / "run.json").write_text(json.dumps(ended))
+            accept_s006.seal(folder)
     return Made(root, head, driver, facts or root / "c/host-facts.txt")
 
 

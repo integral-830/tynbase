@@ -14,7 +14,7 @@ from unittest.mock import patch
 from accept import EXIT, Stop
 from accept_s003 import Remote
 from accept_s006 import (branch_starts, start_gate, correctness_host, REHEARSAL_MARK, PG_VERSION_COMMAND, judged_checks, apply_checks, latency_held, measured_host, CHECKS, FORMAT, MODES, RIVALS, ROOT, decide, effect, left_out, main,
-                         measure, pair_run, gather, PAIRS, schedule, selection, sha, verdicts, workload_stages)
+                         measure, pair_run, gather, PAIRS, schedule, selection, seal, sha, verdicts, workload_stages)
 
 
 def facts_text(kernel="7.0.0-1021-aws", zfs="2.4.0-1", mark="tyn-reduced: smaller than H1"):
@@ -148,10 +148,12 @@ class Runner(unittest.TestCase):
             common = {"step": "S006", "run_id": str(number_) * 32, "sha": "a" * 40, "host": "H1-8",
                       "fixture_seed": 1, "measured_versions": {}, "driver_sha256": "d", "host_pair": pair,
                       "host_facts_sha256": pair * 64, **changes.get(pair, {})}
-            (folder / "common.json").write_text(json.dumps(common))
             (folder / "host-facts.txt").write_text("tyn-reduced\n")
+            common["host_facts_sha256"] = sha(folder / "host-facts.txt")
+            (folder / "common.json").write_text(json.dumps(common))
             ended = pair_run("test-only", folder, common, self.pair_options(pair), 3, {}, run=Driver())
             (folder / "run.json").write_text(json.dumps(ended))
+            seal(folder)
             folders.append(folder)
         return folders
 
@@ -247,6 +249,9 @@ class Runner(unittest.TestCase):
                                                                   "latency_held": True}),
                   patch("accept_s006.pair_run", side_effect=lambda *a: real(*a, run=fake)),
                   redirect_stdout(printed), redirect_stderr(io.StringIO())):
+                for flag, value in (("--sample-pairs", "0"), ("--p1-seconds", "121"), ("--p1-warmup", "31")):
+                    with self.assertRaises(SystemExit):
+                        main([*arguments, flag, value])
                 self.assertEqual(main(arguments), EXIT["inconclusive"])
                 folder = Path(json.loads(printed.getvalue())["results"])
                 ran = len(fake.requests)
@@ -355,6 +360,69 @@ class Runner(unittest.TestCase):
             with self.assertRaisesRegex(Stop, "pair b did not end as recorded: a host changed"):
                 gather(folders, joined)
 
+    def test_join_rejects_changed_inputs_even_if_the_stage_looks_complete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folders = self.three_pairs(Path(tmp))
+            facts = folders[0] / "host-facts.txt"
+            facts.write_text("swapped")
+            for reseal in (False, True):
+                if reseal:
+                    seal(folders[0])
+                with self.assertRaisesRegex(Stop, "evidence changed"):
+                    gather(folders, Path(tmp) / "joined")
+
+    def test_join_rechecks_oracle_after_measurement(self):
+        from accept_s006 import joined
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            driver, oracle = root / "driver", root / "oracle"
+            driver.write_text("driver")
+            oracle.write_text("original")
+            folders = self.three_pairs(root, **{pair: {"driver_sha256": sha(driver)} for pair in PAIRS})
+            options = SimpleNamespace(driver=driver, oracle_evidence=[oracle], join=folders,
+                                      host_facts=folders[0] / "host-facts.txt", host="H1-8")
+
+            def change(*args, **kwargs):
+                oracle.write_text("changed")
+                return {"status": "match"}
+
+            with (patch("accept_s006.ROOT", root), patch("accept_s006.clean_head", return_value="a" * 40),
+                  patch("accept_s006.correctness_host", return_value={}),
+                  patch("accept_s006.judged_checks", return_value=({}, [])),
+                  patch("accept_s006.measure", side_effect=change), patch("accept_s006.start_gate"),
+                  redirect_stdout(io.StringIO())):
+                self.assertEqual(joined(options), EXIT["mismatch"])
+
+    def test_interrupted_pair_cannot_erase_a_completed_wrong_leg(self):
+        def interrupt(sent, result, directory):
+            if sent["stage"] == "P1D-8":
+                result["discarded"] = ["partial", "finished"]
+                leg = directory / "finished/leg.json"
+                leg.parent.mkdir()
+                leg.write_text('{"outcome":"wrong"}')
+                result["artifacts"]["finished/leg.json"] = sha(leg)
+        observed, _ = self.measure(Driver(interrupt))
+        self.assertEqual(observed["status"], "mismatch")
+
+    def test_a_retry_cannot_erase_a_wrong_verdict(self):
+        def retry(sent, result, directory):
+            if sent["stage"] == "P1-seal":
+                result["rerun"] = [{"pair": 1, "modes_that_skipped": ["append"],
+                                    "legs": [{"mode": "log", "outcome": "wrong"}]}]
+        observed, _ = self.measure(Driver(retry))
+        self.assertEqual(observed["status"], "mismatch")
+
+    def test_a_match_requires_starts_and_both_oracles_without_common_failures(self):
+        log = ("log", [], [], [])
+        key = ("key", [], [], [])
+        for checks, starts, expected in (([log], "match", "inconclusive"),
+                                         ([log, key], "inconclusive", "inconclusive"),
+                                         ([log, ("key", ["undo"], ["prior_gates"], [])], "match", "match"),
+                                         ([log, ("key", [], ["ledger_protections"], [])], "match", "mismatch")):
+            result = {"status": "match", "provisional_decision": "continue_with_claim"}
+            apply_checks(result, checks, {}, starts)
+            self.assertEqual(result["status"], expected)
+
     def test_a_method_is_correct_only_if_every_oracle_file_says_so(self):
         found = iter([({"log": True, "key": True}, [], []), ({"log": False, "key": None}, [], [])])
         with tempfile.TemporaryDirectory() as tmp, patch("accept_s006.verdicts", side_effect=lambda *_: next(found)), \
@@ -364,7 +432,7 @@ class Runner(unittest.TestCase):
             correct, _ = judged_checks([path, path], "a", "b")
         self.assertEqual(correct, {"log": False, "key": None})
         result = {"status": "match", "provisional_decision": "continue_with_claim"}
-        apply_checks(result, [("log", [], [], [])], correct)
+        apply_checks(result, [("log", [], [], []), ("key", [], [], [])], correct, "match")
         self.assertEqual((result["status"], result["provisional_decision"], result["wrong_k_verdicts"]),
                          ("match", "continue_with_claim", ["log"]))
 
@@ -421,10 +489,13 @@ class Runner(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp, patch("accept_s006.Remote.helper"), \
                     patch("accept_s006.run_once", side_effect=lambda *_: ({"client_ready_ns": next(times)}, [])):
                 branch_starts(options, Path(tmp), {"sha": "a" * 40})
-                self.assertEqual(start_gate(Path(tmp)), status)
+                self.assertEqual(start_gate(Path(tmp), "a" * 40), status)
+                self.assertEqual(start_gate(Path(tmp), "b" * 40), "inconclusive")
+                (Path(tmp) / "BM-04.a/samples.json").write_text(json.dumps({"client_ready_ns": [1] * 200}))
+                self.assertEqual(start_gate(Path(tmp), "a" * 40), "inconclusive")
         with tempfile.TemporaryDirectory() as tmp, patch("accept_s006.Remote.helper", side_effect=RuntimeError("x")):
             branch_starts(options, Path(tmp), {"sha": "a" * 40})
-            self.assertEqual(start_gate(Path(tmp)), "inconclusive")
+            self.assertEqual(start_gate(Path(tmp), "a" * 40), "inconclusive")
             self.assertTrue((Path(tmp) / "BM-04.a/not-measured.json").is_file())
 
     def test_correctness_may_come_from_a_rehearsal_host_with_the_same_versions(self):
@@ -586,7 +657,7 @@ class Runner(unittest.TestCase):
             facts.write_text("full host\n")
             driver.write_text("x")
             driver.chmod(0o755)
-            oracle.write_text("{}")
+            oracle.write_text('{"choice":"log"}')
             host = {"sha": "a" * 40, "boot": "0" * 32, "latency_held": True, "versions": {}}
             with (patch("accept_s006.ROOT", root), patch("accept_s006.clean_head", return_value="a" * 40),
                   patch("accept_s006.signal.signal"), patch("accept_s006.Remote"),

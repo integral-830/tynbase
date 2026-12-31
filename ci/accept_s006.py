@@ -174,7 +174,7 @@ def artifacts(directory, manifest):
             raise ValueError("raw artifact is unavailable or its digest differs")
 
 
-def seal(directory):
+def manifest(directory):
     # Raw trial files can exceed memory. Only hash ordinary files inside this run.
     files = []
     for path in sorted(directory.rglob("*")):
@@ -185,7 +185,11 @@ def seal(directory):
             raise ValueError("unexpected path in measurement evidence")
         if path.is_file():
             files.append(f"{sha(path)}  {relative.as_posix()}\n")
-    (directory / "SHA256SUMS").write_text("".join(files), encoding="utf-8")
+    return "".join(files)
+
+
+def seal(directory):
+    (directory / "SHA256SUMS").write_text(manifest(directory), encoding="utf-8")
 
 
 PG_VERSION_COMMAND = "/usr/lib/postgresql/18/bin/postgres --version"
@@ -278,7 +282,13 @@ def stage(driver, root, common, name, spec, timeout, report, run=run_driver, res
                 if type(leg["committed"]) is not int or leg["committed"] < 100_000:
                     raise Stop("inconclusive", "P1 p99 needs at least 100000 commits per leg")
     summary["status"] = "recorded"
+    for attempt in actual.get("discarded", []):
+        record = f"{attempt}/leg.json"
+        if record in actual["artifacts"] and json.loads((directory / record).read_text())["outcome"] == "wrong":
+            raise Stop("mismatch", f"{name} had a wrong verdict before interruption")
     if actual.get("rerun"):
+        if any(leg["outcome"] == "wrong" for retry in actual["rerun"] for leg in retry["legs"]):
+            raise Stop("mismatch", f"{name} had a wrong verdict before retry")
         summary["rerun_pairs"] = [{"pair": record["pair"], "modes_that_skipped": record["modes_that_skipped"]}
                                   for record in actual["rerun"]]
     return actual
@@ -589,10 +599,16 @@ def branch_starts(options, folder, common):
         write(target / "not-measured.json", {"state": "not measured", "reason": f"{type(error).__name__}: {error}"})
 
 
-def start_gate(folder):
+def start_gate(folder, head):
     """BM-04.a as --join judges it, from the samples of pair c."""
     try:
-        return start_state(json.loads((folder / "BM-04.a/samples.json").read_text())["client_ready_ns"])[0]
+        target = folder / "BM-04.a"
+        state, stats = start_state(json.loads((target / "samples.json").read_text())["client_ready_ns"])
+        recorded = json.loads((target / "result.json").read_text())
+        if recorded != {"benchmark": "BM-04.a", "status": state, "sha": head,
+                        "absolute_limit_ms": START_LIMIT_NS // 1_000_000, "relative": "not applicable", **stats}:
+            return "inconclusive"
+        return state
     except (OSError, ValueError, KeyError, TypeError):
         return "inconclusive"
 
@@ -698,13 +714,20 @@ def gather(folders, directory):
         ended = json.loads((folder / "run.json").read_text())
         if ended.get("status") != "inconclusive" or ended.get("reason") != pair_recorded(pair):
             raise Stop("usage", f"the run of pair {pair} did not end as recorded: {ended.get('reason')}")
+        if (manifest(folder) != (folder / "SHA256SUMS").read_text()
+                or sha(folder / "host-facts.txt") != common["host_facts_sha256"]):
+            raise Stop("usage", f"pair {pair} evidence changed")
         pilot = json.loads((folder / "calibration/receipt.json").read_text())
         rate = number(pilot["maximum_commits_per_second"], 1) * 0.70
-        for name in names:
+        extra = ("calibration", *(("P1-long",) if pair == "a" and (folder / "P1-long").is_dir() else ()))
+        for name in (*names, *extra):
             request = json.loads((folder / name / "request.json").read_text())
+            if any(request.get(key) != common[key] for key in ("host_pair", "run_id", "host_facts_sha256")):
+                raise Stop("usage", f"{name} belongs to a different pair run")
             if request.get("offered_rate", rate) != rate:
                 raise Stop("usage", f"{name} was not offered its own pair's rate")
-        extra = ("calibration", *(("P1-long",) if (folder / "P1-long").is_dir() else ())) if pair == "a" else ()
+        if pair != "a":
+            extra = ()
         for name in (*names, *extra):
             shutil.copytree(folder / name, directory / name, symlinks=True)
             sources[name] = common["run_id"]
@@ -738,12 +761,25 @@ def judged_checks(oracles, head, facts_sha):
     return correct, checks
 
 
-def apply_checks(result, checks, correct):
+def apply_checks(result, checks, correct, starts):
     decision = result.get("provisional_decision")
     wanted = "key" if decision == "switch_to_key_ledger" else "log"
-    choice, pending, failed, not_run = next((item for item in checks if item[0] == wanted), checks[0])
-    pending, failed = bind_choice(decision, choice, pending, failed)
-    result.update(pending_checks=pending, failed_checks=failed, not_run_checks=not_run)
+    pending, failed, not_run = set(), set(), set()
+    choices = set()
+    for choice, missing, errors, omitted in checks:
+        if choice not in ("log", "key") or choice in choices:
+            raise Stop("usage", "expected one oracle per ledger choice")
+        choices.add(choice)
+        ignored = set() if choice == wanted else {"prior_gates", "undo"}
+        pending.update(set(missing) - ignored)
+        failed.update(set(errors) - ignored)
+        not_run.update(omitted)
+    for choice in {"log", "key"} - choices:
+        pending.add(f"{choice} oracle")
+    result.update(pending_checks=sorted(pending), failed_checks=sorted(failed), not_run_checks=sorted(not_run))
+    result.setdefault("selected_gates", {})["branch_start_p95"] = starts
+    if starts != "match" and result["status"] == "match":
+        result.update(status="inconclusive", reason="BM-04.a is not within 1,500 ms or was not measured")
     # A wrong K verdict rules out its method and no other: decide() has done so. It is named in the report.
     result["wrong_k_verdicts"] = sorted(mode for mode, value in correct.items() if value is False)
     if failed and result["status"] in ("match", "inconclusive"):
@@ -784,12 +820,10 @@ def joined(options):
                         if key not in ("sources", "pair_host_facts", "oracle_sha256", "correctness_host")}
         result = measure(driver, folder, stage_common, correct, seal_pairs, 18 * 3600, report, run=run_driver,
                          sources=sources)
-        apply_checks(result, checks, correct)
-        state = start_gate(folder)
-        result.setdefault("selected_gates", {})["branch_start_p95"] = state
-        if state != "match" and result["status"] == "match":
-            # A fixed limit missed on the small host decides nothing; either way it is no match.
-            result.update(status="inconclusive", reason="BM-04.a is not within 1,500 ms or was not measured")
+        apply_checks(result, checks, correct, start_gate(folder, first["sha"]))
+        if (clean_head() != first["sha"] or sha(driver) != first["driver_sha256"]
+                or sha(options.host_facts) != correctness or [sha(path) for path in oracles] != common["oracle_sha256"]):
+            raise Stop("mismatch", "the revision, driver, host facts or oracle evidence changed during join")
         if first.get("rehearsal"):
             result.update(status="inconclusive", reason="a rehearsal is never judged", provisional_decision=None)
     except Stop as error:
@@ -834,9 +868,9 @@ def main(args):
                if getattr(options, name) != parser.get_default(name)]
     if changed and not options.pair:
         parser.error("these options belong to --pair: " + ", ".join(changed))
-    if not (1 <= options.p1_pairs <= LOAD_PAIRS and 1 <= (options.sample_pairs or 1) <= 100
-            and options.p1_seconds > 0 and options.p1_warmup >= 0):
-        parser.error("a rehearsal takes 1 to 30 P1 pairs, 1 to 100 sample pairs and positive durations")
+    if not (1 <= options.p1_pairs <= LOAD_PAIRS and (options.sample_pairs is None or 1 <= options.sample_pairs <= 100)
+            and 0 < options.p1_seconds <= P1_SECONDS and 0 <= options.p1_warmup <= P1_WARMUP):
+        parser.error("a rehearsal takes 1 to 30 P1 pairs, 1 to 100 sample pairs, 1 to 120 s and 0 to 30 s warmup")
     if options.resume and not re.fullmatch(r"[0-9a-f]{32}", options.resume):
         parser.error("--resume takes a run id")
     if options.join:
@@ -903,8 +937,9 @@ def main(args):
             oracles = [path.resolve(strict=True) for path in options.oracle_evidence]
             common["oracle_sha256"] = [sha(path) for path in oracles]
             correct, checks = judged_checks(oracles, head, common["host_facts_sha256"])
+            branch_starts(options, folder, common)
             result = measure(driver, folder, {**common, "target": target}, correct, options.seal_pairs, 18 * 3600, report)
-            apply_checks(result, checks, correct)
+            apply_checks(result, checks, correct, start_gate(folder, head))
         if (clean_head() != head or sha(driver) != common["driver_sha256"]
                 or (oracles and [sha(path) for path in oracles] != common["oracle_sha256"])
                 or measured_host(remote, options.pg_bin, options.host) != measured or not latency_held()):

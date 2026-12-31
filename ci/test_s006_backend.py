@@ -1,5 +1,6 @@
 """Pure tests for the production S006 adapter. No SSH or database is started."""
 
+import io
 import json
 import subprocess
 import tempfile
@@ -67,9 +68,13 @@ class MeasuredBackend(unittest.TestCase):
             path.write_text("0 0 600 0 10 0 200\n"
                             "0 1 900 0 11 0 200\n"
                             "0 2 skipped 0 11 10 50000\n"
-                            "0 3 failed 0 11 20 100\n"
                             "0 4 50 0 12 0 10\n")
-            self.assertEqual(pgbench_samples([path], 11_000_000_000, 12_000_000_000, True), ([50_000], 2))
+            self.assertEqual(pgbench_samples([path], 11_000_000_000, 12_000_000_000, True), ([50_000], 1))
+            path.write_text("0 3 failed 0 11 20 100\n")
+            with self.assertRaisesRegex(ValueError, "transaction failed"):
+                pgbench_samples([path], 11_000_000_000, 12_000_000_000, True)
+            with self.assertRaisesRegex(ValueError, "no measured"):
+                pgbench_samples([], 11_000_000_000, 12_000_000_000, True)
             command = pgbench_command(Path("/pg"), Path(tmp), 5432, Path("/work.sql"), Path(tmp),
                                       8, 700, ["-T", "360"], 20260926)
             self.assertEqual(command[-3:], ["--rate=700", "--latency-limit=1000", DATABASE])
@@ -105,7 +110,7 @@ class MeasuredBackend(unittest.TestCase):
                   patch("s006_backend.tunnel", side_effect=lambda *_: nullcontext()),
                   patch("s006_backend.ledger", return_value=stamped or {}),
                   patch("s006_backend.host_call", return_value={"clock": "boot", "seal_ns": 10}),
-                  patch("s006_backend.load", return_value={"latency_ns": [20, 20], "skipped": 0, "cpu_ns": 700,
+                  patch("s006_backend.load", return_value={"latency_ns": [20] if stage == "wide_rows" else [20, 20], "skipped": 0, "cpu_ns": 700,
                                                            "wal_bytes": 600, "cpu_end_ns": 1500})):
                 return run_trial(context, Path(tmp))
 
@@ -113,20 +118,31 @@ class MeasuredBackend(unittest.TestCase):
         self.assertNotIn("seal", trial("P1", "log"))
         for stage, mode, command, stamped, reason in (
                 ("wide_rows", "log", RuntimeError("measurement cell exited early"), None, "over the reader's limit"),
-                ("wide_rows", "log", TimeoutError(), None, "within 900 s"),
-                ("wide_rows", "key", None, {"status": "over_time"}, "within 900 s")):
+                ("wide_rows", "log", s006_backend.DeadlineExpired(), None, "within 900 s"),
+                ("wide_rows", "key", None, {"status": "over_time", "clock": "boot"}, "within 900 s")):
             seal = trial(stage, mode, command, stamped)["seal"]
             self.assertEqual(seal["outcome"], "lost")
             self.assertIn(reason, seal["reason"])
         # Stopped: P1, the log cell that gave no answer (asked anyway), the key ledger and its scratch. Not the exited one.
         self.assertEqual(cleaned, ["P1", "wide_rows", "wide_rows", "wide_rows"])
-        refused = trial("wide_rows", "key", stamped={"status": "read_limit"})
+        with self.assertRaises(TimeoutError):
+            trial("wide_rows", "log", TimeoutError("transport"))
+        limit = {"status": "read_limit", "clock": "boot"}
+        with patch("s006_backend.read_report") as copy:
+            refused = trial("wide_rows", "key", stamped=limit)
+            copy.assert_called_once()
+            self.assertTrue(copy.call_args.kwargs["refused"])
+        with patch("s006_backend.read_report", side_effect=OSError("copy failed")), self.assertRaises(OSError):
+            trial("wide_rows", "key", stamped=limit)
+        with self.assertRaisesRegex(ValueError, "clock"):
+            trial("wide_rows", "key", stamped={**limit, "clock": "changed"})
+        with self.assertRaisesRegex(ValueError, "clock"):
+            trial("wide_rows", "key", stamped={"status": "over_time", "clock": "changed"})
         self.assertEqual(refused["seal"], {"outcome": "lost", "reason": "ledger result exceeded the read limit"})
+        with self.assertRaisesRegex(ValueError, "transaction count"):
+            trial("hot_key", "log")
         slow = b"tynbase: evidence read incomplete\n"
-        with patch("s006_backend.PRODUCT_SEAL_SECONDS", 0):
-            seal = trial("wide_rows", "log", RuntimeError("exited"), diagnostics=slow)["seal"]
-        self.assertIn("own 0 s limit", seal["reason"])
-        with self.assertRaisesRegex(RuntimeError, "exited"):  # the same words before the limit are a fault
+        with self.assertRaisesRegex(RuntimeError, "exited"):
             trial("wide_rows", "log", RuntimeError("exited"), diagnostics=slow)
         for stage, outcome in (("wide_rows", "unchecked"), ("P1D-1", None)):
             no_answer = patch("s006_backend.verify_report_on_host", side_effect=s006_backend.NoAnswer("no answer"))
@@ -234,6 +250,24 @@ class MeasuredBackend(unittest.TestCase):
                     self.assertEqual(kinds.count("verify"), 8)
                     self.assertEqual(len(result["seal"]["verify_seconds"]), 8)
 
+    def test_unrelated_failure_takes_priority_over_workload_timeout(self):
+        request = {"stage": "unrelated_writes", "target": {"pg_bin": "/bin"}, "offered_rate": 10}
+        for status, error in ((1, ValueError), (0, s006_backend.DeadlineExpired)):
+            with (tempfile.TemporaryDirectory() as tmp, patch("s006_backend.subprocess.Popen") as side,
+                  patch.dict("os.environ", TYN_S006_UNRELATED_RATE="10"),
+                  patch("s006_backend.run_pgbench", side_effect=s006_backend.DeadlineExpired())):
+                side.return_value.poll.return_value = status
+                with self.assertRaises(error):
+                    s006_backend.load(SimpleNamespace(port=1), request, 0, Path(tmp), Path(tmp), 1)
+
+    def test_a_stats_timeout_is_not_a_workload_deadline(self):
+        cell = SimpleNamespace(watch=io.BytesIO(), pending=b"", process=SimpleNamespace(stdout=None))
+        with patch("s006_backend.select.select", return_value=([], [], [])):
+            for name, error in (("stats", TimeoutError), ("seal", s006_backend.DeadlineExpired)):
+                with self.assertRaises(error) as caught:
+                    s006_backend.Measurement.command_response(cell, name, name)
+                self.assertIs(type(caught.exception), error)
+
     def test_a_losing_case_past_its_limit_is_censored_and_any_other_stage_fails(self):
         cell = SimpleNamespace(identity="a" * 32, clock="boot", port=50123, clean=lambda: None,
                                command_response=lambda *_: {"cpu_ns": 1})
@@ -244,9 +278,9 @@ class MeasuredBackend(unittest.TestCase):
                       patch("s006_backend.start_cell", return_value=(cell, "tyn/workers/x")),
                       patch("s006_backend.tunnel", side_effect=lambda *_: nullcontext()),
                       patch("s006_backend.host_call", return_value={}),
-                      patch("s006_backend.load", side_effect=subprocess.TimeoutExpired("pgbench", 900))):
+                      patch("s006_backend.load", side_effect=s006_backend.DeadlineExpired())):
                     if raises:
-                        with self.assertRaises(subprocess.TimeoutExpired):
+                        with self.assertRaises(s006_backend.DeadlineExpired):
                             run_trial(context, Path(tmp))
                     else:
                         self.assertEqual(run_trial(context, Path(tmp))["load"],
@@ -274,6 +308,47 @@ class MeasuredBackend(unittest.TestCase):
                            {"capture_status": "complete"}, {"verdict": "match"}):
                 report.write_text(json.dumps({**refused, **change}))
                 self.assertEqual(s006_backend.reader_limit(report, "key"), not change)
+
+    def test_reader_refusal_keeps_bound_bytes_and_rejects_a_changed_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cell = SimpleNamespace(identity="a" * 32, socket=root / "socket",
+                                   host=SimpleNamespace(command=lambda *args: args))
+            context = {"mode": "key", "run_id": "b" * 32}
+            report = root / "report.json"
+            report.write_text(json.dumps({"format": "tyn-rival-facts/1", "mode": "key",
+                                          "capture_status": "incomplete", "verdict": None,
+                                          "reason": "ledger result exceeded the read limit"}))
+            s006_backend.bind_report(root, cell.identity, "key")
+            saved = root / "saved"
+            saved.mkdir()
+            s006_backend.read_report(cell, saved, context, refused=True)
+            for name in ("report.json", "report-binding.json"):
+                self.assertEqual((saved / name).read_bytes(), (root / name).read_bytes())
+            report.write_text("{}")
+            other = root / "other"
+            other.mkdir()
+            with self.assertRaisesRegex(ValueError, "not the one"):
+                s006_backend.read_report(cell, other, context, refused=True)
+
+    def test_reader_limit_requires_unchanged_pool_after_seal(self):
+        request = {"attempt": "a" * 32, "port": 49800, "mode": "append", "pg_bin": "/pg", "action": "open"}
+        for guid in (81, 82):
+            with (self.subTest(guid=guid), tempfile.TemporaryDirectory() as tmp,
+                  patch("s006_backend.measured_cell", return_value=(Path(tmp), "tyn/workers/a")),
+                  patch("s006_backend.host_binding", side_effect=[("boot", 81), ("boot", 81), ("boot", guid)]),
+                  patch("s006_backend.controller_sql", side_effect=["append", "180", "", "append", "180", "", "t", ""]),
+                  patch("s006_backend.subprocess.run", return_value=SimpleNamespace(returncode=3))):
+                (Path(tmp) / "report.json").write_text(json.dumps({
+                    "format": "tyn-rival-facts/1", "mode": "append", "capture_status": "incomplete",
+                    "verdict": None, "reason": "ledger result exceeded the read limit"}))
+                ledger_command(request)
+                seal = {**request, "action": "seal", "seal_seconds": 900}
+                if guid == 81:
+                    self.assertEqual(ledger_command(seal), {"status": "read_limit", "clock": "boot"})
+                else:
+                    with self.assertRaisesRegex(ValueError, "pool changed"):
+                        ledger_command(seal)
 
     def test_ledger_seal_fences_writers_before_committing_marker(self):
         with tempfile.TemporaryDirectory() as tmp:
