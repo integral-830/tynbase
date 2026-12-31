@@ -118,6 +118,15 @@ class Runner(unittest.TestCase):
             self.assertEqual((result["status"], result["provisional_decision"]), ("inconclusive", None))
             self.assertEqual([request["stage"] for request in driver.requests], ["calibration", *stages, "cleanup"])
 
+    def test_sample_pairs_limits_both_seal_stages_and_special_cases(self):
+        for pair in ("b", "c"):
+            driver = Driver()
+            with tempfile.TemporaryDirectory() as tmp:
+                pair_run("test-only", Path(tmp), {"sha": "a" * 40}, self.pair_options(pair, sample_pairs=1),
+                         3, {}, run=driver)
+            self.assertEqual({s["stage"]: len(s["schedule"]) for s in driver.requests if "schedule" in s},
+                             dict.fromkeys(PAIRS[pair], 1))
+
     def test_a_larger_look_extends_the_recorded_pairs_and_nothing_else_may_change(self):
         with tempfile.TemporaryDirectory() as tmp:
             common, driver = {"sha": "a" * 40}, Driver()

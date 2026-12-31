@@ -120,6 +120,8 @@ class MeasuredBackend(unittest.TestCase):
             self.assertIn(reason, seal["reason"])
         # Stopped: P1, the log cell that gave no answer (asked anyway), the key ledger and its scratch. Not the exited one.
         self.assertEqual(cleaned, ["P1", "wide_rows", "wide_rows", "wide_rows"])
+        refused = trial("wide_rows", "key", stamped={"status": "read_limit"})
+        self.assertEqual(refused["seal"], {"outcome": "lost", "reason": "ledger result exceeded the read limit"})
         slow = b"tynbase: evidence read incomplete\n"
         with patch("s006_backend.PRODUCT_SEAL_SECONDS", 0):
             seal = trial("wide_rows", "log", RuntimeError("exited"), diagnostics=slow)["seal"]
@@ -253,6 +255,25 @@ class MeasuredBackend(unittest.TestCase):
     def test_the_long_check_reaches_the_verifier_as_p1(self):
         self.assertEqual([verifier_profile(stage) for stage in ("P1-long", "P1", "P1D-1", "wide_rows")],
                          ["P1", "P1", "P1D-1", "wide_rows"])
+
+    def test_host_error_keeps_reader_exit_without_remote_output(self):
+        host = SimpleNamespace(command=lambda *args: args)
+        failed = SimpleNamespace(returncode=4, stderr="private row\ntrigger reader did not publish complete evidence (exit -9)")
+        with patch("s006_backend.subprocess.run", return_value=failed), self.assertRaises(ValueError) as caught:
+            s006_backend.host_call(host, "_ledger", {})
+        self.assertIn("exit -9", str(caught.exception))
+        self.assertNotIn("private row", str(caught.exception))
+
+    def test_explicit_reader_limit_is_distinct_from_other_incomplete_reports(self):
+        reason = "ledger result exceeded the read limit"
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "report.json"
+            refused = {"format": "tyn-rival-facts/1", "mode": "key", "capture_status": "incomplete",
+                       "verdict": None, "reason": reason}
+            for change in ({}, {"mode": "append"}, {"reason": "could not read complete evidence"},
+                           {"capture_status": "complete"}, {"verdict": "match"}):
+                report.write_text(json.dumps({**refused, **change}))
+                self.assertEqual(s006_backend.reader_limit(report, "key"), not change)
 
     def test_ledger_seal_fences_writers_before_committing_marker(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -314,6 +314,13 @@ def measured_cell(attempt, port, mode):
     return path, dataset
 
 
+def reader_limit(report, mode):
+    return json.loads(report.read_text()) == {
+        "format": "tyn-rival-facts/1", "mode": mode, "capture_status": "incomplete",
+        "verdict": None, "reason": "ledger result exceeded the read limit",
+    }
+
+
 def ledger_command(request):
     start = time.monotonic_ns()
     cpu_start = helper_cpu_ns()
@@ -396,11 +403,13 @@ def ledger_command(request):
     if output.returncode:
         if output.returncode == 3 and (work / "report.json").is_file():
             bind_report(work, attempt, mode)
+            if action == "seal" and "seal_seconds" in request and reader_limit(work / "report.json", mode):
+                return {"status": "read_limit"}
             if action == "read":
                 return {"status": "incomplete", "reason": "the reader published an incomplete report"}
         if action == "read":
             return {"status": "unread", "reason": f"the reader exited {output.returncode} without a report"}
-        raise ValueError("trigger reader did not publish complete evidence")
+        raise ValueError(f"trigger reader did not publish complete evidence (exit {output.returncode})")
     observed = json.loads(output.stdout)
     if not start < observed["report_fsynced_monotonic_ns"] or host_binding(dataset.split("/", 1)[0]) != (boot, guid):
         raise ValueError("measured host clock or pool changed at seal")
@@ -418,7 +427,9 @@ def host_call(host, operation, request, timeout=None, program="ci/s006_backend.p
     command = host.command("target/pins/python/bin/python3", "-B", program, operation)
     result = subprocess.run(command, input=json.dumps(request), capture_output=True, text=True, timeout=timeout or (660 if operation in ("_prepare", "_export") else 265))
     if result.returncode:
-        raise ValueError(f"measured {operation} did not finish")
+        detail = re.search(r"trigger reader did not publish complete evidence \(exit -?\d+\)", result.stderr or "")
+        reason = f": {detail[0]}" if detail else ""
+        raise ValueError(f"measured {operation} did not finish (exit {result.returncode}){reason}")
     return json.loads(result.stdout)
 
 
@@ -829,6 +840,8 @@ def run_trial(context, directory):
                 if losing:
                     extra["seal_seconds"] = WORKLOAD_LIMIT_S
                 stamped = ledger(cell, pg_bin, mode, "seal", **extra)
+                if losing and stamped.get("status") == "read_limit":
+                    raise Lost("ledger result exceeded the read limit")
                 if stamped.get("status") == "over_time":
                     raise Lost(f"its seal was not finished within {WORKLOAD_LIMIT_S} s")
             if (stamped["clock"] != cell.clock or stamped["clock"] != batch["clock"]

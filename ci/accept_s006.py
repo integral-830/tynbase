@@ -647,7 +647,7 @@ def pair_run(driver, directory, common, options, timeout, report, run=run_driver
         for name in PAIRS[options.pair]:
             if name == "P1-seal":
                 specs[name]["schedule"] = specs[name]["schedule"][:options.p1_pairs]
-            if options.sample_pairs and not name.startswith("P1"):
+            if options.sample_pairs and specs[name]["profile"] == "P1D":
                 specs[name]["schedule"] = specs[name]["schedule"][:options.sample_pairs]
             phase = step(name, {"reuse_sessions": True, "fresh_clones": True, **specs[name]})
             if look := phase.get("seal_look"):
