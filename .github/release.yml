@@ -1,0 +1,26 @@
+changelog:
+  categories:
+    - title: Fixes
+      labels:
+        - bug
+    - title: Database and verification
+      labels:
+        - "component: postgresql"
+        - "component: storage"
+        - "component: branching"
+        - "component: verification"
+    - title: Research and reproducibility
+      labels:
+        - "research: benchmarks"
+        - "research: experiments"
+        - "research: reproducibility"
+    - title: Improvements
+      labels:
+        - enhancement
+        - accessibility
+    - title: Documentation
+      labels:
+        - documentation
+    - title: Other changes
+      labels:
+        - "*"
