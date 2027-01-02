@@ -40,7 +40,7 @@ A test can report `match` for K02 precisely because the checker found the expect
 
 1. Read the [case format](docs/testing.md) and the [validator](fixtures/kcases/validate.py) to see what a fixture must declare.
 2. In the [checker](tools/oracle/check.py), follow `compare` for final values, `written_keys` for the set of written keys and `grade` for the order of decisions. The [unit tests](tools/oracle/test_check.py) show why incomplete evidence takes precedence.
-3. Read the [architecture overview](https://integral-830.github.io/tynbase/architecture/) for the larger design. Check the branch and revision before assuming a research feature is available in your checkout.
+3. Read the [architecture overview](https://tynbase.pages.dev/architecture/) for the larger design. Check the branch and revision before assuming a research feature is available in your checkout.
 
 ## Pick a first contribution
 
@@ -50,7 +50,7 @@ Check [open issues](https://github.com/tynbasedb/tynbase/issues) and [good first
 - **Unit tests.** Extend the `written_keys` tests with repeated writes to the same key. Assert that the output includes each key once, in numeric order. Run the checker tests above.
 - **Research.** Propose a transaction where looking at the final rows alone could mislead a reviewer. Include synthetic starting rows, allowed keys, SQL with transaction boundaries, expected final changes, committed keys and the reason for your verdict. The [validator](fixtures/kcases/validate.py) fixes the case IDs at K01–K20, so discuss additions before creating a new numbered fixture.
 
-Use [Discussions](https://github.com/tynbasedb/tynbase/discussions) for design questions and research proposals. For a reproducibility report, link the [published result](https://integral-830.github.io/tynbase/research/), identify the commit, workload, tool versions and environment, and compare expected and observed outcomes. Include failed attempts, exclusions and uncertainty. Share sanitized summaries only.
+Use [Discussions](https://github.com/tynbasedb/tynbase/discussions) for design questions and research proposals. For a reproducibility report, link the [published result](https://tynbase.pages.dev/research/), identify the commit, workload, tool versions and environment, and compare expected and observed outcomes. Include failed attempts, exclusions and uncertainty. Share sanitized summaries only.
 
 ## Before opening a pull request
 
