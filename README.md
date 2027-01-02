@@ -3,11 +3,11 @@
   <img src="docs/brand/logo-light.png" alt="TynBase" width="239">
 </picture>
 
-[Website](https://integral-830.github.io/tynbase/) · [Engineering journal](https://integral-830.github.io/tynbase/blog/) · [Contributing](https://github.com/tynbasedb/.github/blob/main/CONTRIBUTING.md)
+[Website](https://integral-830.github.io/tynbase/) · [Engineering journal](https://integral-830.github.io/tynbase/blog/) · [Contributing](CONTRIBUTING.md)
 
-TynBase gives an automated change to a PostgreSQL database its own disposable copy, then checks what it really did. The check covers the final rows and every row that a committed transaction touched, also when the change was undone before the end. The answer is PASS, FAIL or UNKNOWN. A gap in the evidence always gives UNKNOWN.
+TynBase is an early-stage project for checking automated changes to PostgreSQL. The goal is to give each trial a disposable database and check both the final rows and the keys written by committed transactions.
 
-**Status: early development. Nothing here verifies a database yet.** The current step builds the test data, twenty known cases and an independent checker on unchanged PostgreSQL.
+**Start here.** This branch includes twenty cases and an independent test checker. Built-in policy evaluation is still under development. [Run the first checks with Python](CONTRIBUTING.md#run-your-first-checks) or [compare three cases](CONTRIBUTING.md#follow-a-change-through-the-checker).
 
 ## Example
 
