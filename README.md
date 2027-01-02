@@ -3,7 +3,7 @@
   <img src="docs/brand/logo-light.png" alt="TynBase" width="239">
 </picture>
 
-**[Try Interactive Demo](https://integral-830.github.io/tynbase/#example-report)** · [Website](https://integral-830.github.io/tynbase/) · [Engineering journal](https://integral-830.github.io/tynbase/blog/) · [Contributing](CONTRIBUTING.md)
+**[Try Interactive Demo](https://integral-830.github.io/tynbase/#example-report)** · [Join Early Access](https://integral-830.github.io/tynbase/early-access/?from=github) · [Become a Design Partner](https://integral-830.github.io/tynbase/design-partners/?from=github) · [Website](https://integral-830.github.io/tynbase/) · [Engineering journal](https://integral-830.github.io/tynbase/blog/) · [Contributing](CONTRIBUTING.md)
 
 TynBase is an early-stage project for checking automated changes to PostgreSQL. The goal is to give each trial a disposable database and check both the final rows and the keys written by committed transactions.
 
