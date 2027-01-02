@@ -2,6 +2,8 @@
 
 This page fixes the interfaces that the test data, the cases, the checker and the timing harness share. A change here needs its own commit and a new format version if old files stop working.
 
+You can validate fixtures and run checker unit tests with Python alone. See [Run your first checks](../CONTRIBUTING.md#run-your-first-checks) for the four offline commands that need no database. Executing a database case such as `k02` still requires the setup below.
+
 ## Database
 
 - The connection comes from `PGHOST`, `PGPORT`, `PGUSER` and `PGDATABASE`. No command takes a password as an argument. A password, if the server asks for one, comes from `PGPASSWORD`.
