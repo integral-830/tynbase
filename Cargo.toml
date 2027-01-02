@@ -6,7 +6,7 @@ members = ["crates/tyn-bench"]
 version = "0.0.0"
 edition = "2024"
 rust-version = "1.100"
-repository = "https://github.com/integral-830/tynbase"
+repository = "https://github.com/tynbasedb/tynbase"
 license = "Apache-2.0"
 publish = false
 

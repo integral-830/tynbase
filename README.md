@@ -1,4 +1,9 @@
-# TynBase
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/logo-dark.png">
+  <img src="docs/brand/logo-light.png" alt="TynBase" width="239">
+</picture>
+
+[Website](https://integral-830.github.io/tynbase/) · [Engineering journal](https://integral-830.github.io/tynbase/blog/) · [Contributing](https://github.com/tynbasedb/.github/blob/main/CONTRIBUTING.md)
 
 TynBase gives an automated change to a PostgreSQL database its own disposable copy, then checks what it really did. The check covers the final rows and every row that a committed transaction touched, also when the change was undone before the end. The answer is PASS, FAIL or UNKNOWN. A gap in the evidence always gives UNKNOWN.
 
