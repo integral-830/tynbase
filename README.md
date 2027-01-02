@@ -21,6 +21,10 @@ All versions and checksums are in [versions.toml](versions.toml): PostgreSQL 18.
 
 [docs/testing.md](docs/testing.md) describes the commands, the exit codes, the test table and the format of the twenty cases. Each expected result is written before its script first runs, never from the output.
 
+## Releases
+
+[Changelog](CHANGELOG.md) · [Versioning and release guide](docs/releases.md)
+
 ## License
 
 Copyright 2026 Ayush Verma. Licensed under the [Apache License 2.0](LICENSE).
