@@ -9,9 +9,28 @@ TynBase is an early-stage project for checking automated changes to PostgreSQL. 
 
 **Start here.** This branch includes twenty cases and an independent test checker. Built-in policy evaluation is still under development. [Run the first checks with Python](CONTRIBUTING.md#run-your-first-checks) or [compare three cases](CONTRIBUTING.md#follow-a-change-through-the-checker).
 
-## Example
+## How TynBase checks a change
 
-A change may touch order 7 only. In one transaction it sets order 7 to 1, sets order 8 to 1, then sets order 8 back to 0. The final rows look right. The answer must be FAIL, because order 8 was written.
+The [design](https://github.com/tynbasedb/tynbase/discussions/56) gives each trial a writable PostgreSQL branch from a clean ZFS snapshot. The diagram shows the intended flow. You can explore the verification step today with the [independent checker](tools/oracle/check.py).
+
+```mermaid
+flowchart TD
+    accTitle: How a PostgreSQL trial is verified
+    accDescr: A trial runs SQL on a disposable branch. The checker compares final changes with the goal and committed writes with the allowed keys. Incomplete evidence yields UNKNOWN.
+    seed["Clean ZFS snapshot"] --> branch[("PostgreSQL trial branch")]
+    sql["Proposed SQL"] --> branch
+    branch --> rows["Final row changes"]
+    branch --> keys["Keys written by commits"]
+    rows --> check["Check evidence, goal and permissions"]
+    keys --> check
+    check --> pass["PASS"]
+    check --> fail["FAIL"]
+    check --> unknown["UNKNOWN"]
+```
+
+In [case K02](fixtures/kcases/k02.sql), only writes to order 7 are allowed. The transaction updates order 7, updates order 8, then restores order 8 before committing. The final rows match the goal, but the committed transaction wrote **both 7 and 8**. The [verdict](fixtures/kcases/k02.json) is `FAIL` because order 8 was off limits.
+
+If the evidence is incomplete, the checker returns `UNKNOWN` even when the final rows look right.
 
 ## Tools
 
